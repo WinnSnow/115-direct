@@ -64,11 +64,11 @@ func NewHandler(st *store.Store, jobs *organize.Service, loader func(context.Con
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cfg, err := h.Config(r.Context())
 	if err != nil || !cfg.Enabled {
-		http.Error(w, "callback not configured", http.StatusServiceUnavailable)
+		h.callbackError(w, r, http.StatusServiceUnavailable, "callback not configured", "企业微信回调未启用或配置读取失败")
 		return
 	}
 	if cfg.CallbackAccessToken == "" {
-		http.Error(w, "callback access token not configured", http.StatusServiceUnavailable)
+		h.callbackError(w, r, http.StatusServiceUnavailable, "callback access token not configured", "企业微信回调入口 Token 未配置")
 		return
 	}
 	// Gate all methods before reading or decoding the callback body.
@@ -79,7 +79,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	expectedHash, suppliedHash := sha256.Sum256([]byte(cfg.CallbackAccessToken)), sha256.Sum256([]byte(supplied))
 	if supplied == "" || subtle.ConstantTimeCompare(expectedHash[:], suppliedHash[:]) != 1 {
-		http.Error(w, "callback access denied", http.StatusForbidden)
+		h.callbackError(w, r, http.StatusForbidden, "callback access denied", "企业微信回调入口 Token 缺失或不匹配，请核对企业微信后台的完整回调地址")
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -95,32 +95,39 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
 	if err != nil {
-		http.Error(w, "invalid callback body", http.StatusRequestEntityTooLarge)
+		h.callbackError(w, r, http.StatusRequestEntityTooLarge, "invalid callback body", "企业微信回调正文读取失败或超过大小限制")
 		return
 	}
 	if xml.Unmarshal(body, &envelope) != nil || envelope.Encrypt == "" {
-		http.Error(w, "invalid callback payload", http.StatusBadRequest)
+		h.callbackError(w, r, http.StatusBadRequest, "invalid callback payload", "企业微信回调缺少有效的加密消息")
 		return
 	}
 	if Signature(cfg.Token, r.URL.Query().Get("timestamp"), r.URL.Query().Get("nonce"), envelope.Encrypt) != r.URL.Query().Get("msg_signature") {
-		http.Error(w, "signature mismatch", http.StatusForbidden)
+		h.callbackError(w, r, http.StatusForbidden, "signature mismatch", "企业微信回调签名校验失败，请核对企业微信签名 Token")
 		return
 	}
 	plain, err := Decrypt(cfg.EncodingAESKey, cfg.CorpID, envelope.Encrypt)
 	if err != nil {
-		http.Error(w, "decrypt failed", http.StatusBadRequest)
+		h.callbackError(w, r, http.StatusBadRequest, "decrypt failed", "企业微信回调解密失败，请核对 EncodingAESKey 和企业 ID")
 		return
 	}
 	var message struct {
-		FromUser   string `xml:"FromUserName"`
-		MsgType    string `xml:"MsgType"`
-		Content    string `xml:"Content"`
-		MsgID      string `xml:"MsgId"`
-		CreateTime int64  `xml:"CreateTime"`
-		Event      string `xml:"Event"`
-		EventKey   string `xml:"EventKey"`
+		FromUser    string `xml:"FromUserName"`
+		MsgType     string `xml:"MsgType"`
+		Content     string `xml:"Content"`
+		URL         string `xml:"Url"`
+		Title       string `xml:"Title"`
+		Description string `xml:"Description"`
+		MsgID       string `xml:"MsgId"`
+		CreateTime  int64  `xml:"CreateTime"`
+		Event       string `xml:"Event"`
+		EventKey    string `xml:"EventKey"`
 	}
-	if xml.Unmarshal(plain, &message) == nil && (message.MsgType == "text" || message.MsgType == "event") {
+	if xml.Unmarshal(plain, &message) != nil {
+		h.callbackError(w, r, http.StatusBadRequest, "invalid message XML", "企业微信回调解密后的消息 XML 解析失败")
+		return
+	}
+	if message.MsgType == "text" || message.MsgType == "link" || message.MsgType == "event" {
 		if !allowed(cfg.AllowUsers, message.FromUser) {
 			h.audit(r.Context(), fmt.Sprintf("企业微信消息被 UserID 白名单拒绝：%s", message.FromUser))
 			w.WriteHeader(http.StatusOK)
@@ -129,24 +136,41 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		dedup := message.MsgID
 		if dedup == "" {
-			sum := sha256.Sum256([]byte(message.FromUser + strconv.FormatInt(message.CreateTime, 10) + message.MsgType + message.Event + message.EventKey + message.Content))
+			sum := sha256.Sum256([]byte(message.FromUser + strconv.FormatInt(message.CreateTime, 10) + message.MsgType + message.Event + message.EventKey + message.Content + message.URL + message.Title + message.Description))
 			dedup = hex.EncodeToString(sum[:])
 		}
 		fresh := true
 		if h.Store != nil {
-			fresh, _ = h.Store.DeduplicateMessage(r.Context(), dedup)
+			fresh, err = h.Store.DeduplicateMessage(r.Context(), dedup)
+			if err != nil {
+				h.callbackError(w, r, http.StatusInternalServerError, "message storage failed", "企业微信消息去重记录保存失败，请重试")
+				return
+			}
 		}
 		if fresh {
 			h.audit(r.Context(), fmt.Sprintf("企业微信消息已接收：类型=%s 事件=%s 按钮=%s", message.MsgType, message.Event, message.EventKey))
-			if message.MsgType == "text" {
+			if message.MsgType == "link" {
+				go h.handleText(message.FromUser, message.URL+"\n"+message.Title+"\n"+message.Description)
+			} else if message.MsgType == "text" {
 				go h.handleText(message.FromUser, message.Content)
 			} else {
 				go h.handleEvent(message.FromUser, message.Event, message.EventKey)
 			}
+		} else {
+			h.audit(r.Context(), "企业微信重复消息已忽略")
 		}
+	} else {
+		h.audit(r.Context(), fmt.Sprintf("企业微信消息已忽略：不支持的消息类型=%s，请发送文字或链接卡片", message.MsgType))
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("success"))
+}
+
+func (h *Handler) callbackError(w http.ResponseWriter, r *http.Request, status int, response, reason string) {
+	if h.Store != nil {
+		h.Store.Log(r.Context(), "wecom", "warning", fmt.Sprintf("%s：方法=%s 状态=%d", reason, r.Method, status))
+	}
+	http.Error(w, response, status)
 }
 
 func (h *Handler) audit(ctx context.Context, message string) {
@@ -274,14 +298,15 @@ func (h *Handler) menuResponse(req *http.Request) error {
 func (h *Handler) verify(w http.ResponseWriter, r *http.Request, cfg Config) {
 	encrypted := r.URL.Query().Get("echostr")
 	if Signature(cfg.Token, r.URL.Query().Get("timestamp"), r.URL.Query().Get("nonce"), encrypted) != r.URL.Query().Get("msg_signature") {
-		http.Error(w, "signature mismatch", http.StatusForbidden)
+		h.callbackError(w, r, http.StatusForbidden, "signature mismatch", "企业微信回调地址验证签名失败，请核对企业微信签名 Token")
 		return
 	}
 	plain, err := Decrypt(cfg.EncodingAESKey, cfg.CorpID, encrypted)
 	if err != nil {
-		http.Error(w, "decrypt failed", http.StatusBadRequest)
+		h.callbackError(w, r, http.StatusBadRequest, "decrypt failed", "企业微信回调地址验证解密失败，请核对 EncodingAESKey 和企业 ID")
 		return
 	}
+	h.audit(r.Context(), "企业微信回调地址验证成功")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(plain)
 }
@@ -291,15 +316,23 @@ func (h *Handler) handleText(sender, content string) {
 	defer cancel()
 	cfg, err := h.Config(ctx)
 	if err != nil {
+		h.audit(ctx, "企业微信分享消息处理失败：配置读取失败")
 		return
 	}
 	if cfg.ShareEnabled != nil && !*cfg.ShareEnabled {
-		_ = h.Send(ctx, sender, "分享链接自动识别与转存已关闭。")
+		h.audit(ctx, "企业微信分享消息已忽略：分享链接自动识别与转存已关闭")
+		h.reply(ctx, sender, "分享链接自动识别与转存已关闭。")
 		return
 	}
 	message, err := pan115.ParseShareMessage(content)
 	if err != nil {
-		_ = h.Send(ctx, sender, err.Error())
+		h.audit(ctx, "企业微信分享消息解析失败："+err.Error())
+		h.reply(ctx, sender, err.Error())
+		return
+	}
+	if h.Jobs == nil {
+		h.audit(ctx, "企业微信分享任务创建失败：转存服务尚未就绪")
+		h.reply(ctx, sender, "转存服务尚未就绪。")
 		return
 	}
 	kind := ""
@@ -315,10 +348,17 @@ func (h *Handler) handleText(sender, content string) {
 	force := strings.HasPrefix(strings.TrimSpace(content), "检查更新") || strings.HasPrefix(strings.TrimSpace(content), "檢查更新")
 	job, err := h.Jobs.SubmitShareMessage(ctx, sender, message.URL, message.Code, kind, tmdbID, organize.ShareSubmissionOptions{CheckUpdates: cfg.ShareRepeatPolicy != "skip", CheckInterval: time.Duration(minutes) * time.Minute, Force: force})
 	if err != nil {
-		_ = h.Send(context.Background(), sender, "任务创建失败："+err.Error())
+		h.audit(context.Background(), "企业微信分享任务创建失败："+err.Error())
+		h.reply(context.Background(), sender, "任务创建失败："+err.Error())
 		return
 	}
-	_ = h.Send(ctx, sender, job.SubmissionMessage)
+	h.reply(ctx, sender, job.SubmissionMessage)
+}
+
+func (h *Handler) reply(ctx context.Context, user, content string) {
+	if err := h.Send(ctx, user, content); err != nil && h.Store != nil {
+		h.Store.Log(context.Background(), "wecom", "warning", "企业微信消息回复失败："+err.Error())
+	}
 }
 
 func (h *Handler) Send(ctx context.Context, user, content string) error {

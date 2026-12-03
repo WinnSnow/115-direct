@@ -25,7 +25,7 @@ func TestUpgradeMutationRoutesRequireSessionAndCSRF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"/api/v1/records/organization/media%3Aone/retry", "/api/v1/organize/preview", "/api/v1/organize/execute", "/api/v1/files/preview", "/api/v1/files/execute", "/api/v1/media/one/delete", "/api/v1/media/one/restore", "/api/v1/executions/one/retry", "/api/v1/deletion-reviews/one", "/api/v1/proxy/test", "/api/v1/classification/preview", "/api/v1/recognition-cache/all/delete", "/api/v1/sync/full", "/api/v1/sync/incremental", "/api/v1/organize/received", "/api/v1/organize/received/full", "/api/v1/organize/local/queue", "/api/v1/organize/local/queue/full"} {
+	for _, path := range []string{"/api/v1/organize/correction/preview", "/api/v1/organize/correction/execute", "/api/v1/records/organization/media%3Aone/retry", "/api/v1/organize/preview", "/api/v1/organize/execute", "/api/v1/files/preview", "/api/v1/files/execute", "/api/v1/media/one/delete", "/api/v1/media/one/restore", "/api/v1/executions/one/retry", "/api/v1/deletion-reviews/one", "/api/v1/proxy/test", "/api/v1/classification/preview", "/api/v1/recognition-cache/all/delete", "/api/v1/sync/full", "/api/v1/sync/incremental", "/api/v1/organize/received", "/api/v1/organize/received/full", "/api/v1/organize/local/queue", "/api/v1/organize/local/queue/full"} {
 		for _, cookie := range []bool{false, true} {
 			req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{}`))
 			if cookie {

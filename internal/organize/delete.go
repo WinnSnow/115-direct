@@ -318,7 +318,7 @@ func (s *Service) RetryExecution(ctx context.Context, id string) error {
 		if step.JobID == "" {
 			return fmt.Errorf("分享接收执行记录缺少任务ID")
 		}
-		return s.Retry(ctx, step.JobID)
+		return s.retryLocked(ctx, step.JobID)
 	case "organize":
 		return s.retryOrganizationStep(ctx, e)
 	case "delete":

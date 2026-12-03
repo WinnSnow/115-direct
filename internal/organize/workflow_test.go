@@ -132,7 +132,7 @@ func TestCloudMatchReuseAndLocalCorrectionKeepSourceIdentity(t *testing.T) {
 	ctx := context.Background()
 	// Local generation must not re-match the confirmed cloud title or modify 115.
 	s.Pan, s.TMDB = nil, nil
-	rel := filepath.Join("电影", "欧美电影", "Original", "Original.S01E01.1080p.mkv")
+	rel := filepath.Join("电影", "欧美电影", "Original", "Original.1080p.mkv")
 	ids, err := s.registerSources(ctx, c, []sourceFile{{Entry: pan115.Entry{ID: "classified", Name: filepath.Base(rel), PickCode: "pick", Size: 1}, Relative: rel}}, "original")
 	if err != nil {
 		t.Fatal(err)
@@ -160,7 +160,8 @@ func TestCloudMatchReuseAndLocalCorrectionKeepSourceIdentity(t *testing.T) {
 
 	// Correct an already completed title locally, then scrape it again.
 	s.TMDB = metadataClient(t)
-	request := OrganizeRequest{IDs: ids, Kind: "tv", TMDBID: 229192, Offset: 1, Manual: true}
+	season, episode := 1, 2
+	request := OrganizeRequest{IDs: ids, Kind: "tv", TMDBID: 229192, Season: &season, Episode: &episode, Manual: true}
 	for attempt := 0; attempt < 2; attempt++ {
 		plan, err := s.Preview(ctx, request)
 		if err != nil {

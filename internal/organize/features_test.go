@@ -80,8 +80,12 @@ func TestIndependentDefaultPoliciesAndBatchSelection(t *testing.T) {
 			if err := s.Store.PutSetting(ctx, "organization", o); err != nil {
 				t.Fatal(err)
 			}
-			seedModern(t, s, c, "low", "Release.S01E01.1080p.120FPS.DV.mkv")
-			seedModern(t, s, c, "high", "Release.S01E01.2160p.mkv")
+			title := "Release"
+			if test.kind == "tv" {
+				title += ".S01E01"
+			}
+			seedModern(t, s, c, "low", title+".1080p.120FPS.DV.mkv")
+			seedModern(t, s, c, "high", title+".2160p.mkv")
 			id := int64(603)
 			if test.kind == "tv" {
 				id = 229192

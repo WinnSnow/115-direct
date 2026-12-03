@@ -35,6 +35,7 @@ var (
 	// Other release labels are identified by shape in isMetadataGroup and
 	// looksLikeReleaseToken, so a new edition name does not require a code edit.
 	seriesNoisePattern = regexp.MustCompile(`(?i)(?:全\s*\d+\s*集|全集|全剧|完结篇|完结)`)
+	tvLabelPattern     = regexp.MustCompile(`(?:^|[\s._\-\[【(（])(?:电视剧|電視劇|国产剧|國產劇|美剧|美劇|韩剧|韓劇|日剧|日劇)(?:$|[\s._\-\]】)）])`)
 )
 
 type Hint struct {
@@ -52,7 +53,7 @@ func ExtractHint(values ...string) Hint {
 	if match := yearPattern.FindStringSubmatch(joined); len(match) == 2 {
 		hint.Year, _ = strconv.Atoi(match[1])
 	}
-	if episodePattern.MatchString(joined) || seasonOnlyPattern.MatchString(joined) || seriesNoisePattern.MatchString(joined) {
+	if episodePattern.MatchString(joined) || seasonOnlyPattern.MatchString(joined) || seriesNoisePattern.MatchString(joined) || tvLabelPattern.MatchString(joined) {
 		hint.Kind = "tv"
 	}
 	if match := tmdbIDPattern.FindStringSubmatch(joined); len(match) == 2 {
@@ -63,6 +64,7 @@ func ExtractHint(values ...string) Hint {
 	}
 	hint.Original = strings.TrimSpace(values[0])
 	clean := mediaExtension.ReplaceAllString(values[0], " ")
+	clean = tvLabelPattern.ReplaceAllString(clean, " ")
 	clean = stripFilenameNoise(clean)
 	clean = seriesNoisePattern.ReplaceAllString(clean, " ")
 	clean = trimMetadataSuffix(clean)
@@ -286,17 +288,26 @@ func Rank(hint Hint, candidates []Candidate) []Candidate {
 			yearScore = 25
 		} else if hint.Year != 0 && abs(hint.Year-candidates[i].Year) == 1 {
 			yearScore = 12
-		} else if hint.Year == 0 {
-			yearScore = 8
 		}
-		kindScore := 5.0
+		kindScore := 0.0
 		if hint.Kind != "" && candidates[i].Kind == hint.Kind {
 			kindScore = 15
 		} else if hint.Kind != "" && candidates[i].Kind != hint.Kind {
 			kindScore = 0
 		}
 		consistency := 5.0
-		candidates[i].Score = math.Round((titleScore+yearScore+kindScore+consistency)*10) / 10
+		available := 60.0
+		if hint.Year != 0 {
+			available += 25
+		}
+		if hint.Kind != "" {
+			available += 15
+		}
+		candidates[i].Score = math.Round((titleScore+yearScore+kindScore+consistency)/available*1000) / 10
+		// A known type conflict must never pass simply because title/year match.
+		if hint.Kind != "" && candidates[i].Kind != hint.Kind {
+			candidates[i].Score = 0
+		}
 		candidates[i].Reasons = []string{fmt.Sprintf("片名相似 %.1f/55", titleScore), fmt.Sprintf("年份 %d→%d %.0f/25", hint.Year, candidates[i].Year, yearScore), fmt.Sprintf("类型 %s→%s %.0f/15", hint.Kind, candidates[i].Kind, kindScore), "基础一致性 5/5"}
 	}
 	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].Score > candidates[j].Score })

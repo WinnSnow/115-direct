@@ -45,6 +45,7 @@ type OrganizePlan struct {
 	Request      OrganizeRequest `json:"request"`
 	Digest       string          `json:"digest"`
 	RetirePolicy string          `json:"retire_policy"`
+	Correction   *correctionInfo `json:"correction,omitempty"`
 }
 
 func (s *Service) Directories(ctx context.Context) DirectoryConfig {
@@ -123,6 +124,11 @@ func (s *Service) buildPlan(ctx context.Context, c DirectoryConfig, r OrganizeRe
 		m, err := s.Store.GetMediaByRemoteID(ctx, id)
 		if err != nil {
 			return nil, err
+		}
+		if d.Kind == "movie" {
+			if _, episodic := parseEpisode(m.Name); episodic {
+				return nil, fmt.Errorf("文件包含明确季集标记，与电影类型冲突，请选择电视剧：%s", m.Name)
+			}
 		}
 		l, err := s.Store.MediaLink(ctx, id)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -504,6 +510,11 @@ func (s *Service) processManual(ctx context.Context, c DirectoryConfig, j *store
 	if err := s.writeMetadata(ctx, c, p.Details, items); err != nil {
 		return fail(err)
 	}
+	if p.Correction != nil {
+		if err := s.finishCorrection(ctx, j, &p); err != nil {
+			return fail(err)
+		}
+	}
 	if err := s.refreshLibrary(ctx); err != nil {
 		return fail(err)
 	}
@@ -547,7 +558,7 @@ func (s *Service) finishModern(ctx context.Context, c DirectoryConfig, j *store.
 		return err
 	}
 	if j.Source == "wecom" || j.Source == "web" {
-		s.notify(j, "整理完成", fmt.Sprintf("%s，已核验并整理 %d 个本地 STRM；接收原件保留", d.Title, len(items)))
+		s.notifyOrganized(ctx, j, d, items)
 	}
 	return nil
 }

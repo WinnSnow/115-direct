@@ -87,6 +87,8 @@ func (s *Server) Handler() http.Handler {
 		api.Get("/api/v1/media", s.mediaLinks)
 		api.Post("/api/v1/organize/preview", s.organizePreview)
 		api.Post("/api/v1/organize/execute", s.organizeExecute)
+		api.Post("/api/v1/organize/correction/preview", s.correctionPreview)
+		api.Post("/api/v1/organize/correction/execute", s.correctionExecute)
 		api.Post("/api/v1/organize/template/preview", s.templatePreview)
 		api.Get("/api/v1/organize/defaults", s.organizationDefaults)
 		api.Get("/api/v1/media/{id}/delete-preview", s.deletionPreview)
@@ -624,12 +626,13 @@ func (s *Server) confirmJob(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if err := s.Jobs.Confirm(r.Context(), chi.URLParam(r, "id"), req.Kind, req.ID); err != nil {
+	job, err := s.Jobs.ConfirmMatch(r.Context(), chi.URLParam(r, "id"), req.Kind, req.ID)
+	if err != nil {
 		writeError(w, 400, "confirm_failed", err.Error())
 		return
 	}
 	s.Store.Audit(r.Context(), "transfer", "已确认 TMDB 匹配："+chi.URLParam(r, "id"))
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": job})
 }
 func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
 	if err := s.Jobs.Retry(r.Context(), chi.URLParam(r, "id")); err != nil {

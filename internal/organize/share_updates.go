@@ -345,9 +345,9 @@ func (s *Service) SubmitShareMessage(ctx context.Context, sender, link, code, ki
 	}
 	job.ShareUpdate = selection.Update
 	if selection.Update {
-		job.SubmissionMessage = fmt.Sprintf("检测到分享更新，已创建补充转存任务：%s\n只接收新增或变更文件，原有文件保留。", job.ID)
+		job.SubmissionMessage = "发现了新内容，正在转存，整理好后会通知你。"
 	} else {
-		job.SubmissionMessage = "已创建转存任务：" + job.ID + "\n收到文件并完成核验后会再次通知。"
+		job.SubmissionMessage = "链接收到了，正在转存，整理好后会通知你。"
 	}
 	_ = s.Store.PutSetting(ctx, "share_check:"+store.ShareKey(link), shareCheck{selection.CheckedAt})
 	s.Store.Audit(ctx, "transfer", fmt.Sprintf("企业微信分享接收任务 %s · 更新=%t · 文件清单=%d · 本次新增或变更=%d", job.ID, selection.Update, len(snapshot.Files), len(selection.Selected)))

@@ -757,6 +757,32 @@ const matchPreview = ref<TMDBPreview | null>(null)
 const matchPreviewBusy = ref(false)
 const matchSeasonPreview = ref<TMDBSeasonPreview | null>(null)
 const matchSeasonBusy = ref(false)
+type CorrectionPreview = { total: number; already_correct: number; digest: string; cloud: boolean; items: Array<{ remote_id: string; name: string; season: number; episode: number; output: string; skip?: string }> }
+const correctionScope = ref<'work' | 'season' | 'file'>('work')
+const correctionSeason = ref(1)
+const correctionPreview = ref<CorrectionPreview | null>(null)
+const correctionBusy = ref(false)
+const correctionError = ref('')
+const matchSubmitting = ref(false)
+let correctionSequence = 0
+const needsCorrectionPreview = computed(() => matchTarget.value?.source !== 'organization-batch' && (Boolean(matchTarget.value?.record?.remote_id) || ['completed', 'success', 'cleaned'].includes(matchTarget.value?.job.status || '')))
+function correctionRequest() {
+  const target = matchTarget.value
+  return { ...(target?.source === 'organization' ? { record_id: target.record?.id } : { job_id: target?.job.id, ...(correctionScope.value === 'file' ? { record_id: target?.record?.id } : {}) }), kind: matchPreview.value?.kind, tmdb_id: matchPreview.value?.id, scope: correctionScope.value, ...(correctionScope.value === 'season' ? { season: Number(correctionSeason.value) } : {}) }
+}
+async function previewCorrection() {
+  const sequence = ++correctionSequence
+  correctionPreview.value = null; correctionError.value = ''
+  if (!matchPreview.value || !needsCorrectionPreview.value) { correctionBusy.value = false; return }
+  correctionBusy.value = true
+  try {
+    const value = await request<CorrectionPreview>('/api/v1/organize/correction/preview', { method: 'POST', body: JSON.stringify(correctionRequest()) })
+    if (sequence === correctionSequence) correctionPreview.value = value
+  } catch (value) { if (sequence === correctionSequence) correctionError.value = value instanceof Error ? value.message : String(value) }
+  finally { if (sequence === correctionSequence) correctionBusy.value = false }
+}
+watch([matchKind, matchID], () => { matchPreview.value = null; correctionPreview.value = null; correctionSequence++ }, { flush: 'sync' })
+watch([correctionScope, correctionSeason], () => { void previewCorrection() })
 const deletePreview = reactive({ open: false, busy: false, items: [] as DeletePreviewItem[] })
 const selectedOrganizationKeys = ref<string[]>([])
 const allOrganizationPageSelected = computed(() => pagedOrganizationRows.value.length > 0 && pagedOrganizationRows.value.every(row => selectedOrganizationKeys.value.includes(row.key)))
@@ -768,9 +794,12 @@ function toggleOrganizationPageSelection() {
   if (allOrganizationPageSelected.value) selectedOrganizationKeys.value = selectedOrganizationKeys.value.filter(key => !pageKeys.includes(key))
   else selectedOrganizationKeys.value = [...new Set([...selectedOrganizationKeys.value, ...pageKeys])]
 }
-function closeMatchModal() { matchJob.value = null; matchRecord.value = null; matchTarget.value = null; matchCandidates.value = []; matchPreview.value = null; matchPreviewBusy.value = false; matchSeasonPreview.value = null; matchSeasonBusy.value = false }
+function closeMatchModal() { correctionSequence++; correctionPreview.value = null; correctionBusy.value = false; correctionError.value = ''; matchJob.value = null; matchRecord.value = null; matchTarget.value = null; matchCandidates.value = []; matchPreview.value = null; matchPreviewBusy.value = false; matchSeasonPreview.value = null; matchSeasonBusy.value = false }
 function openMatchTarget(target: MatchTarget, correction = false) {
   matchTarget.value = target
+  correctionScope.value = target.source === 'organization' && !target.record?.task_id && !target.record?.inbox_id ? 'file' : 'work'
+  correctionSeason.value = target.record?.season || 1
+  correctionPreview.value = null; correctionError.value = ''
   matchJob.value = target.job
   matchRecord.value = target.record || null
   matchKind.value = (target.record?.kind || target.job.kind || 'movie') === 'tv' ? 'tv' : 'movie'
@@ -794,8 +823,11 @@ async function previewMatchByID() {
   const id = Number(matchID.value)
   if (!Number.isInteger(id) || id <= 0) { fail(new Error('请输入有效的 TMDB ID')); return }
   matchPreviewBusy.value = true
+  const kind = matchKind.value
+  const target = matchTarget.value
   try {
     const value = await request<Record<string, unknown>>(`/api/v1/tmdb/details?kind=${encodeURIComponent(matchKind.value)}&id=${id}`)
+    if (target !== matchTarget.value || kind !== matchKind.value || id !== Number(matchID.value)) return
     const title = String(value.title || value.name || matchQuery.value || '未命名媒体')
     const date = String(value.date || value.release_date || value.first_air_date || '')
     const yearValue = Number(value.year || (date ? date.slice(0, 4) : 0))
@@ -804,6 +836,7 @@ async function previewMatchByID() {
     const recordSeason = matchRecord.value?.season
     const recordEpisode = matchRecord.value?.episode
     if (matchKind.value === 'tv' && Number.isInteger(recordSeason) && Number(recordEpisode || 0) > 0) await previewMatchSeason(id, Number(recordSeason), Number(recordEpisode))
+    await previewCorrection()
   } catch (value) { matchPreview.value = null; fail(value) } finally { matchPreviewBusy.value = false }
 }
 async function previewMatchSeason(id: number, season: number, episode?: number) {
@@ -818,7 +851,9 @@ async function previewMatchSeason(id: number, season: number, episode?: number) 
   } catch (value) { matchSeasonPreview.value = null; fail(value) } finally { matchSeasonBusy.value = false }
 }
 async function confirmMatchPreview() {
-  if (!matchTarget.value || !matchPreview.value) return
+  if (!matchTarget.value || !matchPreview.value || matchSubmitting.value) return
+  if (needsCorrectionPreview.value && !correctionPreview.value) return
+  matchSubmitting.value = true
   const target = matchTarget.value
   try {
     const jobIDs: string[] = []
@@ -837,6 +872,14 @@ async function confirmMatchPreview() {
       }
       await waitForMutation({ jobIDs, recordIDs })
       flash(`已为 ${rows.length} 条记录提交 TMDB 纠错`)
+    } else if (needsCorrectionPreview.value && correctionPreview.value) {
+      const count = correctionPreview.value.total
+      const value = await request<{ job?: { id?: string } }>('/api/v1/organize/correction/execute', { method: 'POST', body: JSON.stringify({ ...correctionRequest(), digest: correctionPreview.value.digest }) })
+      if (value.job?.id) jobIDs.push(value.job.id)
+      closeMatchModal()
+      await waitForMutation({ jobIDs })
+      const latest = state.jobs.find(job => job.id === value.job?.id)
+      flash(latest?.status === 'failed' ? `纠错失败：${latest.error || '请查看任务详情'}` : latest?.status === 'completed' ? `已完成 ${count} 个文件的纠错整理` : `已提交 ${count} 个文件的纠错整理，可在任务中查看进度`)
     } else if (target.source === 'organization' && target.record) {
       const value = await request<{ job?: { id?: string } }>(`/api/v1/records/organization/${encodeURIComponent(target.record.id)}/retry`, { method: 'POST', body: JSON.stringify({ kind: matchPreview.value.kind, id: matchPreview.value.id }) })
       if (value.job?.id) jobIDs.push(value.job.id)
@@ -844,12 +887,12 @@ async function confirmMatchPreview() {
       await waitForMutation({ jobIDs, recordIDs })
       flash('已按新的 TMDB 匹配重新整理')
     } else {
-      await request(`/api/v1/organize/jobs/${encodeURIComponent(target.job.id)}/confirm`, { method: 'POST', body: JSON.stringify({ kind: matchPreview.value.kind, id: matchPreview.value.id }) })
-      await waitForMutation({ jobIDs: [target.job.id] })
+      const value = await request<{ job?: { id?: string } }>(`/api/v1/organize/jobs/${encodeURIComponent(target.job.id)}/confirm`, { method: 'POST', body: JSON.stringify({ kind: matchPreview.value.kind, id: matchPreview.value.id }) })
+      await waitForMutation({ jobIDs: [value.job?.id || target.job.id] })
       flash('已提交新的 TMDB 匹配')
     }
     closeMatchModal(); await Promise.all([loadJobs(), loadOrganizationRecords()]); organizePulse.value++; queuePulse.value++
-  } catch (value) { fail(value) }
+  } catch (value) { fail(value) } finally { matchSubmitting.value = false }
 }
 async function confirmJob(job: LocalJob, kind = job.kind, id = job.tmdbId) { if (!kind || !id) { openMatchTarget({ source: 'transfer', job }); return }; try { await request(`/api/v1/organize/jobs/${encodeURIComponent(job.id)}/confirm`, { method: 'POST', body: JSON.stringify({ kind, id }) }); await waitForMutation({ jobIDs: [job.id] }); flash('整理确认已完成'); organizePulse.value++ } catch (value) { fail(value) } }
 async function searchMatchCandidates() { if (!matchQuery.value.trim()) return; try { const kind = matchKind.value || (matchJob.value?.kind === 'tv' ? 'tv' : 'movie'); const value = await request<{ items?: Array<{ id: number; kind: string; title: string; year?: number }> }>(`/api/v1/tmdb/search?q=${encodeURIComponent(matchQuery.value.trim())}&kind=${encodeURIComponent(kind)}`); matchCandidates.value = value.items || [] } catch (value) { fail(value) } }
@@ -1231,7 +1274,7 @@ onBeforeUnmount(() => { window.clearInterval(refreshTimer); window.clearTimeout(
       </Transition>
     </main>
     <div v-if="directoryPicker.open" class="board-modal-backdrop" @click.self="closeDirectoryPicker"><article class="board-modal directory-picker-modal"><header><div><span class="board-kicker">DIRECTORY PICKER</span><h2>{{ pickerLabel(directoryPicker.field) }}</h2></div><button class="board-icon" @click="closeDirectoryPicker">×</button></header><p class="settings-help">当前选择：{{ pickerPathDisplay() }}。只选择目录，文件不会被写入配置。</p><div class="directory-picker-toolbar"><button class="board-button quiet tiny" :disabled="directoryPicker.source === 'pan' ? directoryPicker.crumbs.length <= 1 : !directoryPicker.path" @click="pickerGoUp"><ArrowLeft :size="14" />返回上一级</button><span>{{ directoryPicker.loading ? '读取目录中…' : `${directoryPicker.files.filter(item => item.type === 'folder').length} 个子目录` }}</span><button class="board-button quiet tiny" @click="loadDirectoryPicker"><RefreshCw :size="14" />刷新</button></div><div class="directory-picker-list"><button v-for="file in directoryPicker.files" :key="file.path || file.name" :class="['directory-picker-row', { disabled: file.type !== 'folder' }]" :disabled="file.type !== 'folder'" @dblclick="enterPickerDirectory(file)"><span><Folder v-if="file.type === 'folder'" :size="18" /><File v-else :size="18" /><strong>{{ file.name }}</strong></span><small>{{ file.type === 'folder' ? '双击进入目录' : '文件' }}</small><ChevronRight v-if="file.type === 'folder'" :size="15" /></button><div v-if="!directoryPicker.files.length && !directoryPicker.loading" class="kanban-empty">当前目录为空，仍可选择当前目录。</div></div><footer><button class="board-button quiet" @click="closeDirectoryPicker">取消</button><button class="board-button solid" :disabled="directoryPicker.loading" @click="selectPickerDirectory"><Check :size="15" />选择当前目录</button></footer></article></div>
-    <div v-if="matchTarget" class="board-modal-backdrop" @click.self="closeMatchModal"><article class="board-modal match-modal"><header><div><span class="board-kicker">TMDB MATCH PREVIEW</span><h2>{{ matchTarget.source === 'organization-batch' ? '批量纠错匹配' : matchTarget.source === 'organization' ? '媒体整理纠错' : '确认媒体匹配' }}</h2></div><button class="board-icon" @click="closeMatchModal">×</button></header><p class="settings-help">{{ matchTarget.source === 'organization-batch' ? `将为已选 ${selectedOrganizationKeys.length} 条记录使用同一个 TMDB 条目。` : `${matchTarget.job.title}：输入 TMDB ID 后先预览详情，确认无误再提交。` }}</p><div class="match-id-form"><label>媒体类型<select v-model="matchKind"><option value="movie">电影</option><option value="tv">电视剧</option></select></label><label>TMDB ID<input v-model="matchID" inputmode="numeric" placeholder="例如 603" @keyup.enter="previewMatchByID" /></label><button class="board-button solid" :disabled="matchPreviewBusy" @click="previewMatchByID"><Search :size="15" />{{ matchPreviewBusy ? '读取中' : '预览详情' }}</button></div><div v-if="matchPreview" class="tmdb-preview-card"><img v-if="matchPreview.poster_path" class="tmdb-preview-poster" :src="`/api/v1/tmdb/image?path=${encodeURIComponent(matchPreview.poster_path)}`" :alt="`${matchPreview.title} 海报`" /><div class="tmdb-preview-main"><strong>{{ matchPreview.title }}</strong><span>{{ matchPreview.year || '年份未知' }} · {{ matchPreview.kind === 'tv' ? '电视剧' : '电影' }} · TMDB #{{ matchPreview.id }}</span><small v-if="matchPreview.original_title">原名：{{ matchPreview.original_title }}</small><small v-if="matchPreview.kind === 'tv' && matchPreview.seasons?.length">剧集信息：{{ matchPreview.seasons.length }} 季</small><small v-if="matchPreview.episodeTitle || matchPreview.season !== undefined">剧集：S{{ String(matchPreview.season || 0).padStart(2, '0') }}-E{{ String(matchPreview.episode || 0).padStart(2, '0') }}{{ matchPreview.episodeTitle ? ` · ${matchPreview.episodeTitle}` : '' }}{{ matchSeasonBusy ? ' · 读取剧集详情…' : '' }}</small></div><p v-if="matchPreview.overview">{{ matchPreview.overview }}</p><p v-if="matchPreview.episodeOverview" class="tmdb-episode-overview">本集简介：{{ matchPreview.episodeOverview }}<template v-if="matchPreview.episodeAirDate"> · 播出：{{ matchPreview.episodeAirDate }}</template></p></div><div class="match-search"><input v-model="matchQuery" placeholder="也可以按片名搜索" @keyup.enter="searchMatchCandidates" /><button class="board-button quiet" @click="searchMatchCandidates"><Search :size="15" />搜索候选</button></div><div class="match-candidates"><button v-for="candidate in matchCandidates" :key="`${candidate.kind}-${candidate.id}`" class="match-candidate" @click="chooseMatch(candidate)"><strong>{{ candidate.title }}</strong><span>{{ candidate.year || '年份未知' }} · TMDB #{{ candidate.id }} · {{ candidate.kind === 'tv' ? '电视剧' : '电影' }}</span></button><div v-if="!matchCandidates.length" class="kanban-empty">输入片名可搜索候选，或直接输入 TMDB ID 预览。</div></div><footer><button class="board-button quiet" @click="closeMatchModal">取消</button><button class="board-button solid" :disabled="!matchPreview || matchPreviewBusy" @click="confirmMatchPreview"><Check :size="15" />确认并提交</button></footer></article></div>
+    <div v-if="matchTarget" class="board-modal-backdrop" @click.self="closeMatchModal"><article class="board-modal match-modal"><header><div><span class="board-kicker">TMDB MATCH PREVIEW</span><h2>{{ matchTarget.source === 'organization-batch' ? '批量纠错匹配' : matchTarget.source === 'organization' ? '媒体整理纠错' : '确认媒体匹配' }}</h2></div><button class="board-icon" @click="closeMatchModal">×</button></header><p class="settings-help">{{ matchTarget.source === 'organization-batch' ? `将为已选 ${selectedOrganizationKeys.length} 条记录使用同一个 TMDB 条目。` : `${matchTarget.job.title}：输入 TMDB ID 后先预览详情，确认无误再提交。` }}</p><div class="match-id-form"><label>媒体类型<select v-model="matchKind"><option value="movie">电影</option><option value="tv">电视剧</option></select></label><label>TMDB ID<input v-model="matchID" inputmode="numeric" placeholder="例如 603" @keyup.enter="previewMatchByID" /></label><button class="board-button solid" :disabled="matchPreviewBusy" @click="previewMatchByID"><Search :size="15" />{{ matchPreviewBusy ? '读取中' : '预览详情' }}</button></div><div v-if="matchPreview" class="tmdb-preview-card"><img v-if="matchPreview.poster_path" class="tmdb-preview-poster" :src="`/api/v1/tmdb/image?path=${encodeURIComponent(matchPreview.poster_path)}`" :alt="`${matchPreview.title} 海报`" /><div class="tmdb-preview-main"><strong>{{ matchPreview.title }}</strong><span>{{ matchPreview.year || '年份未知' }} · {{ matchPreview.kind === 'tv' ? '电视剧' : '电影' }} · TMDB #{{ matchPreview.id }}</span><small v-if="matchPreview.original_title">原名：{{ matchPreview.original_title }}</small><small v-if="matchPreview.kind === 'tv' && matchPreview.seasons?.length">剧集信息：{{ matchPreview.seasons.length }} 季</small><small v-if="matchPreview.episodeTitle || matchPreview.season !== undefined">剧集：S{{ String(matchPreview.season || 0).padStart(2, '0') }}-E{{ String(matchPreview.episode || 0).padStart(2, '0') }}{{ matchPreview.episodeTitle ? ` · ${matchPreview.episodeTitle}` : '' }}{{ matchSeasonBusy ? ' · 读取剧集详情…' : '' }}</small></div><p v-if="matchPreview.overview">{{ matchPreview.overview }}</p><p v-if="matchPreview.episodeOverview" class="tmdb-episode-overview">本集简介：{{ matchPreview.episodeOverview }}<template v-if="matchPreview.episodeAirDate"> · 播出：{{ matchPreview.episodeAirDate }}</template></p></div><div v-if="needsCorrectionPreview" class="correction-scope-panel"><div class="match-id-form"><label>纠错范围<select v-model="correctionScope" :disabled="matchSubmitting"><option value="work">整部作品（包含已跳过文件）</option><option v-if="matchPreview?.kind === 'tv'" value="season">指定整季</option><option v-if="matchTarget.record?.remote_id" value="file">当前文件</option></select></label><label v-if="correctionScope === 'season'">季号<input v-model.number="correctionSeason" type="number" min="0" max="99" /></label><button class="board-button quiet" :disabled="!matchPreview || correctionBusy" @click="previewCorrection">刷新纠错范围</button></div><p v-if="correctionBusy" class="settings-help">正在核对全部文件及目标路径…</p><p v-else-if="correctionError" class="settings-help" role="alert">{{ correctionError }}</p><template v-else-if="correctionPreview"><p class="settings-help">共 {{ correctionPreview.total }} 个文件，已有 {{ correctionPreview.already_correct }} 个匹配正确。{{ correctionPreview.cloud ? '同时校正 115 分类目录。' : '' }}</p><details><summary>查看文件及整理路径</summary><ul class="correction-file-list"><li v-for="item in correctionPreview.items" :key="item.remote_id"><strong>{{ item.name }}</strong><span>{{ item.skip || '重新整理' }}</span><code>{{ item.output }}</code></li></ul></details></template></div><div class="match-search"><input v-model="matchQuery" placeholder="也可以按片名搜索" @keyup.enter="searchMatchCandidates" /><button class="board-button quiet" @click="searchMatchCandidates"><Search :size="15" />搜索候选</button></div><div class="match-candidates"><button v-for="candidate in matchCandidates" :key="`${candidate.kind}-${candidate.id}`" class="match-candidate" @click="chooseMatch(candidate)"><strong>{{ candidate.title }}</strong><span>{{ candidate.year || '年份未知' }} · TMDB #{{ candidate.id }} · {{ candidate.kind === 'tv' ? '电视剧' : '电影' }}</span></button><div v-if="!matchCandidates.length" class="kanban-empty">输入片名可搜索候选，或直接输入 TMDB ID 预览。</div></div><footer><button class="board-button quiet" @click="closeMatchModal">取消</button><button class="board-button solid" :disabled="!matchPreview || matchPreviewBusy || matchSubmitting || correctionBusy || (needsCorrectionPreview && !correctionPreview)" @click="confirmMatchPreview"><Check :size="15" />{{ matchSubmitting ? '提交中…' : '确认并提交' }}</button></footer></article></div>
     <div v-if="deletePreview.open" class="board-modal-backdrop" @click.self="closeDeletePreview"><article class="board-modal delete-modal"><header><div><span class="board-kicker">DELETE PREVIEW</span><h2>确认删除媒体记录</h2></div><button class="board-icon" @click="closeDeletePreview">×</button></header><p class="settings-help">删除前已生成联动预览。共 {{ deletePreview.items.length }} 条记录，执行后会按当前删除策略处理成品、源文件和关联元数据。</p><div class="delete-preview-list"><article v-for="item in deletePreview.items" :key="item.remoteID"><strong>{{ item.title }}</strong><code>{{ item.output || '尚未生成本地成品路径' }}</code><small v-if="item.retained?.length">保留项：{{ item.retained.join('；') }}</small><small v-if="item.assets?.length">元数据：{{ item.assets.join('；') }}</small></article></div><footer><button class="board-button quiet" :disabled="deletePreview.busy" @click="closeDeletePreview">取消</button><button class="board-button solid danger-button" :disabled="deletePreview.busy" @click="confirmOrganizationDelete"><Database :size="15" />{{ deletePreview.busy ? '删除中…' : '确认删除' }}</button></footer></article></div>
     <div v-if="operation.open" class="board-modal-backdrop" @click.self="closeFileOperation"><article class="board-modal"><header><div><span class="board-kicker">FILE OPERATION</span><h2>{{ operation.action === 'mkdir' ? '新建目录' : operation.action === 'rename' ? '重命名' : operation.action === 'move' ? '移动' : operation.action === 'copy' ? '复制' : '删除' }}</h2></div><button class="board-icon" @click="closeFileOperation">×</button></header><p class="settings-help">{{ operation.scope === '115' ? '115 分类目录操作会先生成预览，再按摘要执行。' : '本地 STRM 操作只允许处理已关联的媒体文件。' }}<br />当前对象：{{ operation.label }}</p><label v-if="operation.action !== 'delete'">{{ operation.action === 'move' || operation.action === 'copy' ? '目标目录（115 CID 或本地相对目录）' : operation.action === 'rename' ? '新名称' : '新目录名称' }}<input v-model="operation.target" :placeholder="operation.action === 'mkdir' ? '例如：华语电影' : '输入目标'" /></label><div v-if="operation.previewed" class="operation-preview"><strong>预览变更</strong><div v-for="change in operation.changes" :key="`${change.source}-${change.target}`"><code>{{ change.source || '-' }}</code><ArrowRight :size="14" /><code>{{ change.target || change.name || '-' }}</code></div></div><footer><button class="board-button quiet" @click="closeFileOperation">取消</button><button v-if="!operation.previewed" class="board-button solid" :disabled="operation.busy || (operation.action !== 'delete' && !operation.target.trim())" @click="previewFileOperation"><RefreshCw :size="15" />预览范围</button><button v-else class="board-button solid" :disabled="operation.busy" @click="executeFileOperation"><Check :size="15" />确认执行</button></footer></article></div>
     <div v-if="notice" class="board-toast"><Check :size="16" />{{ notice }}</div>

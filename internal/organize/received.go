@@ -10,7 +10,6 @@ import (
 
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
-	"github.com/local/115-direct/internal/tmdb"
 )
 
 type ReceivedOrganizeResult struct {
@@ -126,23 +125,12 @@ func (s *Service) QueueReceivedMode(ctx context.Context, full bool) (*ReceivedOr
 			result.NeedsConfirmation++
 			continue
 		}
-		var details *tmdb.Details
-		if hint.TMDBID > 0 {
-			details, err = s.detailsByID(ctx, hint.TMDBID, hint.Kind)
-			if err != nil {
-				result.NeedsConfirmation++
-				continue
-			}
-		}
 		id, err := randomID(12)
 		if err != nil {
 			return nil, err
 		}
 		raw, _ := json.Marshal(files)
-		job := &store.TransferJob{ID: id, Source: "inbox", Sender: "手动整理接收目录", Status: "queued", StageCID: entry.ID, TMDBKind: hint.Kind, TMDBID: hint.TMDBID, Title: first(hint.Title, entry.Name), Expected: raw, Actual: raw}
-		if details != nil {
-			job.TMDBKind, job.TMDBID, job.Title = details.Kind, details.ID, details.Title
-		}
+		job := &store.TransferJob{ID: id, Source: "inbox", Sender: "手动整理接收目录", Status: "queued", StageCID: entry.ID, Title: entry.Name, Expected: raw, Actual: raw}
 		if err := s.Store.CreateJob(ctx, job); err != nil {
 			return nil, err
 		}

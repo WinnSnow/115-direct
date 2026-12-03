@@ -107,28 +107,53 @@ func (s *Service) Submit(ctx context.Context, source, sender, shareURL, shareCod
 }
 
 func (s *Service) Confirm(ctx context.Context, id, kind string, tmdbID int64) error {
-	if kind != "movie" && kind != "tv" {
-		return fmt.Errorf("kind must be movie or tv")
+	_, err := s.ConfirmMatch(ctx, id, kind, tmdbID)
+	return err
+}
+
+func (s *Service) ConfirmMatch(ctx context.Context, id, kind string, tmdbID int64) (*store.TransferJob, error) {
+	s.operationMu.Lock()
+	defer s.operationMu.Unlock()
+	if (kind != "movie" && kind != "tv") || tmdbID <= 0 {
+		return nil, fmt.Errorf("请输入有效的媒体类型和 TMDB ID")
 	}
-	job, err := s.Store.GetJob(ctx, id)
+	r := CorrectionRequest{JobID: id, Kind: kind, TMDBID: tmdbID, Scope: "work"}
+	ids, job, _, err := s.correctionSelection(ctx, r)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	job.TMDBKind, job.TMDBID, job.Status, job.Error = kind, tmdbID, "received", ""
-	if err := s.Store.UpdateJob(ctx, job); err != nil {
-		return err
+	if len(ids) > 0 {
+		p, _, err := s.correctionPlan(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		return s.queueCorrection(ctx, p)
+	}
+	d, err := s.TMDB.Details(ctx, kind, tmdbID)
+	if err != nil {
+		return nil, err
 	}
 	hint := tmdb.ExtractHint(job.Title)
 	_ = s.Store.GetSetting(ctx, "recognition-hint:"+job.ID, &hint)
-	if hint.Title != "" {
-		raw, _ := json.Marshal(tmdb.Candidate{Kind: kind, ID: tmdbID, Title: job.Title, Reasons: []string{"人工确认"}})
-		_ = s.Store.PutCached(ctx, matchCacheKey(hint), "match", hint.Title, raw)
+	job.TMDBKind, job.TMDBID, job.Status, job.Error = kind, tmdbID, "received", ""
+	if err := s.Store.UpdateJob(ctx, job); err != nil {
+		return nil, err
 	}
+	s.cacheConfirmedMatch(ctx, hint, d)
 	s.Enqueue(id)
-	return nil
+	return job, nil
 }
 
 func (s *Service) Retry(ctx context.Context, id string) error {
+	s.operationMu.Lock()
+	defer s.operationMu.Unlock()
+	return s.retryLocked(ctx, id)
+}
+func (s *Service) retryLocked(ctx context.Context, id string) error {
+	var correctionID string
+	if err := s.Store.GetSetting(ctx, "correction-job:"+id, &correctionID); err == nil && correctionID != "" {
+		id = correctionID
+	}
 	job, err := s.Store.GetJob(ctx, id)
 	if err != nil {
 		return err
@@ -268,8 +293,24 @@ func (s *Service) process(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	var correctionID string
+	if err := s.Store.GetSetting(ctx, "correction-job:"+job.ID, &correctionID); err == nil && correctionID != "" {
+		job, err = s.Store.GetJob(ctx, correctionID)
+		if err != nil {
+			return err
+		}
+	}
 	fail := func(err error) error {
 		job.Status, job.Error = "failed", err.Error()
+		if job.Source == "manual" {
+			var p OrganizePlan
+			if json.Unmarshal(job.Actual, &p) == nil && p.Correction != nil && p.Correction.Whole && p.Correction.ParentJobID != "" {
+				if parent, e := s.Store.GetJob(context.Background(), p.Correction.ParentJobID); e == nil {
+					parent.Status, parent.Error = "failed", "纠错任务 "+job.ID+"："+err.Error()
+					_ = s.Store.UpdateJob(context.Background(), parent)
+				}
+			}
+		}
 		_ = s.Store.UpdateJob(context.Background(), job)
 		s.notify(job, "整理失败", err.Error())
 		return err
@@ -283,6 +324,9 @@ func (s *Service) process(ctx context.Context, id string) error {
 		return s.processLocal(ctx, cfg, job, fail)
 	}
 	if job.Source == "manual" {
+		if job.Status == "completed" {
+			return nil
+		}
 		return s.processManual(ctx, s.Directories(ctx), job, fail)
 	}
 	if job.Source == "scrape" {
@@ -444,6 +488,14 @@ func (s *Service) process(ctx context.Context, id string) error {
 	if details == nil {
 		return nil
 	}
+	if details.Kind == "movie" {
+		for _, file := range entries {
+			if _, episodic := parseEpisode(file.Entry.Name); classify(file.Entry.Name) == Video && episodic {
+				job.Status, job.Error = "waiting_match", "文件包含明确季集标记，与电影类型冲突，请选择电视剧"
+				return s.Store.UpdateJob(ctx, job)
+			}
+		}
+	}
 	job.Status = "organizing"
 	job.Title = details.Title
 	_ = s.Store.UpdateJob(ctx, job)
@@ -489,7 +541,7 @@ func (s *Service) process(ctx context.Context, id string) error {
 	if err := s.Store.UpdateJob(ctx, job); err != nil {
 		return err
 	}
-	s.notify(job, "整理完成", fmt.Sprintf("%s，已生成并刮削 %d 个本地 STRM；115 接收原件保留", details.Title, len(media)))
+	s.notifyOrganized(ctx, job, details, media)
 	return nil
 }
 
@@ -680,25 +732,16 @@ func (s *Service) walk(ctx context.Context, cid, prefix string) ([]sourceFile, e
 }
 
 func (s *Service) resolve(ctx context.Context, job *store.TransferJob, files []sourceFile) (*tmdb.Details, error) {
+	hint := recognitionHint(job.Title, files)
+	if job.TMDBID > 0 && (job.TMDBKind == "movie" || job.TMDBKind == "tv") {
+		return s.TMDB.Details(ctx, job.TMDBKind, job.TMDBID)
+	}
 	if job.TMDBID > 0 {
-		var details *tmdb.Details
-		var err error
-		if job.TMDBKind == "movie" || job.TMDBKind == "tv" {
-			details, err = s.TMDB.Details(ctx, job.TMDBKind, job.TMDBID)
-		} else {
-			details, err = s.detailsByID(ctx, job.TMDBID, "")
-		}
-		if err != nil {
-			return nil, err
-		}
-		job.TMDBKind, job.TMDBID = details.Kind, details.ID
-		_ = s.Store.UpdateJob(ctx, job)
-		return details, nil
+		hint.TMDBID = job.TMDBID
 	}
 	job.Status = "matching"
 	_ = s.Store.UpdateJob(ctx, job)
 	s.Store.Audit(ctx, "recognition", "开始识别任务 "+job.ID+" · "+job.Title)
-	hint := recognitionHint(job.Title, files)
 	if job.TMDBKind != "" {
 		hint.Kind = job.TMDBKind
 	}
@@ -707,17 +750,28 @@ func (s *Service) resolve(ctx context.Context, job *store.TransferJob, files []s
 		return nil, err
 	}
 	if hint.TMDBID > 0 {
-		details, err := s.detailsByID(ctx, hint.TMDBID, hint.Kind)
+		details, candidates, err := s.recognizeID(ctx, hint)
 		if err != nil {
 			return nil, err
 		}
+		if details == nil {
+			job.Candidates, _ = json.Marshal(candidates)
+			job.Status, job.Error = "waiting_match", "TMDB 编号的类型或作品信息存在冲突，请确认匹配"
+			if err := s.Store.UpdateJob(ctx, job); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
 		job.TMDBKind, job.TMDBID, job.Error, job.Candidates = details.Kind, details.ID, "", nil
-		_ = s.Store.UpdateJob(ctx, job)
+		if err := s.Store.UpdateJob(ctx, job); err != nil {
+			return nil, err
+		}
+		s.Store.Audit(ctx, "recognition", fmt.Sprintf("编号识别 %s → %s/%d；已核对类型、片名和年份；任务 %s", hint.Title, details.Kind, details.ID, job.ID))
 		return details, nil
 	}
 	if raw, hit, err := s.Store.Cached(ctx, matchCacheKey(hint)); err == nil && hit {
 		var match tmdb.Candidate
-		if json.Unmarshal(raw, &match) == nil && match.ID > 0 && (match.Kind == "movie" || match.Kind == "tv") {
+		if json.Unmarshal(raw, &match) == nil && match.ID > 0 && (match.Kind == "movie" || match.Kind == "tv") && (hint.Kind == "" || hint.Kind == match.Kind) {
 			details, err := s.TMDB.Details(ctx, match.Kind, match.ID)
 			if err == nil {
 				job.TMDBKind, job.TMDBID = match.Kind, match.ID
@@ -803,12 +857,16 @@ func hasHan(value string) bool {
 func recognitionHint(folder string, files []sourceFile) tmdb.Hint {
 	folderHint := tmdb.ExtractHint(folder)
 	best := folderHint
+	kind := folderHint.Kind
 	bestScore := hintSignal(folderHint, false)
 	for _, file := range files {
 		if classify(file.Entry.Name) != Video {
 			continue
 		}
 		candidate := tmdb.ExtractHint(file.Entry.Name)
+		if candidate.Kind == "tv" || tmdb.ExtractHint(file.Relative).Kind == "tv" {
+			kind = "tv"
+		}
 		if candidate.Title == "" {
 			continue
 		}
@@ -820,6 +878,10 @@ func recognitionHint(folder string, files []sourceFile) tmdb.Hint {
 	}
 	if best.Title == "" {
 		best = folderHint
+	}
+	// Title selection must not discard structural evidence from another file.
+	if kind != "" {
+		best.Kind = kind
 	}
 	return best
 }
@@ -870,23 +932,34 @@ func hintSignal(h tmdb.Hint, fromFile bool) int {
 }
 
 func matchCacheKey(h tmdb.Hint) string {
-	return store.ContentHash([]byte(fmt.Sprintf("match:%s:%s:%d", strings.ToLower(strings.TrimSpace(h.Title)), h.Kind, h.Year)))
+	return store.ContentHash([]byte(fmt.Sprintf("match:v2:%s:%s:%d", strings.ToLower(strings.TrimSpace(h.Title)), h.Kind, h.Year)))
 }
 
 func (s *Service) detailsByID(ctx context.Context, id int64, preferredKind string) (*tmdb.Details, error) {
-	kinds := []string{"movie", "tv"}
-	if preferredKind == "tv" {
-		kinds = []string{"tv", "movie"}
+	if preferredKind == "movie" || preferredKind == "tv" {
+		return s.TMDB.Details(ctx, preferredKind, id)
 	}
+	kinds := []string{"movie", "tv"}
 	var firstErr error
+	var found *tmdb.Details
 	for _, kind := range kinds {
 		details, err := s.TMDB.Details(ctx, kind, id)
 		if err == nil {
-			return details, nil
+			if found != nil {
+				return nil, fmt.Errorf("TMDB ID %d 同时存在电影和电视剧，请指定类型", id)
+			}
+			found = details
+			continue
+		}
+		if !strings.Contains(err.Error(), "TMDB HTTP 404:") {
+			return nil, err
 		}
 		if firstErr == nil {
 			firstErr = err
 		}
+	}
+	if found != nil {
+		return found, nil
 	}
 	return nil, fmt.Errorf("TMDB ID %d 既不是电影也不是电视剧: %w", id, firstErr)
 }

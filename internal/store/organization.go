@@ -204,6 +204,17 @@ func (s *Store) OrganizationRecords(ctx context.Context, filter RecordFilter) ([
 		if len(parts) != 3 {
 			continue
 		}
+		if current, ok := byLink[b.Item.Media.RemoteID]; ok && e.Status == "completed" {
+			// Completed historical identities stay in the audit journal, while the
+			// organization page represents the current result after a correction.
+			if current.Kind != b.Item.Link.Kind || current.TMDBID != b.Item.Link.TMDBID || current.OutputPath != b.Item.Link.OutputPath {
+				continue
+			}
+			b.Item.Link = current
+			if m, ok := byMedia[current.RemoteID]; ok {
+				b.Item.Media = m
+			}
+		}
 		r := makeRecord(e.ID, parts[1], b.Item, e.UpdatedAt)
 		r.Status = "running"
 		if e.Status == "completed" {
@@ -263,6 +274,15 @@ func (s *Store) OrganizationRecords(ctx context.Context, filter RecordFilter) ([
 			}
 			if id == "" || pairs[j.ID+":"+id] {
 				continue
+			}
+			if current, ok := byLink[id]; ok && j.Status == "completed" && item.Link.OutputPath != "" && (item.Skip == "" || item.Skip == "已完成相同整理") {
+				if current.Kind != item.Link.Kind || current.TMDBID != item.Link.TMDBID || current.OutputPath != item.Link.OutputPath {
+					continue
+				}
+				item.Link = current
+				if m, ok := byMedia[id]; ok {
+					item.Media = m
+				}
 			}
 			r := makeRecord("job:"+j.ID+":"+id, j.ID, item, j.UpdatedAt)
 			r.Status = "success"

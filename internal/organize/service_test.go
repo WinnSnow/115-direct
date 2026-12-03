@@ -37,6 +37,7 @@ func (p *reconcilePan) Mkdir(_ context.Context, parent, name string) (string, er
 	return id, nil
 }
 func (p *reconcilePan) Move(_ context.Context, target string, ids ...string) error {
+nextFile:
 	for _, id := range ids {
 		for parent, entries := range p.children {
 			for i, entry := range entries {
@@ -47,7 +48,7 @@ func (p *reconcilePan) Move(_ context.Context, target string, ids ...string) err
 				entry.ParentID = target
 				p.children[target] = append(p.children[target], entry)
 				p.moves = append(p.moves, id+"->"+target)
-				break
+				continue nextFile
 			}
 		}
 	}

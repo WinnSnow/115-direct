@@ -71,7 +71,7 @@ func TestWeComMessageRepliesAndShareRecognitionSettings(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
 	h.handleText("user1", "https://115.com/s/abc?password=fx1234 tmdb:tv:229192")
-	if len(replies) != 1 || !strings.Contains(replies[0], "已创建转存任务") {
+	if len(replies) != 1 || !strings.Contains(replies[0], "链接收到了") {
 		t.Fatal("first reply wrong")
 	}
 	h.handleText("user1", "https://115cdn.com/s/abc 提取码：fx1234")
@@ -92,7 +92,7 @@ func TestWeComMessageRepliesAndShareRecognitionSettings(t *testing.T) {
 	}
 	p.files = append(p.files, pan115.ShareFile{Relative: "Show.S01E02.mkv", Entry: pan115.Entry{ID: "two", Name: "Show.S01E02.mkv", Size: 2}})
 	h.handleText("user1", "检查更新 https://115.com/s/abc?password=fx1234")
-	if !strings.Contains(replies[3], "检测到分享更新") || p.checks != 2 {
+	if !strings.Contains(replies[3], "发现了新内容") || p.checks != 2 {
 		t.Fatal("force check or update reply missing")
 	}
 	disabled := false

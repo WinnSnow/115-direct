@@ -2,6 +2,27 @@ package tmdb
 
 import "testing"
 
+func TestMatchingWithoutYearAndKnownTypeConflicts(t *testing.T) {
+	for _, kind := range []string{"", "tv"} {
+		got := Rank(Hint{Title: "醉梦", Kind: kind}, []Candidate{{Kind: "tv", ID: 279923, Title: "醉梦", Year: 2026}})
+		if _, ok := AutoMatch(got); !ok {
+			t.Fatalf("missing year blocked exact match: %+v", got)
+		}
+	}
+	got := Rank(Hint{Title: "醉梦", Kind: "tv", Year: 2026}, []Candidate{{Kind: "movie", ID: 279923, Title: "醉梦", Year: 2026}})
+	if _, ok := AutoMatch(got); ok {
+		t.Fatal("known type conflict accepted")
+	}
+	got = Rank(Hint{Title: "醉梦", Kind: "tv"}, []Candidate{{Kind: "tv", ID: 1, Title: "醉梦", Year: 2026}, {Kind: "tv", ID: 2, Title: "醉梦", Year: 2020}})
+	if _, ok := AutoMatch(got); ok {
+		t.Fatal("ambiguous missing-year results accepted")
+	}
+	h := ExtractHint("醉梦 电视剧 {tmdb-279923}")
+	if h.Kind != "tv" || h.Title != "醉梦" || h.TMDBID != 279923 {
+		t.Fatalf("TV label lost: %+v", h)
+	}
+}
+
 func TestRankAndAutoMatch(t *testing.T) {
 	hint := ExtractHint("流浪地球 2 (2023) 2160p WEB-DL")
 	candidates := Rank(hint, []Candidate{

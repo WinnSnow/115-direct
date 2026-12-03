@@ -49,6 +49,30 @@ func (s *Server) organizeExecute(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 202, j)
 }
+func (s *Server) correctionPreview(w http.ResponseWriter, r *http.Request) {
+	var req organize.CorrectionRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	p, err := s.Jobs.PreviewCorrection(r.Context(), req)
+	if err != nil {
+		writeError(w, 400, "correction_preview_failed", err.Error())
+		return
+	}
+	writeJSON(w, 200, p)
+}
+func (s *Server) correctionExecute(w http.ResponseWriter, r *http.Request) {
+	var req organize.CorrectionRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	j, err := s.Jobs.SubmitCorrection(r.Context(), req)
+	if err != nil {
+		writeError(w, 400, "correction_failed", err.Error())
+		return
+	}
+	writeJSON(w, 202, map[string]any{"ok": true, "job": j})
+}
 func (s *Server) templatePreview(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Template string            `json:"template"`

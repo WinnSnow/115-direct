@@ -9,6 +9,41 @@ import (
 	"time"
 )
 
+func TestOrganizationRecordsOmitsSupersededPlanAndExecution(t *testing.T) {
+	st, ctx := testStore(t), context.Background()
+	media := MediaEntry{ID: "stable", RemoteID: "episode", Name: "Dream.S01E02.mkv", RemotePath: "电视剧/国产剧/醉梦/Dream.S01E02.mkv"}
+	old := MediaLink{RemoteID: media.RemoteID, Kind: "movie", TMDBID: 279923, OutputPath: "/library/电影/Che.strm"}
+	current := MediaLink{RemoteID: media.RemoteID, Kind: "tv", TMDBID: 279923, Season: 1, Episode: 2, OutputPath: "/library/电视剧/醉梦/S01E02.strm"}
+	if err := st.PutMedia(ctx, media); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutLink(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []struct {
+		id   string
+		link MediaLink
+	}{{"old", old}, {"corrected", current}} {
+		item := organizationItem{Media: media, Link: entry.link}
+		raw, _ := json.Marshal(organizationPlan{Items: []organizationItem{item}})
+		job := &TransferJob{ID: entry.id, Status: "completed", Source: "manual", Actual: raw}
+		if err := st.CreateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpdateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		body, _ := json.Marshal(map[string]organizationItem{"item": item})
+		if err := st.PutExecution(ctx, Execution{ID: "organize:" + entry.id + ":" + media.RemoteID, Kind: "organize", Status: "completed", Body: body}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, total, err := st.OrganizationRecords(ctx, RecordFilter{})
+	if err != nil || total != 1 || rows[0].Kind != "tv" || rows[0].Episode != 2 {
+		t.Fatalf("superseded result visible: %+v %d %v", rows, total, err)
+	}
+}
+
 func TestOrganizationRecordsHistoryPaginationAndSecretProjection(t *testing.T) {
 	st, ctx := testStore(t), context.Background()
 	for i := 0; i < 510; i++ {
