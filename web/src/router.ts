@@ -1,6 +1,6 @@
 import { reactive } from 'vue'
 
-export type RouteSection = 'dashboard' | 'ingest' | 'organize' | 'files' | 'observability' | 'policies' | 'settings'
+export type RouteSection = 'dashboard' | 'ingest' | 'organize' | 'files' | 'observability' | 'policies' | 'settings' | 'demo'
 export type IngestTab = 'transfers' | 'uploads' | 'sync'
 export type OrganizeTab = 'records' | 'reviews' | 'executions'
 export type ObservabilityTab = 'logs' | 'playback' | 'transfers' | 'cache'
@@ -21,6 +21,7 @@ const VALID_TABS: Record<RouteSection, string[]> = {
   observability: ['logs', 'playback', 'transfers', 'cache'],
   policies: ['version', 'templates', 'classification'],
   settings: ['pan', 'directories', 'jellyfin', 'tmdb', 'wecom', 'uploads', 'cms', 'advanced', 'users'],
+  demo: ['obsidian', 'linear', 'frost'],
 }
 
 function parseLocation(): RouteState {

@@ -113,6 +113,17 @@ func (s *Store) Execution(ctx context.Context, id string) (*Execution, error) {
 func (s *Store) Executions(ctx context.Context) ([]Execution, error) {
 	return s.listExecutions(ctx, `SELECT id,kind,status,body,error,updated_at FROM execution_steps ORDER BY CASE WHEN status='completed' THEN 1 ELSE 0 END, updated_at DESC LIMIT 500`)
 }
+func (s *Store) DeleteExecution(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM execution_steps WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
 func (s *Store) RecoverableExecutions(ctx context.Context) ([]Execution, error) {
 	return s.listExecutions(ctx, `SELECT id,kind,status,body,error,updated_at FROM execution_steps WHERE status!='completed' AND error='' ORDER BY updated_at`)
 }

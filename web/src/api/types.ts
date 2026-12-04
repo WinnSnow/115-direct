@@ -171,8 +171,14 @@ export interface DeletionReview {
 export interface ExecutionStep {
   id: string
   kind: string
+  kind_label?: string
   status: string
+  title?: string
+  item?: string
+  target_path?: string
+  source?: string
   error?: string
+  error_summary?: string
   updated_at: string
 }
 

@@ -10,6 +10,7 @@ import ToastStack from './components/ToastStack.vue'
 import { route } from './router'
 import { appStore, refreshGlobalSummary, restoreSession } from './stores/app'
 import DashboardView from './views/DashboardView.vue'
+import DesignDemoView from './views/DesignDemoView.vue'
 import FilesView from './views/FilesView.vue'
 import IngestView from './views/IngestView.vue'
 import LoginView from './views/LoginView.vue'
@@ -35,7 +36,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="!appStore.initialized" class="boot-screen">
+  <DesignDemoView v-if="route.section === 'demo'" />
+
+  <div v-else-if="!appStore.initialized" class="boot-screen">
     <div class="boot-card">
       <span class="boot-mark"><Cloud :size="22" /></span>
       <LoaderCircle :size="20" class="spin" />

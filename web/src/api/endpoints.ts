@@ -194,6 +194,8 @@ export const organizeApi = {
   executions: () => apiRequest<{ items: ExecutionStep[] }>('/api/v1/executions'),
   retryExecution: (id: string) =>
     apiRequest<{ ok: boolean }>(`/api/v1/executions/${encodeURIComponent(id)}/retry`, { method: 'POST', body: '{}' }),
+  deleteExecution: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/executions/${encodeURIComponent(id)}`, { method: 'DELETE', body: '{}' }),
   mediaLinks: () =>
     apiRequest<{
       media: Array<{ id: string; remote_id: string; name: string; strm_path: string; remote_path: string; missing_count: number }>

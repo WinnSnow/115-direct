@@ -105,6 +105,7 @@ func (s *Server) Handler() http.Handler {
 		api.Post("/api/v1/deletion-reviews/{id}", s.resolveReview)
 		api.Get("/api/v1/executions", s.executions)
 		api.Post("/api/v1/executions/{id}/retry", s.retryExecution)
+		api.Delete("/api/v1/executions/{id}", s.deleteExecution)
 		api.Post("/api/v1/files/preview", s.filePreview)
 		api.Post("/api/v1/files/execute", s.fileExecute)
 		api.Get("/api/v1/logs", s.listLogs)

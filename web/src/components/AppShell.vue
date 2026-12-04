@@ -100,6 +100,7 @@ function iconFor(id: RouteSection) {
     observability: Activity,
     policies: SlidersHorizontal,
     settings: Settings,
+    demo: LayoutDashboard,
   }
   return map[id]
 }
