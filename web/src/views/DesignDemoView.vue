@@ -15,8 +15,8 @@ const schemes: Array<{ id: SchemeId; num: string; name: string; tag: string; def
 ]
 
 const activeScheme = computed<SchemeId>(() => {
-  if (route.sub === 'linear' || route.sub === 'frost') return route.sub
-  return 'obsidian'
+  if (route.sub === 'obsidian' || route.sub === 'linear' || route.sub === 'frost') return route.sub
+  return 'frost'
 })
 
 const viewMode = ref<'login' | 'console'>(route.query.view === 'console' ? 'console' : 'login')
@@ -121,9 +121,9 @@ function toggleColor() {
     </button>
 
     <!-- Full-Bleed Design Canvas -->
-    <DemoObsidian v-if="activeScheme === 'obsidian'" :view="viewMode" :mode="colorMode" />
-    <DemoLinear v-else-if="activeScheme === 'linear'" :view="viewMode" :mode="colorMode" />
-    <DemoFrost v-else :view="viewMode" :mode="colorMode" />
+    <DemoObsidian v-if="activeScheme === 'obsidian'" :view="viewMode" :mode="colorMode" @switch-view="setView" />
+    <DemoLinear v-else-if="activeScheme === 'linear'" :view="viewMode" :mode="colorMode" @switch-view="setView" />
+    <DemoFrost v-else :view="viewMode" :mode="colorMode" @switch-view="setView" />
   </div>
 </template>
 
