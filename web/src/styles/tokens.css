@@ -1,0 +1,91 @@
+/* 115 Direct v2 Design Tokens — Media Ops Console */
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --bg-canvas: #0b0f17;
+  --bg-sidebar: #0e1420;
+  --bg-surface: #131b29;
+  --bg-elevated: #192436;
+  --bg-inset: #0d131f;
+  --bg-glass: rgba(11, 15, 23, 0.82);
+
+  --border-subtle: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.28);
+  --border-focus: #34d399;
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --text-inverse: #052e22;
+
+  --accent: #34d399;
+  --accent-hover: #2ec28b;
+  --accent-soft: rgba(52, 211, 153, 0.13);
+  --accent-border: rgba(52, 211, 153, 0.34);
+
+  --status-ok: #34d399;
+  --status-ok-bg: rgba(52, 211, 153, 0.13);
+  --status-info: #60a5fa;
+  --status-info-bg: rgba(96, 165, 250, 0.14);
+  --status-warn: #f59e0b;
+  --status-warn-bg: rgba(245, 158, 11, 0.14);
+  --status-danger: #f87171;
+  --status-danger-bg: rgba(248, 113, 113, 0.14);
+  --status-neutral: #94a3b8;
+  --status-neutral-bg: rgba(148, 163, 184, 0.14);
+
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.24);
+  --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.34);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.52);
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  --sidebar-width: 244px;
+  --sidebar-collapsed: 72px;
+  --topbar-height: 60px;
+
+  --font-sans: Inter, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --bg-canvas: #f4f7f6;
+  --bg-sidebar: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-elevated: #edf3f0;
+  --bg-inset: #f7faf9;
+  --bg-glass: rgba(244, 247, 246, 0.88);
+
+  --border-subtle: #dce5e1;
+  --border-strong: #c0cfc9;
+  --border-focus: #059669;
+
+  --text-primary: #0f241d;
+  --text-secondary: #486058;
+  --text-muted: #6f867d;
+  --text-inverse: #ffffff;
+
+  --accent: #059669;
+  --accent-hover: #047857;
+  --accent-soft: rgba(5, 150, 105, 0.1);
+  --accent-border: rgba(5, 150, 105, 0.3);
+
+  --status-ok: #059669;
+  --status-ok-bg: rgba(5, 150, 105, 0.1);
+  --status-info: #2563eb;
+  --status-info-bg: rgba(37, 99, 235, 0.1);
+  --status-warn: #b45309;
+  --status-warn-bg: rgba(217, 119, 6, 0.12);
+  --status-danger: #dc2626;
+  --status-danger-bg: rgba(220, 38, 38, 0.1);
+  --status-neutral: #52675f;
+  --status-neutral-bg: rgba(82, 103, 95, 0.1);
+
+  --shadow-sm: 0 1px 4px rgba(15, 36, 29, 0.06);
+  --shadow-md: 0 8px 24px rgba(15, 36, 29, 0.08);
+  --shadow-lg: 0 20px 54px rgba(15, 36, 29, 0.16);
+}

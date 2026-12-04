@@ -1,0 +1,560 @@
+<script setup lang="ts">
+import { Cloud, FileVideo, Folder, Plus, RefreshCw, Settings, Trash2, Upload } from 'lucide-vue-next'
+import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { ingestApi } from '../../api/endpoints'
+import type { UploadConfig, UploadSession, UploadTask } from '../../api/types'
+import StatusBadge from '../../components/StatusBadge.vue'
+import { navigateTo } from '../../router'
+import { canWrite, openDirectoryPicker, pushToast, reportError } from '../../stores/app'
+import { formatBytes, formatDateTime } from '../../utils/format'
+
+const RESUME_KEY = 'direct-v2-upload-sessions'
+const CHUNK_SIZE = 32 * 1024 * 1024
+
+const config = reactive<UploadConfig>({
+  enabled: false,
+  local_dir: '/media/115-upload',
+  target_cid: '',
+  channel: 'auto',
+  scan_interval_seconds: 30,
+  stable_seconds: 30,
+})
+
+const overrideTargetCID = ref('')
+const overrideChannel = ref<'' | 'auto' | 'open_oauth' | 'cookie'>('')
+const sessions = ref<UploadSession[]>([])
+const tasks = ref<UploadTask[]>([])
+const dragging = ref(false)
+const fileInput = ref<HTMLInputElement | null>(null)
+const activeFiles = new Map<string, Promise<void>>()
+let timer = 0
+
+function readResumeList(): Array<{ id: string; name: string; size: number; lastModified: number }> {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(RESUME_KEY) || '[]')
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function rememberResume(file: File, id: string) {
+  const list = readResumeList().filter(i => i.id !== id)
+  list.unshift({ id, name: file.name, size: file.size, lastModified: file.lastModified })
+  window.localStorage.setItem(RESUME_KEY, JSON.stringify(list.slice(0, 50)))
+}
+
+function forgetResume(id: string) {
+  const list = readResumeList().filter(i => i.id !== id)
+  window.localStorage.setItem(RESUME_KEY, JSON.stringify(list))
+}
+
+function mergeSession(session: UploadSession) {
+  const idx = sessions.value.findIndex(s => s.id === session.id)
+  if (idx >= 0) sessions.value.splice(idx, 1, session)
+  else sessions.value.unshift(session)
+}
+
+function sessionProgress(session: UploadSession): number {
+  if (['queued', 'remote_uploading', 'completed'].includes(session.status)) return 100
+  if (!session.total_size) return session.status === 'receiving' ? 0 : 100
+  return Math.min(100, Math.round((session.received_size / session.total_size) * 100))
+}
+
+function canCancel(session: UploadSession): boolean {
+  return ['created', 'receiving', 'ready'].includes(session.status) || (session.status === 'failed' && !session.upload_task_id)
+}
+
+async function loadAll() {
+  const [cfgRes, sesRes, taskRes] = await Promise.allSettled([
+    ingestApi.getUploadSettings(),
+    ingestApi.listUploadSessions(),
+    ingestApi.listUploads(),
+  ])
+  if (cfgRes.status === 'fulfilled') Object.assign(config, cfgRes.value)
+  if (sesRes.status === 'fulfilled') sessions.value = sesRes.value.items || []
+  if (taskRes.status === 'fulfilled') tasks.value = taskRes.value.items || []
+}
+
+async function createOrResumeSession(file: File): Promise<UploadSession> {
+  const match = readResumeList().find(i => i.name === file.name && i.size === file.size && i.lastModified === file.lastModified)
+  if (match) {
+    try {
+      const detail = await ingestApi.getUploadSession(match.id)
+      if (['completed', 'queued', 'remote_uploading'].includes(detail.status)) return detail
+      if (detail.status === 'failed' && detail.upload_task_id && detail.received_size >= detail.total_size) {
+        await ingestApi.retryUpload(detail.upload_task_id)
+        detail.status = 'queued'
+        mergeSession(detail)
+        return detail
+      }
+      if (['failed', 'cancelled', 'expired'].includes(detail.status)) {
+        forgetResume(match.id)
+      } else {
+        const head = await ingestApi.headUploadSession(match.id)
+        detail.received_size = Number(head.headers.get('Upload-Offset') || 0)
+        detail.total_size = Number(head.headers.get('Upload-Length') || file.size)
+        detail.status = 'receiving'
+        mergeSession(detail)
+        return detail
+      }
+    } catch {
+      forgetResume(match.id)
+    }
+  }
+  const session = await ingestApi.createUploadSession({
+    filename: file.name,
+    size: file.size,
+    target_cid: overrideTargetCID.value.trim() || config.target_cid,
+    channel: overrideChannel.value || config.channel,
+  })
+  rememberResume(file, session.id)
+  mergeSession(session)
+  return session
+}
+
+async function uploadChunkWithRetry(session: UploadSession, offset: number, chunk: Blob): Promise<number> {
+  let lastErr: unknown
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const res = await ingestApi.patchUploadSession(session.id, offset, chunk)
+      return Number(res.headers.get('Upload-Offset') || offset + chunk.size)
+    } catch (err) {
+      lastErr = err
+      await new Promise(resolve => window.setTimeout(resolve, 2 ** attempt * 400))
+      try {
+        const head = await ingestApi.headUploadSession(session.id)
+        const serverOffset = Number(head.headers.get('Upload-Offset') || 0)
+        if (serverOffset !== offset) return serverOffset
+      } catch {
+        // retry chunk
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('分片上传失败')
+}
+
+async function runUpload(file: File, session: UploadSession) {
+  if (['completed', 'queued', 'remote_uploading'].includes(session.status)) return
+  if (['ready', 'verifying'].includes(session.status) && session.received_size >= session.total_size) {
+    const done = await ingestApi.completeUploadSession(session.id)
+    mergeSession(done)
+    if (['queued', 'completed', 'remote_uploading'].includes(done.status)) forgetResume(session.id)
+    return
+  }
+  let offset = Math.max(0, session.received_size || 0)
+  session.status = 'receiving'
+  session.error = ''
+  mergeSession({ ...session })
+  while (offset < file.size) {
+    const chunk = file.slice(offset, Math.min(file.size, offset + CHUNK_SIZE))
+    const next = await uploadChunkWithRetry(session, offset, chunk)
+    if (next < offset || next > file.size) throw new Error('服务端返回了无效的上传偏移')
+    offset = next
+    session.received_size = offset
+    mergeSession({ ...session })
+  }
+  const done = await ingestApi.completeUploadSession(session.id)
+  mergeSession(done)
+  forgetResume(session.id)
+}
+
+async function uploadFiles(files: File[]) {
+  for (const file of files) {
+    const key = `${file.name}:${file.size}:${file.lastModified}`
+    if (activeFiles.has(key)) continue
+    const job = (async () => {
+      try {
+        const session = await createOrResumeSession(file)
+        await runUpload(file, session)
+        pushToast(`${file.name} 已校验并进入 115 上传队列`, 'ok')
+      } catch (err) {
+        reportError(err, `${file.name} 上传失败`)
+      } finally {
+        activeFiles.delete(key)
+        await loadAll()
+      }
+    })()
+    activeFiles.set(key, job)
+    await job
+  }
+}
+
+function pickFiles() {
+  fileInput.value?.click()
+}
+
+function onInputChange(e: Event) {
+  const input = e.target as HTMLInputElement
+  if (input.files?.length) void uploadFiles([...input.files])
+  input.value = ''
+}
+
+function onDrop(e: DragEvent) {
+  dragging.value = false
+  if (!config.enabled || !canWrite.value) return
+  if (e.dataTransfer?.files?.length) void uploadFiles([...e.dataTransfer.files])
+}
+
+async function resumeSession(session: UploadSession) {
+  if (session.upload_task_id && session.received_size >= session.total_size) {
+    try {
+      await ingestApi.retryUpload(session.upload_task_id)
+      pushToast(`${session.filename} 已重新排队传到 115`, 'ok')
+      await loadAll()
+    } catch (err) {
+      reportError(err)
+    }
+    return
+  }
+  pushToast(`请重新选择本地文件“${session.filename}”以继续断点续传`, 'info', 4000)
+  pickFiles()
+}
+
+async function cancelSession(session: UploadSession) {
+  try {
+    await ingestApi.cancelUploadSession(session.id)
+    forgetResume(session.id)
+    pushToast('上传会话已取消', 'ok')
+    await loadAll()
+  } catch (err) {
+    reportError(err, '取消上传失败')
+  }
+}
+
+async function retryTask(task: UploadTask) {
+  try {
+    await ingestApi.retryUpload(task.id)
+    pushToast(`已重试上传任务：${task.filename}`, 'ok')
+    await loadAll()
+  } catch (err) {
+    reportError(err, '重试任务失败')
+  }
+}
+
+function chooseOverrideDir() {
+  openDirectoryPicker({
+    title: '选择本次上传的 115 目标目录',
+    source: 'pan',
+    onSelect: cid => {
+      overrideTargetCID.value = cid
+    },
+  })
+}
+
+onMounted(() => {
+  void loadAll()
+  timer = window.setInterval(() => {
+    if (!document.hidden) void loadAll()
+  }, 8000)
+})
+
+onBeforeUnmount(() => window.clearInterval(timer))
+</script>
+
+<template>
+  <div class="page-stack">
+    <input ref="fileInput" class="sr-only-input" type="file" multiple @change="onInputChange" />
+
+    <!-- Top Stage: Dropzone + Real Service Config Card -->
+    <div class="upload-top-grid">
+      <section
+        class="card dropzone"
+        :class="{ dragging, disabled: !config.enabled || !canWrite }"
+        @dragover.prevent="dragging = true"
+        @dragleave.prevent="dragging = false"
+        @drop.prevent="onDrop"
+      >
+        <Upload :size="28" style="color: var(--accent)" />
+        <h2>拖拽本地视频到此，或选择文件上传</h2>
+        <p class="field-help">基于 TUS 1.0 协议与 32 MiB 分片传输，支持网络中断和刷新后断点续传；落盘校验后自动上传至 115 并进入整理队列。</p>
+
+        <div class="override-row">
+          <div class="input-group" style="flex: 1; min-width: 190px">
+            <input v-model="overrideTargetCID" class="input mono" :placeholder="`目标 CID（默认 ${config.target_cid || '未配置'}）`" />
+            <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="chooseOverrideDir">
+              <Cloud :size="13" /> 选目录
+            </button>
+          </div>
+          <select v-model="overrideChannel" class="select" style="width: 165px">
+            <option value="">默认通道（{{ config.channel }}）</option>
+            <option value="auto">自动（OAuth → Cookie）</option>
+            <option value="open_oauth">仅 Open OAuth</option>
+            <option value="cookie">仅 Cookie</option>
+          </select>
+          <button type="button" class="btn btn-primary" :disabled="!config.enabled || !canWrite" @click="pickFiles">
+            <Plus :size="15" /> 选择文件
+          </button>
+        </div>
+
+        <div v-if="!config.enabled" class="callout warn" style="width: 100%">
+          <span>本地上传服务尚未启用，请先在上传设置中启用并配置 115 目标目录。</span>
+          <button type="button" class="btn btn-sm" @click="navigateTo('settings', 'uploads')">前往配置</button>
+        </div>
+      </section>
+
+      <aside class="card service-status-card">
+        <div class="card-header">
+          <div>
+            <span class="page-kicker">UPLOAD WORKER</span>
+            <h2 class="card-title">本地监控服务</h2>
+          </div>
+          <StatusBadge :status="config.enabled ? 'ready' : 'paused'" :label="config.enabled ? '运行中' : '未启用'" />
+        </div>
+        <dl class="kv-list">
+          <div><dt>本地目录</dt><dd class="mono">{{ config.local_dir || '-' }}</dd></div>
+          <div><dt>115 目标 CID</dt><dd class="mono">{{ config.target_cid || '未配置' }}</dd></div>
+          <div><dt>默认通道</dt><dd>{{ config.channel }}</dd></div>
+          <div><dt>扫描 / 稳定等待</dt><dd class="num">{{ config.scan_interval_seconds }}s / {{ config.stable_seconds }}s</dd></div>
+        </dl>
+        <button type="button" class="btn btn-sm" style="margin-top: auto" @click="navigateTo('settings', 'uploads')">
+          <Settings :size="13" /> 修改上传设置
+        </button>
+      </aside>
+    </div>
+
+    <!-- Browser Resumable Sessions -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">浏览器断点上传会话</h2>
+          <p class="card-desc">追踪浏览器到本服务端的分片接收与哈希校验状态</p>
+        </div>
+        <div class="page-actions">
+          <span class="badge info num">{{ sessions.length }} 个会话</span>
+          <button type="button" class="btn btn-sm" @click="loadAll"><RefreshCw :size="13" /> 刷新</button>
+        </div>
+      </div>
+
+      <div v-if="sessions.length" class="session-list">
+        <div v-for="s in sessions" :key="s.id" class="session-row">
+          <div class="session-info">
+            <FileVideo :size="18" style="color: var(--accent); flex-shrink: 0" />
+            <div style="min-width: 0">
+              <strong>{{ s.filename }}</strong>
+              <small class="num">
+                {{ formatBytes(s.received_size) }} / {{ formatBytes(s.total_size) }}
+                <template v-if="s.target_cid"> · CID {{ s.target_cid }}</template>
+                <template v-if="s.error"> · <span style="color: var(--status-danger)">{{ s.error }}</span></template>
+              </small>
+            </div>
+          </div>
+          <div class="session-progress">
+            <div class="progress-track"><div class="progress-fill" :style="{ width: `${sessionProgress(s)}%` }"></div></div>
+            <span class="num mono">{{ sessionProgress(s) }}%</span>
+          </div>
+          <div class="page-actions">
+            <StatusBadge :status="s.status" />
+            <button v-if="['failed', 'paused', 'receiving', 'ready'].includes(s.status)" type="button" class="btn btn-sm" :disabled="!canWrite" @click="resumeSession(s)">
+              <RefreshCw :size="13" /> 续传/重试
+            </button>
+            <button v-if="canCancel(s)" type="button" class="btn btn-danger btn-sm" :disabled="!canWrite" @click="cancelSession(s)">
+              <Trash2 :size="13" /> 取消
+            </button>
+          </div>
+        </div>
+      </div>
+      <div v-else class="empty-state"><strong>暂无浏览器上传会话</strong></div>
+    </section>
+
+    <!-- 115 Remote Upload Queue -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">115 后台上传任务队列</h2>
+          <p class="card-desc">涵盖目录监控扫描与浏览器落盘后的 115 秒传 / 分片上传记录，支持失败单条重试</p>
+        </div>
+        <span class="badge neutral num">{{ tasks.length }} 条任务</span>
+      </div>
+
+      <div v-if="tasks.length" class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>文件名</th>
+              <th>大小</th>
+              <th>通道 / 方式</th>
+              <th>状态</th>
+              <th>更新时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="t in tasks" :key="t.id">
+              <td>
+                <strong>{{ t.filename }}</strong>
+                <div v-if="t.error" class="field-help" style="color: var(--status-danger)">{{ t.error }}</div>
+                <div v-else-if="t.remote_id" class="field-help mono">115 ID: {{ t.remote_id }}</div>
+              </td>
+              <td class="num">{{ formatBytes(t.size) }}</td>
+              <td>
+                <span class="chip">{{ t.channel || 'auto' }}</span>
+                <span v-if="t.rapid" class="chip accent" style="margin-left: 4px">秒传</span>
+              </td>
+              <td><StatusBadge :status="t.status" /></td>
+              <td class="num">{{ formatDateTime(t.updated_at || t.created_at) }}</td>
+              <td>
+                <button
+                  v-if="t.status !== 'completed' && t.status !== 'uploading'"
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="!canWrite"
+                  @click="retryTask(t)"
+                >
+                  <RefreshCw :size="13" /> 重试
+                </button>
+                <span v-else class="field-help">-</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="empty-state">
+        <Folder :size="20" />
+        <strong>暂无 115 后台上传任务</strong>
+      </div>
+    </section>
+  </div>
+</template>
+
+<style scoped>
+.sr-only-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+
+.upload-top-grid {
+  display: grid;
+  grid-template-columns: 1.55fr 1fr;
+  gap: 14px;
+}
+
+.dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+  border-style: dashed;
+  border-width: 1.5px;
+  border-color: var(--border-strong);
+  padding: 24px 20px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.dropzone.dragging {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.dropzone h2 {
+  font-size: 16px;
+}
+
+.override-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.service-status-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.kv-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kv-list > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 6px;
+}
+
+.kv-list dt {
+  color: var(--text-muted);
+}
+
+.kv-list dd {
+  margin: 0;
+  color: var(--text-primary);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.session-row {
+  display: grid;
+  grid-template-columns: minmax(200px, 1.4fr) minmax(140px, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+}
+
+.session-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.session-info strong {
+  display: block;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-info small {
+  display: block;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.session-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.session-progress span {
+  font-size: 12px;
+  min-width: 36px;
+  text-align: right;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 960px) {
+  .upload-top-grid {
+    grid-template-columns: 1fr;
+  }
+  .session-row {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

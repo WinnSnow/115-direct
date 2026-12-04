@@ -1,5 +1,7 @@
 import { createApp } from 'vue'
-import PrototypeBoard from './prototype/PrototypeBoard.vue'
-import './prototype/prototype.css'
+import App from './App.vue'
+import './styles/tokens.css'
+import './styles/base.css'
+import './styles/components.css'
 
-createApp(PrototypeBoard).mount('#app')
+createApp(App).mount('#app')

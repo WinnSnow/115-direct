@@ -1,0 +1,552 @@
+export type UserRole = 'admin' | 'operator' | 'viewer'
+
+export interface SessionInfo {
+  authenticated: boolean
+  csrf?: string
+  username?: string
+  role?: UserRole
+}
+
+export interface DashboardStats {
+  media: number
+  jobs: number
+  pending: number
+  failed: number
+}
+
+export interface DashboardResponse {
+  stats: DashboardStats
+  cookie_ok: boolean
+}
+
+export interface PanAccountResponse {
+  user_id?: number
+  username?: string
+  vip?: boolean
+  vip_level?: number
+  vip_expire?: number
+  space_total?: number
+  space_used?: number
+  space_remain?: number
+  updated_at?: string
+}
+
+export interface PanAccountState {
+  userID: number
+  username: string
+  vip: string
+  expire: string
+  usedTB: number
+  totalTB: number
+  remainTB: number
+  ready: boolean
+  updated: string
+}
+
+export interface OpenOAuthStatus {
+  authorized: boolean
+  client_id: string
+  expires_at?: number
+}
+
+export interface OpenDeviceCodeResponse {
+  device_code: string
+  user_code?: string
+  verification_uri?: string
+  expires_in?: number
+  interval?: number
+}
+
+export interface TransferJob {
+  id: string
+  source: string
+  sender?: string
+  share_url?: string
+  share_code?: string
+  status: string
+  stage_cid?: string
+  tmdb_kind?: string
+  tmdb_id?: number
+  title?: string
+  expected?: unknown
+  actual?: unknown
+  candidates?: unknown
+  error?: string
+  cleanup_at?: string
+  created_at: string
+  updated_at?: string
+  duplicate?: boolean
+  submission_message?: string
+  share_update?: boolean
+}
+
+export interface MediaQuality {
+  resolution?: number
+  fps?: string
+  hdr?: string
+  codec?: string
+  audio?: string
+}
+
+export interface OrganizationRecord {
+  id: string
+  task_id: string
+  file_id?: string
+  remote_id: string
+  inbox_id?: string
+  name: string
+  source_path?: string
+  output_path?: string
+  mode?: string
+  version_group?: string
+  cloud_source_path?: string
+  cloud_target_path?: string
+  cloud_operation?: string
+  kind?: string
+  tmdb_id?: number
+  season?: number
+  episode?: number
+  episode_end?: number
+  quality?: MediaQuality
+  status?: string
+  error?: string
+  updated_at?: string
+}
+
+export interface CloudProjection {
+  record_count: number
+  source_count: number
+  target_count: number
+  source_ready: boolean
+  target_ready: boolean
+  source_reason?: string
+  target_reason?: string
+  retryable: boolean
+}
+
+export interface JobPreviewResponse {
+  job_id: string
+  status: string
+  title: string
+  items: OrganizationRecord[]
+  mode: string
+  available: boolean
+  message?: string
+  projection?: CloudProjection
+}
+
+export interface SyncStatus {
+  running: boolean
+  mode?: string
+  record_id?: string
+  files: number
+  created: number
+  unavailable: number
+  last_run?: string
+  last_error?: string
+}
+
+export interface SyncRecord {
+  id: string
+  mode: string
+  trigger: string
+  library_cid: string
+  status: string
+  files: number
+  created: number
+  unavailable: number
+  error?: string
+  started_at: string
+  finished_at?: string
+}
+
+export interface DeletionReview {
+  id: string
+  remote_id: string
+  reason: string
+  status: string
+  updated_at: string
+}
+
+export interface ExecutionStep {
+  id: string
+  kind: string
+  status: string
+  error?: string
+  updated_at: string
+}
+
+export interface DeletePreviewResponse {
+  remote_id: string
+  policy?: string
+  output?: string
+  source?: string
+  cloud?: string
+  retained?: string[]
+  assets?: string[]
+  digest: string
+}
+
+export interface TMDBCandidate {
+  id: number
+  kind: 'movie' | 'tv'
+  title: string
+  original_title?: string
+  year?: number
+  overview?: string
+  poster_path?: string
+  score?: number
+}
+
+export interface TMDBSeasonSummary {
+  id?: number
+  season_number: number
+  name?: string
+  episode_count?: number
+  poster_path?: string
+}
+
+export interface TMDBEpisode {
+  id?: number
+  episode_number: number
+  name?: string
+  overview?: string
+  air_date?: string
+  still_path?: string
+  vote_average?: number
+}
+
+export interface TMDBSeasonDetails {
+  id?: number
+  season_number: number
+  name?: string
+  poster_path?: string
+  episode_count?: number
+  episodes: TMDBEpisode[]
+}
+
+export interface TMDBDetails {
+  id: number
+  kind: 'movie' | 'tv'
+  title: string
+  original_title?: string
+  year?: number
+  date?: string
+  release_date?: string
+  first_air_date?: string
+  overview?: string
+  poster_path?: string
+  backdrop_path?: string
+  rating?: number
+  genres?: string[]
+  origin_countries?: string[]
+  original_language?: string
+  runtime?: number
+  episode_count?: number
+  seasons?: TMDBSeasonSummary[]
+}
+
+export interface OrganizePlanItem {
+  media?: { remote_id: string; name: string }
+  link?: { source_path?: string; output_path?: string; mode?: string; version_group?: string }
+  retire?: string[]
+  skip?: string
+  upload_archive?: { relative?: string }
+}
+
+export interface OrganizePlanResponse {
+  digest: string
+  details?: TMDBDetails
+  retire_policy?: string
+  items: OrganizePlanItem[]
+}
+
+export interface CorrectionPreviewResponse {
+  total: number
+  already_correct: number
+  digest: string
+  cloud: boolean
+  items: Array<{
+    remote_id: string
+    name: string
+    season: number
+    episode: number
+    output: string
+    skip?: string
+  }>
+}
+
+export interface UploadConfig {
+  enabled: boolean
+  local_dir: string
+  target_cid: string
+  channel: 'auto' | 'open_oauth' | 'cookie'
+  scan_interval_seconds: number
+  stable_seconds: number
+}
+
+export interface UploadSession {
+  id: string
+  owner_username?: string
+  filename: string
+  safe_filename?: string
+  total_size: number
+  received_size: number
+  sha256?: string
+  target_cid?: string
+  channel?: string
+  final_path?: string
+  status: string
+  error?: string
+  upload_task_id?: string
+  created_at?: string
+  updated_at?: string
+  expires_at?: string
+}
+
+export interface UploadTask {
+  id: string
+  local_path?: string
+  target_cid: string
+  filename: string
+  size: number
+  sha1?: string
+  channel: string
+  status: string
+  remote_id?: string
+  pick_code?: string
+  rapid?: boolean
+  attempts?: number
+  error?: string
+  created_at: string
+  updated_at?: string
+  finished_at?: string
+}
+
+export interface PanEntry {
+  id: string
+  parent_id?: string
+  name: string
+  directory: boolean
+  size?: number
+  sha1?: string
+  pick_code?: string
+  updated_at?: string
+}
+
+export interface LocalFileEntry {
+  name: string
+  path: string
+  directory: boolean
+  size: number
+  modified?: string
+  symlink?: boolean
+}
+
+export interface FilePreviewResponse {
+  digest: string
+  changes: Array<{ source?: string; target?: string; name?: string; directory?: boolean }>
+  affected?: Array<{ remote_id?: string; output_path?: string }>
+}
+
+export interface PlaybackDiagnoseResult {
+  media_id?: string
+  remote_id?: string
+  name?: string
+  stage?: string
+  ok?: boolean
+  error?: string
+  cache_status?: string
+  attempts?: number
+  cdn_host?: string
+  cdn_status?: number
+  range_supported?: boolean
+  client_playback_verified?: boolean
+  elapsed_ms?: number
+  [key: string]: unknown
+}
+
+export interface PlaybackEvent {
+  time?: string
+  created_at?: string
+  timestamp?: string
+  media_id?: string
+  stage?: string
+  delivery?: string
+  mode?: string
+  cdn_host?: string
+  status?: number
+  elapsed_ms?: number
+  user_agent?: string
+  error?: string
+  detail?: string
+  [key: string]: unknown
+}
+
+export interface AuditLog {
+  id: number
+  category: string
+  level: string
+  message: string
+  created_at: string
+}
+
+export interface RecognitionCacheEntry {
+  key: string
+  kind: string
+  label: string
+  hits: number
+  bytes?: number
+  expires_at?: string
+  last_used_at?: string
+}
+
+export interface OrganizationOptions {
+  mode: 'copy' | 'hardlink' | 'symlink' | 'move'
+  movie_version_policy: string
+  tv_version_policy: string
+  delete_policy: 'output' | 'local' | 'chain'
+  retire_policy: 'output' | 'local' | 'chain'
+  receive_cleanup_mode: 'disabled' | 'after_days'
+  receive_cleanup_days: number
+  movie_template: string
+  tv_template: string
+  episode_regex: string
+}
+
+export interface ClassificationRule {
+  name: string
+  enabled: boolean
+  kind: 'movie' | 'tv'
+  countries: string[]
+  languages: string[]
+  genres: number[]
+  keyword: string
+  target: string
+}
+
+export interface ClassificationConfig {
+  movie_root: string
+  tv_root: string
+  rules: ClassificationRule[]
+}
+
+export interface DirectorySettings {
+  inbox_cid: string
+  library_cid: string
+  strm_path: string
+  pending_path: string
+  gateway_url: string
+  playback_port?: number
+}
+
+export interface JellyfinSettings {
+  url: string
+  api_key: string
+  protocol: 'http' | 'https'
+  host: string
+  port: number
+  base_path: string
+}
+
+export interface WeComSettings {
+  enabled: boolean
+  corp_id: string
+  agent_id: string
+  secret: string
+  token: string
+  encoding_aes_key: string
+  callback_access_token: string
+  callback_base_url: string
+  share_enabled: boolean
+  share_repeat_policy: 'updates' | 'skip'
+  share_check_minutes: number
+  menu_enabled: boolean
+  menu_organize: boolean
+  menu_full_sync: boolean
+  menu_incremental_sync: boolean
+  allow_users: string[]
+}
+
+export interface CMSSettings {
+  enabled: boolean
+  origins: string[]
+  strm_roots: string[]
+  cookie: string
+  legacy_enabled: boolean
+  migration_read_only: boolean
+  interval_ms: number
+}
+
+export interface CMSStatus {
+  enabled?: boolean
+  resolver_ready?: boolean
+  legacy_enabled?: boolean
+  legacy_listen?: string
+  read_only_active?: boolean
+  restart_required?: boolean
+  imported?: number
+  mode?: string
+  cookie_configured?: boolean
+}
+
+export interface CMSScanItem {
+  path: string
+  name: string
+  directory: boolean
+  status: string
+  pick_code?: string
+  extension?: string
+  nfo: boolean
+  artwork: string[]
+}
+
+export interface CMSRecord {
+  path: string
+  root: string
+  pick_code: string
+  extension?: string
+  status?: string
+  imported_at?: string
+}
+
+export interface PlaybackSettings {
+  public_url: string
+  check_link: boolean
+}
+
+export interface ProxySettings {
+  enabled: boolean
+  url: string
+  username: string
+  password: string
+  tmdb: boolean
+  images: boolean
+  pan: boolean
+  wecom: boolean
+  jellyfin: boolean
+  bypass_private: boolean
+  bypass: string[]
+}
+
+export interface LoggingSettings {
+  days: number
+  max_entries: number
+  level: 'debug' | 'info' | 'warning' | 'error'
+  max_bytes: number
+}
+
+export interface RecognitionSettings {
+  enabled: boolean
+  ttl_days: number
+  max_entries: number
+  max_bytes: number
+}
+
+export interface ManagedUser {
+  username: string
+  role: UserRole
+  enabled: boolean
+  created_at?: string
+  updated_at?: string
+}

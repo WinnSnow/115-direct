@@ -1,0 +1,291 @@
+import { apiRequest, rawFetch } from './client'
+import type {
+  AuditLog,
+  ClassificationConfig,
+  CMSRecord,
+  CMSScanItem,
+  CMSSettings,
+  CMSStatus,
+  CorrectionPreviewResponse,
+  DashboardResponse,
+  DeletePreviewResponse,
+  DeletionReview,
+  DirectorySettings,
+  ExecutionStep,
+  FilePreviewResponse,
+  JellyfinSettings,
+  JobPreviewResponse,
+  LocalFileEntry,
+  LoggingSettings,
+  ManagedUser,
+  OpenDeviceCodeResponse,
+  OpenOAuthStatus,
+  OrganizationOptions,
+  OrganizationRecord,
+  OrganizePlanResponse,
+  PanAccountResponse,
+  PanEntry,
+  PlaybackDiagnoseResult,
+  PlaybackEvent,
+  PlaybackSettings,
+  ProxySettings,
+  RecognitionCacheEntry,
+  RecognitionSettings,
+  SessionInfo,
+  SyncRecord,
+  SyncStatus,
+  TMDBCandidate,
+  TMDBDetails,
+  TMDBSeasonDetails,
+  TransferJob,
+  UploadConfig,
+  UploadSession,
+  UploadTask,
+  UserRole,
+  WeComSettings,
+} from './types'
+
+const qs = (params: Record<string, string | number | boolean | undefined | null>) => {
+  const sp = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') sp.set(k, String(v))
+  }
+  const s = sp.toString()
+  return s ? `?${s}` : ''
+}
+
+export const authApi = {
+  session: () => apiRequest<SessionInfo>('/api/v1/session'),
+  login: (username: string, password: string) =>
+    apiRequest<SessionInfo>('/api/v1/session/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
+  logout: () => apiRequest<{ ok: boolean }>('/api/v1/session/logout', { method: 'POST', body: '{}' }),
+  changePassword: (old_password: string, new_password: string) =>
+    apiRequest<{ ok: boolean }>('/api/v1/account/password', { method: 'POST', body: JSON.stringify({ old_password, new_password }) }),
+  listUsers: () => apiRequest<{ items: ManagedUser[] }>('/api/v1/users'),
+  createUser: (username: string, password: string, role: UserRole) =>
+    apiRequest<{ ok: boolean }>('/api/v1/users', { method: 'POST', body: JSON.stringify({ username, password, role }) }),
+  updateUser: (username: string, payload: { role?: UserRole; enabled?: boolean; password?: string }) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/users/${encodeURIComponent(username)}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteUser: (username: string) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/users/${encodeURIComponent(username)}`, { method: 'DELETE', body: '{}' }),
+}
+
+export const panApi = {
+  dashboard: () => apiRequest<DashboardResponse>('/api/v1/dashboard'),
+  account: (refresh = false) => apiRequest<PanAccountResponse>(`/api/v1/115/account${refresh ? '?refresh=1' : ''}`),
+  check: () => apiRequest<{ ok: boolean }>('/api/v1/115/check', { method: 'POST', body: '{}' }),
+  saveCookie: (cookie: string) => apiRequest<{ ok: boolean }>('/api/v1/115/cookie', { method: 'POST', body: JSON.stringify({ cookie }) }),
+  startQR: () => apiRequest<{ id: string; png_data: string }>('/api/v1/115/qr', { method: 'POST', body: '{}' }),
+  pollQR: (id: string) => apiRequest<{ state: string; cookie?: string }>(`/api/v1/115/qr/${encodeURIComponent(id)}`),
+  openOAuthStatus: () => apiRequest<OpenOAuthStatus>('/api/v1/115/open/oauth'),
+  saveOpenOAuth: (payload: { client_id: string; access_token: string; refresh_token?: string; expires_at?: number }) =>
+    apiRequest<OpenOAuthStatus & { ok: boolean }>('/api/v1/115/open/oauth', { method: 'PUT', body: JSON.stringify(payload) }),
+  deleteOpenOAuth: () => apiRequest<{ ok: boolean; authorized: boolean }>('/api/v1/115/open/oauth', { method: 'DELETE', body: '{}' }),
+  startOpenOAuthDevice: (client_id: string) =>
+    apiRequest<OpenDeviceCodeResponse>('/api/v1/115/open/oauth/device', { method: 'POST', body: JSON.stringify({ client_id }) }),
+  exchangeOpenOAuthDevice: (client_id: string, device_code: string) =>
+    apiRequest<OpenOAuthStatus & { ok: boolean }>('/api/v1/115/open/oauth/device/token', {
+      method: 'POST',
+      body: JSON.stringify({ client_id, device_code }),
+    }),
+}
+
+export const ingestApi = {
+  listJobs: () => apiRequest<{ items: TransferJob[] }>('/api/v1/transfers'),
+  createJob: (payload: { url: string; code?: string; tmdb_kind?: string; tmdb_id?: number }) =>
+    apiRequest<TransferJob>('/api/v1/transfers', { method: 'POST', body: JSON.stringify(payload) }),
+  jobPreview: (id: string) => apiRequest<JobPreviewResponse>(`/api/v1/organize/jobs/${encodeURIComponent(id)}/preview`),
+  confirmJob: (id: string, kind: string, tmdbID: number) =>
+    apiRequest<{ ok: boolean; job?: TransferJob }>(`/api/v1/organize/jobs/${encodeURIComponent(id)}/confirm`, {
+      method: 'POST',
+      body: JSON.stringify({ kind, id: tmdbID }),
+    }),
+  retryJob: (id: string) => apiRequest<{ ok: boolean }>(`/api/v1/organize/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST', body: '{}' }),
+  organizeReceived: (full: boolean) =>
+    apiRequest<{ queued?: number; requeued?: number; skipped?: number; needs_confirmation?: number }>(
+      full ? '/api/v1/organize/received/full' : '/api/v1/organize/received',
+      { method: 'POST', body: '{}' },
+    ),
+  cleanupReceived: () =>
+    apiRequest<{ enabled?: boolean; days?: number; removed?: number; skipped?: number }>('/api/v1/organize/received/cleanup', {
+      method: 'POST',
+      body: '{}',
+    }),
+  reconcileLibrary: () =>
+    apiRequest<{ created?: number; moved?: number; skipped?: number }>('/api/v1/organize/library/reconcile', {
+      method: 'POST',
+      body: '{}',
+    }),
+  // Uploads
+  listUploads: () => apiRequest<{ items: UploadTask[] }>('/api/v1/uploads'),
+  retryUpload: (id: string) => apiRequest<UploadTask>(`/api/v1/uploads/${encodeURIComponent(id)}/retry`, { method: 'POST', body: '{}' }),
+  listUploadSessions: () => apiRequest<{ items: UploadSession[] }>('/api/v1/upload/sessions'),
+  getUploadSession: (id: string) => apiRequest<UploadSession>(`/api/v1/upload/sessions/${encodeURIComponent(id)}`),
+  createUploadSession: (payload: { filename: string; size: number; target_cid?: string; channel?: string; sha256?: string }) =>
+    apiRequest<UploadSession>('/api/v1/upload/sessions', { method: 'POST', body: JSON.stringify(payload) }),
+  headUploadSession: (id: string) => rawFetch(`/api/v1/upload/sessions/${encodeURIComponent(id)}`, { method: 'HEAD', headers: { 'Tus-Resumable': '1.0.0' } }),
+  patchUploadSession: (id: string, offset: number, chunk: Blob) =>
+    rawFetch(`/api/v1/upload/sessions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: {
+        'Tus-Resumable': '1.0.0',
+        'Upload-Offset': String(offset),
+        'Upload-Chunk-Length': String(chunk.size),
+        'Content-Type': 'application/offset+octet-stream',
+      },
+      body: chunk,
+    }),
+  completeUploadSession: (id: string) =>
+    apiRequest<UploadSession>(`/api/v1/upload/sessions/${encodeURIComponent(id)}/complete`, { method: 'POST', body: '{}' }),
+  cancelUploadSession: (id: string) =>
+    rawFetch(`/api/v1/upload/sessions/${encodeURIComponent(id)}`, { method: 'DELETE', body: '{}' }),
+  getUploadSettings: () => apiRequest<UploadConfig>('/api/v1/upload/settings'),
+  putUploadSettings: (cfg: UploadConfig) => apiRequest<UploadConfig>('/api/v1/upload/settings', { method: 'PUT', body: JSON.stringify(cfg) }),
+  // Sync
+  syncStatus: () => apiRequest<SyncStatus>('/api/v1/sync/status'),
+  runSync: (full: boolean) =>
+    apiRequest<{ queued: boolean }>(full ? '/api/v1/sync/full' : '/api/v1/sync/incremental', { method: 'POST', body: '{}' }),
+  syncRecords: (params: { limit?: number; offset?: number; q?: string; status?: string }) =>
+    apiRequest<{ items: SyncRecord[]; total: number }>(`/api/v1/records/sync${qs(params)}`),
+}
+
+export const organizeApi = {
+  records: (params: { limit?: number; offset?: number; q?: string; status?: string }) =>
+    apiRequest<{ items: OrganizationRecord[]; total: number }>(`/api/v1/records/organization${qs(params)}`),
+  retryRecord: (id: string, payload?: { kind?: string; id?: number }) =>
+    apiRequest<{ ok: boolean; job?: TransferJob }>(`/api/v1/records/organization/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+  queueLocal: (full: boolean) =>
+    apiRequest<{ queued?: number; requeued?: number; skipped?: number }>(
+      full ? '/api/v1/organize/local/queue/full' : '/api/v1/organize/local/queue',
+      { method: 'POST', body: '{}' },
+    ),
+  submitLocal: (path: string, kind = '', id = 0) =>
+    apiRequest<TransferJob>('/api/v1/organize/local', { method: 'POST', body: JSON.stringify({ path, kind, id }) }),
+  scrapeLibrary: () => apiRequest<TransferJob>('/api/v1/organize/library/scrape', { method: 'POST', body: '{}' }),
+  previewPlan: (payload: Record<string, unknown>) =>
+    apiRequest<OrganizePlanResponse>('/api/v1/organize/preview', { method: 'POST', body: JSON.stringify(payload) }),
+  executePlan: (payload: Record<string, unknown>) =>
+    apiRequest<TransferJob>('/api/v1/organize/execute', { method: 'POST', body: JSON.stringify(payload) }),
+  previewCorrection: (payload: Record<string, unknown>) =>
+    apiRequest<CorrectionPreviewResponse>('/api/v1/organize/correction/preview', { method: 'POST', body: JSON.stringify(payload) }),
+  executeCorrection: (payload: Record<string, unknown>) =>
+    apiRequest<{ ok: boolean; job?: TransferJob }>('/api/v1/organize/correction/execute', { method: 'POST', body: JSON.stringify(payload) }),
+  templatePreview: (template: string, values: Record<string, string>) =>
+    apiRequest<{ path: string }>('/api/v1/organize/template/preview', { method: 'POST', body: JSON.stringify({ template, values }) }),
+  defaults: () => apiRequest<OrganizationOptions>('/api/v1/organize/defaults'),
+  classificationDefaults: () => apiRequest<ClassificationConfig>('/api/v1/classification/defaults'),
+  classificationPreview: (kind: 'movie' | 'tv', tmdb_id: number, config: ClassificationConfig) =>
+    apiRequest<{ title: string; root: string; subcategory: string; rule: string; needs_confirmation: boolean }>('/api/v1/classification/preview', {
+      method: 'POST',
+      body: JSON.stringify({ kind, tmdb_id, config }),
+    }),
+  deletePreview: (remoteID: string) =>
+    apiRequest<DeletePreviewResponse>(`/api/v1/media/${encodeURIComponent(remoteID)}/delete-preview`),
+  deleteMedia: (remoteID: string, digest: string) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/media/${encodeURIComponent(remoteID)}/delete`, { method: 'POST', body: JSON.stringify({ digest }) }),
+  restoreMedia: (remoteID: string) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/media/${encodeURIComponent(remoteID)}/restore`, { method: 'POST', body: '{}' }),
+  reviews: () => apiRequest<{ items: DeletionReview[] }>('/api/v1/deletion-reviews'),
+  resolveReview: (id: string, status: 'moved' | 'ignored') =>
+    apiRequest<{ ok: boolean }>(`/api/v1/deletion-reviews/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ status }) }),
+  executions: () => apiRequest<{ items: ExecutionStep[] }>('/api/v1/executions'),
+  retryExecution: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/executions/${encodeURIComponent(id)}/retry`, { method: 'POST', body: '{}' }),
+  mediaLinks: () =>
+    apiRequest<{
+      media: Array<{ id: string; remote_id: string; name: string; strm_path: string; remote_path: string; missing_count: number }>
+      links: Array<{ remote_id: string; source_path: string; output_path: string; kind: string; tmdb_id: number; deleted?: string; unavailable?: boolean }>
+    }>('/api/v1/media'),
+  // TMDB
+  tmdbSearch: (q: string, kind: 'movie' | 'tv') =>
+    apiRequest<{ items: TMDBCandidate[] }>(`/api/v1/tmdb/search${qs({ q, kind })}`),
+  tmdbDetails: (kind: 'movie' | 'tv', id: number) =>
+    apiRequest<TMDBDetails>(`/api/v1/tmdb/details${qs({ kind, id })}`),
+  tmdbSeason: (id: number, season: number) =>
+    apiRequest<TMDBSeasonDetails>(`/api/v1/tmdb/seasons${qs({ id, season })}`),
+  tmdbImageURL: (path: string) => `/api/v1/tmdb/image${qs({ path })}`,
+}
+
+export const filesApi = {
+  browse115: (cid = '0') => apiRequest<{ cid: string; entries: PanEntry[] }>(`/api/v1/files/115${qs({ cid })}`),
+  browseSTRM: (scope: 'output' | 'pending', path = '') =>
+    apiRequest<{ path: string; parent: string; entries: LocalFileEntry[] }>(`/api/v1/files/strm${qs({ scope, path })}`),
+  readSTRM: (scope: 'output' | 'pending', path: string) =>
+    apiRequest<{ path: string; content: string; size: number; modified?: string }>(`/api/v1/files/strm/content${qs({ scope, path })}`),
+  previewOp: (payload: { scope: string; action: string; paths: string[]; target: string }) =>
+    apiRequest<FilePreviewResponse>('/api/v1/files/preview', { method: 'POST', body: JSON.stringify(payload) }),
+  executeOp: (payload: { scope: string; action: string; paths: string[]; target: string; digest: string }) =>
+    apiRequest<{ items: ExecutionStep[] }>('/api/v1/files/execute', { method: 'POST', body: JSON.stringify(payload) }),
+}
+
+export const playbackApi = {
+  diagnose: (payload: { path: string; user_agent?: string; check_link: boolean }) =>
+    apiRequest<PlaybackDiagnoseResult>('/api/v1/playback/diagnose', { method: 'POST', body: JSON.stringify(payload) }),
+  events: (media_id = '') => apiRequest<{ items: PlaybackEvent[] }>(`/api/v1/playback/events${qs({ media_id })}`),
+}
+
+export const observabilityApi = {
+  logs: (params: { q?: string; level?: string; category?: string; limit?: number; offset?: number }) =>
+    apiRequest<{ items: AuditLog[]; total: number; offset: number }>(`/api/v1/logs${qs(params)}`),
+  logsExportURL: (params: { q?: string; level?: string; category?: string }) =>
+    `/api/v1/logs${qs({ ...params, export: 'csv', limit: 5000 })}`,
+  transferRecords: (params: { q?: string; status?: string; limit?: number; offset?: number }) =>
+    apiRequest<{ items: TransferJob[]; total: number }>(`/api/v1/records/transfers${qs(params)}`),
+  cacheEntries: (params: { q?: string; limit?: number; offset?: number }) =>
+    apiRequest<{ items: RecognitionCacheEntry[]; total: number; config?: RecognitionSettings }>(`/api/v1/recognition-cache${qs(params)}`),
+  deleteCache: (id: string, confirm = false) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/recognition-cache/${encodeURIComponent(id)}/delete`, {
+      method: 'POST',
+      body: JSON.stringify(id === 'all' ? { confirm } : {}),
+    }),
+}
+
+export const settingsApi = {
+  get: <T>(key: string) => apiRequest<T>(`/api/v1/settings/${encodeURIComponent(key)}`),
+  put: (key: string, value: unknown) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/settings/${encodeURIComponent(key)}`, { method: 'PUT', body: JSON.stringify(value) }),
+  getDirectories: () => apiRequest<DirectorySettings>('/api/v1/settings/directories'),
+  getOrganization: () => apiRequest<OrganizationOptions>('/api/v1/settings/organization'),
+  getClassification: () => apiRequest<ClassificationConfig>('/api/v1/settings/classification'),
+  getJellyfin: () => apiRequest<JellyfinSettings>('/api/v1/settings/jellyfin'),
+  testJellyfin: () => apiRequest<Record<string, unknown>>('/api/v1/jellyfin/test', { method: 'POST', body: '{}' }),
+  getWeCom: () => apiRequest<Partial<WeComSettings>>('/api/v1/settings/wecom'),
+  revealWeComCallbackURL: () => apiRequest<{ url: string }>('/api/v1/wecom/callback-url', { method: 'POST', body: '{}' }),
+  syncWeComMenu: () => apiRequest<{ ok: boolean }>('/api/v1/wecom/menu/sync', { method: 'POST', body: '{}' }),
+  getPlayback: () => apiRequest<Partial<PlaybackSettings>>('/api/v1/settings/playback'),
+  getProxy: () => apiRequest<Partial<ProxySettings>>('/api/v1/settings/proxy'),
+  testProxy: (service: 'tmdb' | 'images' | 'pan' | 'wecom' | 'jellyfin' | 'pan_direct') =>
+    apiRequest<{ connected: boolean; status: number; elapsed_ms: number }>('/api/v1/proxy/test', {
+      method: 'POST',
+      body: JSON.stringify({ service }),
+    }),
+  getLogging: () => apiRequest<LoggingSettings>('/api/v1/settings/logging'),
+  getRecognition: () => apiRequest<RecognitionSettings>('/api/v1/settings/recognition'),
+  getSync: () => apiRequest<{ enabled: boolean; interval_minutes: number }>('/api/v1/settings/sync'),
+  getTMDB: () => apiRequest<{ token?: string }>('/api/v1/settings/tmdb'),
+}
+
+export const cmsApi = {
+  getSettings: () => apiRequest<Partial<CMSSettings>>('/api/v1/settings/cms'),
+  status: () => apiRequest<CMSStatus>('/api/v1/cms/status'),
+  check: () => apiRequest<{ ok: boolean }>('/api/v1/cms/check', { method: 'POST', body: '{}' }),
+  parse: (url: string) =>
+    apiRequest<{ pick_code: string; extension: string; registered: boolean; network_requests: number }>('/api/v1/cms/parse', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
+  preview: (root: string, directory = '.', cursor = 0, limit = 100) =>
+    apiRequest<{ items: CMSScanItem[]; next_cursor: number; has_more: boolean; directory: string; root: string }>('/api/v1/cms/preview', {
+      method: 'POST',
+      body: JSON.stringify({ root, directory, cursor, limit }),
+    }),
+  importSelected: (root: string, paths: string[]) =>
+    apiRequest<{ imported: number; failed: Array<{ path: string; error: string }>; files_modified: number }>('/api/v1/cms/import', {
+      method: 'POST',
+      body: JSON.stringify({ root, paths }),
+    }),
+  records: (offset = 0) => apiRequest<{ items: CMSRecord[]; total: number; offset: number }>(`/api/v1/cms/records${qs({ offset })}`),
+}
