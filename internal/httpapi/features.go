@@ -58,10 +58,16 @@ func (s *Server) organizeJobPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "job_not_found", "任务不存在")
 		return
 	}
-	items, _, err := s.Store.OrganizationRecords(r.Context(), store.RecordFilter{Search: id, Limit: 100})
+	allItems, _, err := s.Store.OrganizationRecords(r.Context(), store.RecordFilter{Search: id, Limit: 500})
 	if err != nil {
 		writeInternal(w, err)
 		return
+	}
+	items := make([]store.OrganizationRecord, 0, len(allItems))
+	for _, item := range allItems {
+		if item.TaskID == id || (item.TaskID == "" && job.StageCID != "" && item.InboxID == job.StageCID) {
+			items = append(items, item)
+		}
 	}
 	options := organize.DefaultOptions()
 	_ = s.Store.GetSetting(r.Context(), "organization", &options)
@@ -155,15 +161,16 @@ func (s *Server) addCloudOrganizationPaths(ctx context.Context, job *store.Trans
 		libraryRoot = "整理目录"
 	}
 
+	stageNames := map[string]string{}
 	stageName := ""
-	if s.Pan != nil && cfg.InboxCID != "" && job.StageCID != "" {
+	if s.Pan != nil && cfg.InboxCID != "" {
 		if entries, err := s.Pan.List(ctx, cfg.InboxCID); err == nil {
 			for _, entry := range entries {
-				if entry.ID == job.StageCID {
-					stageName = entry.Name
-					break
+				if entry.Directory {
+					stageNames[entry.ID] = entry.Name
 				}
 			}
+			stageName = stageNames[job.StageCID]
 		}
 	}
 
@@ -287,8 +294,8 @@ func (s *Server) addCloudOrganizationPaths(ctx context.Context, job *store.Trans
 				root = job.StageCID
 			}
 			itemStageName := stageName
-			if s.Pan != nil {
-				itemStageName = cloudStageName(ctx, s.Pan, cfg.InboxCID, root)
+			if name := stageNames[root]; name != "" {
+				itemStageName = name
 			}
 			parts := []string{inboxRoot}
 			if kind == "tv" && itemStageName != "" {

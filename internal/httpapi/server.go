@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -47,6 +48,19 @@ type Server struct {
 	GatewayListen     string
 	MigrationReadOnly bool
 	STRMRoot          string
+	DataDir           string
+}
+
+func (s *Server) audit(r *http.Request, category, message string) {
+	if s.Store == nil {
+		return
+	}
+	if s.Auth != nil {
+		if identity, ok := s.Auth.CurrentUser(r); ok && identity.Username != "" {
+			message = "[" + identity.Username + "] " + message
+		}
+	}
+	s.Store.Audit(r.Context(), category, message)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -71,15 +85,8 @@ func (s *Server) Handler() http.Handler {
 		api.Post("/api/v1/session/logout", s.logout)
 		api.Post("/api/v1/account/password", s.changePassword)
 		api.Get("/api/v1/dashboard", s.dashboard)
-		api.Post("/api/v1/115/cookie", s.saveCookie)
 		api.Post("/api/v1/115/check", s.check115)
-		api.Get("/api/v1/115/open/oauth", s.openOAuthStatus)
-		api.Put("/api/v1/115/open/oauth", s.saveOpenOAuth)
-		api.Post("/api/v1/115/open/oauth/device", s.startOpenOAuthDevice)
-		api.Post("/api/v1/115/open/oauth/device/token", s.exchangeOpenOAuthDevice)
 		api.Get("/api/v1/115/account", s.account115)
-		api.Post("/api/v1/115/qr", s.startQR)
-		api.Get("/api/v1/115/qr/{id}", s.pollQR)
 		api.Get("/api/v1/115/directories", s.directories)
 		api.Get("/api/v1/files/115", s.browse115)
 		api.Get("/api/v1/files/strm", s.browseSTRM)
@@ -100,14 +107,8 @@ func (s *Server) Handler() http.Handler {
 		api.Post("/api/v1/executions/{id}/retry", s.retryExecution)
 		api.Post("/api/v1/files/preview", s.filePreview)
 		api.Post("/api/v1/files/execute", s.fileExecute)
-		api.Post("/api/v1/proxy/test", s.proxyTest)
 		api.Get("/api/v1/logs", s.listLogs)
 		api.Get("/api/v1/settings/{key}", s.getSetting)
-		api.Put("/api/v1/settings/{key}", s.putSetting)
-		api.Get("/api/v1/users", s.listUsers)
-		api.Post("/api/v1/users", s.createUser)
-		api.Put("/api/v1/users/{username}", s.updateUser)
-		api.Delete("/api/v1/users/{username}", s.deleteUser)
 		api.Get("/api/v1/transfers", s.listJobs)
 		api.Get("/api/v1/records/transfers", s.transferRecords)
 		api.Get("/api/v1/records/sync", s.syncRecords)
@@ -121,11 +122,9 @@ func (s *Server) Handler() http.Handler {
 		api.Post("/api/v1/upload/sessions/{id}/complete", s.uploadSessionComplete)
 		api.Delete("/api/v1/upload/sessions/{id}", s.uploadSessionDelete)
 		api.Get("/api/v1/upload/settings", s.uploadSettings)
-		api.Put("/api/v1/upload/settings", s.putUploadSettings)
 		api.Get("/api/v1/records/organization", s.organizationRecords)
 		api.Post("/api/v1/records/organization/{id}/retry", s.reorganizeRecord)
 		api.Get("/api/v1/recognition-cache", s.cacheEntries)
-		api.Post("/api/v1/recognition-cache/{id}/delete", s.deleteCache)
 		api.Get("/api/v1/classification/defaults", s.classificationDefaults)
 		api.Post("/api/v1/classification/preview", s.classificationPreview)
 		api.Post("/api/v1/transfers", s.createJob)
@@ -144,20 +143,40 @@ func (s *Server) Handler() http.Handler {
 		api.Get("/api/v1/tmdb/details", s.tmdbDetails)
 		api.Get("/api/v1/tmdb/seasons", s.tmdbSeason)
 		api.Get("/api/v1/tmdb/image", s.tmdbImage)
-		api.Post("/api/v1/wecom/callback-url", s.wecomCallbackURL)
-		api.Post("/api/v1/wecom/menu/sync", s.syncWecomMenu)
 		api.Post("/api/v1/jellyfin/test", s.testJellyfin)
 		api.Get("/api/v1/cms/status", s.cmsStatus)
-		api.Post("/api/v1/cms/check", s.cmsCheck)
-		api.Post("/api/v1/cms/parse", s.cmsParse)
-		api.Post("/api/v1/cms/preview", s.cmsPreview)
-		api.Post("/api/v1/cms/import", s.cmsImport)
 		api.Get("/api/v1/cms/records", s.cmsRecords)
 		api.Post("/api/v1/playback/diagnose", s.diagnosePlayback)
 		api.Get("/api/v1/playback/events", s.playbackEvents)
 		api.Get("/api/v1/sync/status", s.syncStatus)
 		api.Post("/api/v1/sync/full", s.runFullSync)
 		api.Post("/api/v1/sync/incremental", s.runIncrementalSync)
+
+		api.Group(func(admin chi.Router) {
+			admin.Use(s.Auth.RequireAdmin)
+			admin.Post("/api/v1/115/cookie", s.saveCookie)
+			admin.Post("/api/v1/115/qr", s.startQR)
+			admin.Get("/api/v1/115/qr/{id}", s.pollQR)
+			admin.Get("/api/v1/115/open/oauth", s.openOAuthStatus)
+			admin.Put("/api/v1/115/open/oauth", s.saveOpenOAuth)
+			admin.Delete("/api/v1/115/open/oauth", s.deleteOpenOAuth)
+			admin.Post("/api/v1/115/open/oauth/device", s.startOpenOAuthDevice)
+			admin.Post("/api/v1/115/open/oauth/device/token", s.exchangeOpenOAuthDevice)
+			admin.Put("/api/v1/settings/{key}", s.putSetting)
+			admin.Put("/api/v1/upload/settings", s.putUploadSettings)
+			admin.Post("/api/v1/proxy/test", s.proxyTest)
+			admin.Post("/api/v1/recognition-cache/{id}/delete", s.deleteCache)
+			admin.Post("/api/v1/wecom/callback-url", s.wecomCallbackURL)
+			admin.Post("/api/v1/wecom/menu/sync", s.syncWecomMenu)
+			admin.Post("/api/v1/cms/check", s.cmsCheck)
+			admin.Post("/api/v1/cms/parse", s.cmsParse)
+			admin.Post("/api/v1/cms/preview", s.cmsPreview)
+			admin.Post("/api/v1/cms/import", s.cmsImport)
+			admin.Get("/api/v1/users", s.listUsers)
+			admin.Post("/api/v1/users", s.createUser)
+			admin.Put("/api/v1/users/{username}", s.updateUser)
+			admin.Delete("/api/v1/users/{username}", s.deleteUser)
+		})
 	})
 	r.Handle("/*", spaHandler())
 	return r
@@ -177,6 +196,10 @@ func spaHandler() http.Handler {
 	sub, _ := fs.Sub(uiFiles, "ui")
 	files := http.FileServer(http.FS(sub))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+			writeError(w, http.StatusNotFound, "not_found", "接口不存在")
+			return
+		}
 		for _, legacyPath := range []string{"/prototype-a", "/prototype-c"} {
 			if r.URL.Path == legacyPath || strings.HasPrefix(r.URL.Path, legacyPath+"/") {
 				http.NotFound(w, r)
@@ -250,6 +273,10 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	identity, ok := s.Auth.CurrentUser(r)
+	if !ok && s.Auth.HasUserLookup() {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "请先登录")
+		return
+	}
 	username := s.Auth.user
 	if ok && identity.Username != "" {
 		username = identity.Username
@@ -277,13 +304,27 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+type panCookieValidator interface {
+	ValidateCookie(ctx context.Context, cookie string) error
+}
+
+type panCachedChecker interface {
+	CheckCached(ctx context.Context) error
+}
+
 func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 	stats, err := s.Store.Stats(r.Context())
 	if err != nil {
 		writeInternal(w, err)
 		return
 	}
-	cookieOK := s.Pan.Check(r.Context()) == nil
+	var checkErr error
+	if cached, ok := s.Pan.(panCachedChecker); ok {
+		checkErr = cached.CheckCached(r.Context())
+	} else {
+		checkErr = s.Pan.Check(r.Context())
+	}
+	cookieOK := checkErr == nil
 	writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "cookie_ok": cookieOK})
 }
 
@@ -294,19 +335,47 @@ func (s *Server) saveCookie(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if err := s.Pan.SetCookie(strings.TrimSpace(req.Cookie)); err != nil {
+	trimmed := strings.TrimSpace(req.Cookie)
+	if validator, ok := s.Pan.(panCookieValidator); ok {
+		if err := validator.ValidateCookie(r.Context(), trimmed); err != nil {
+			writeError(w, 400, "cookie_rejected", err.Error())
+			return
+		}
+		if err := s.Store.PutSetting(r.Context(), "pan", map[string]string{"cookie": trimmed}); err != nil {
+			writeInternal(w, err)
+			return
+		}
+		if err := s.Pan.SetCookie(trimmed); err != nil {
+			writeError(w, 400, "invalid_cookie", err.Error())
+			return
+		}
+		s.audit(r, "auth", "115 Cookie 已验证并保存")
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	var prev struct {
+		Cookie string `json:"cookie"`
+	}
+	_ = s.Store.GetSetting(r.Context(), "pan", &prev)
+	if err := s.Pan.SetCookie(trimmed); err != nil {
 		writeError(w, 400, "invalid_cookie", err.Error())
 		return
 	}
 	if err := s.Pan.Check(r.Context()); err != nil {
+		if prev.Cookie != "" {
+			_ = s.Pan.SetCookie(prev.Cookie)
+		}
 		writeError(w, 400, "cookie_rejected", err.Error())
 		return
 	}
-	if err := s.Store.PutSetting(r.Context(), "pan", map[string]string{"cookie": strings.TrimSpace(req.Cookie)}); err != nil {
+	if err := s.Store.PutSetting(r.Context(), "pan", map[string]string{"cookie": trimmed}); err != nil {
+		if prev.Cookie != "" {
+			_ = s.Pan.SetCookie(prev.Cookie)
+		}
 		writeInternal(w, err)
 		return
 	}
-	s.Store.Audit(r.Context(), "auth", "115 Cookie 已验证并保存")
+	s.audit(r, "auth", "115 Cookie 已验证并保存")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 func (s *Server) check115(w http.ResponseWriter, r *http.Request) {
@@ -331,11 +400,17 @@ func (s *Server) pollQR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if status.Cookie != "" {
-		if err := s.Store.PutSetting(r.Context(), "pan", map[string]string{"cookie": status.Cookie}); err != nil {
-			writeInternal(w, err)
-			return
+		var existing struct {
+			Cookie string `json:"cookie"`
 		}
-		s.Store.Audit(r.Context(), "auth", "115 扫码登录成功")
+		_ = s.Store.GetSetting(r.Context(), "pan", &existing)
+		if existing.Cookie != status.Cookie {
+			if err := s.Store.PutSetting(r.Context(), "pan", map[string]string{"cookie": status.Cookie}); err != nil {
+				writeInternal(w, err)
+				return
+			}
+			s.audit(r, "auth", "115 扫码登录成功")
+		}
 	}
 	writeJSON(w, http.StatusOK, status)
 }
@@ -371,11 +446,13 @@ func (s *Server) getSetting(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, err)
 		return
 	}
-	if value == nil && s.Jobs != nil {
+	if value == nil {
 		switch key {
 		case "directories":
-			raw, _ := json.Marshal(s.Jobs.Directories(r.Context()))
-			_ = json.Unmarshal(raw, &value)
+			if s.Jobs != nil {
+				raw, _ := json.Marshal(s.Jobs.Directories(r.Context()))
+				_ = json.Unmarshal(raw, &value)
+			}
 		case "organization":
 			raw, _ := json.Marshal(organize.DefaultOptions())
 			_ = json.Unmarshal(raw, &value)
@@ -427,6 +504,9 @@ func (s *Server) getSetting(w http.ResponseWriter, r *http.Request) {
 			value["bypass"] = []string{}
 		}
 	}
+	if value == nil {
+		value = map[string]any{}
+	}
 	for _, secret := range []string{"token", "secret", "api_key", "encoding_aes_key", "password", "callback_access_token", "cookie"} {
 		if raw, _ := value[secret].(string); raw != "" {
 			value[secret] = "********"
@@ -475,6 +555,7 @@ func (s *Server) putSetting(w http.ResponseWriter, r *http.Request) {
 			validation = c.Validate()
 		}
 	case "directories":
+		delete(value, "playback_port")
 		var c organize.DirectoryConfig
 		validation = decodeSetting(value, &c)
 		if validation == nil && s.Jobs != nil {
@@ -568,7 +649,13 @@ func (s *Server) putSetting(w http.ResponseWriter, r *http.Request) {
 	if key == "cms" && s.CMS != nil {
 		s.CMS.Invalidate()
 	}
-	s.Store.Audit(r.Context(), "settings", "已更新设置："+key)
+	if key == "wecom" && s.WeCom != nil {
+		s.WeCom.InvalidateToken()
+	}
+	if key == "proxy" {
+		netproxy.Invalidate()
+	}
+	s.audit(r, "settings", "已更新设置："+key)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 func preserveSecrets(ctx context.Context, st *store.Store, key string, value map[string]any) {
@@ -577,7 +664,12 @@ func preserveSecrets(ctx context.Context, st *store.Store, key string, value map
 		return
 	}
 	for _, field := range []string{"token", "secret", "api_key", "encoding_aes_key", "password", "callback_access_token", "cookie"} {
-		if value[field] == "********" || value[field] == "" {
+		raw, exists := value[field]
+		if exists && raw == nil {
+			value[field] = ""
+			continue
+		}
+		if raw == "********" || raw == "" {
 			if old[field] != nil {
 				value[field] = old[field]
 			}
@@ -799,7 +891,10 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message}})
 }
-func writeInternal(w http.ResponseWriter, _ error) {
+func writeInternal(w http.ResponseWriter, err error) {
+	if err != nil {
+		slog.Error("httpapi internal error", "error", err)
+	}
 	writeError(w, 500, "internal_error", "服务器内部错误")
 }
 

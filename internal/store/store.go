@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -15,8 +16,13 @@ import (
 )
 
 type Store struct {
-	db    *sql.DB
-	vault *secure.Vault
+	db              *sql.DB
+	vault           *secure.Vault
+	logCfgMu        sync.RWMutex
+	logCfg          LogConfig
+	logCfgValid     bool
+	settingVerMu    sync.RWMutex
+	settingVersions map[string]uint64
 }
 
 func IsMissingSetting(err error) bool { return errors.Is(err, sql.ErrNoRows) }
@@ -161,7 +167,31 @@ func (s *Store) PutSetting(ctx context.Context, key string, value any) error {
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, key, sealed, time.Now().UTC())
+	if err == nil {
+		s.bumpSettingVersion(key)
+		if key == "logging" {
+			s.logCfgMu.Lock()
+			s.logCfgValid = false
+			s.logCfgMu.Unlock()
+		}
+	}
 	return err
+}
+
+func (s *Store) bumpSettingVersion(key string) {
+	s.settingVerMu.Lock()
+	if s.settingVersions == nil {
+		s.settingVersions = map[string]uint64{}
+	}
+	s.settingVersions[key]++
+	s.settingVerMu.Unlock()
+}
+
+func (s *Store) SettingVersion(key string) uint64 {
+	s.settingVerMu.RLock()
+	v := s.settingVersions[key]
+	s.settingVerMu.RUnlock()
+	return v
 }
 
 func (s *Store) GetSetting(ctx context.Context, key string, out any) error {
@@ -174,6 +204,14 @@ func (s *Store) GetSetting(ctx context.Context, key string, out any) error {
 		return err
 	}
 	return json.Unmarshal([]byte(plain), out)
+}
+
+func (s *Store) DeleteSetting(ctx context.Context, key string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM settings WHERE key=?`, key)
+	if err == nil {
+		s.bumpSettingVersion(key)
+	}
+	return err
 }
 
 func (s *Store) CreateJob(ctx context.Context, job *TransferJob) error {
@@ -259,6 +297,25 @@ func (s *Store) QueuedJobs(ctx context.Context) ([]TransferJob, error) {
 	return jobs, rows.Err()
 }
 
+func (s *Store) StageJobs(ctx context.Context) ([]TransferJob, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,source,sender,share_url,share_code,status,stage_cid,tmdb_kind,tmdb_id,title,
+		expected,actual,candidates,error,cleanup_at,created_at,updated_at FROM transfer_jobs
+		WHERE stage_cid<>'' ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	jobs := make([]TransferJob, 0)
+	for rows.Next() {
+		job, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, *job)
+	}
+	return jobs, rows.Err()
+}
+
 func (s *Store) PutMedia(ctx context.Context, entry MediaEntry) error {
 	entry.UpdatedAt = time.Now().UTC()
 	_, err := s.db.ExecContext(ctx, `INSERT INTO media_entries(id,remote_id,pick_code,sha1,name,remote_path,strm_path,missing_count,updated_at)
@@ -289,7 +346,7 @@ func (s *Store) ListMedia(ctx context.Context) ([]MediaEntry, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var entries []MediaEntry
+	entries := make([]MediaEntry, 0)
 	for rows.Next() {
 		var m MediaEntry
 		if err := rows.Scan(&m.ID, &m.RemoteID, &m.PickCode, &m.SHA1, &m.Name, &m.RemotePath, &m.STRMPath, &m.Missing, &m.UpdatedAt); err != nil {

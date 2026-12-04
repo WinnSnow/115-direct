@@ -111,7 +111,7 @@ func (s *Store) ExpiredUploadSessions(ctx context.Context, now time.Time, limit 
 	if limit < 1 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,owner_username,filename,safe_filename,total_size,received_size,sha256,sha1,pre_sha1,target_cid,channel,temp_path,final_path,status,error,upload_task_id,created_at,updated_at,expires_at FROM upload_sessions WHERE expires_at<? AND status IN ('created','receiving','verifying','failed','paused','ready') ORDER BY expires_at LIMIT ?`, now, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,owner_username,filename,safe_filename,total_size,received_size,sha256,sha1,pre_sha1,target_cid,channel,temp_path,final_path,status,error,upload_task_id,created_at,updated_at,expires_at FROM upload_sessions WHERE expires_at<? AND status IN ('created','receiving','failed','paused','ready') ORDER BY expires_at LIMIT ?`, now, limit)
 	if err != nil {
 		return nil, err
 	}

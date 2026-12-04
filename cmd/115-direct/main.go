@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -29,8 +30,16 @@ import (
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--healthcheck" {
+		addr := config.Load().ListenAddr
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || port == "" {
+			port = "9527"
+		}
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			host = "127.0.0.1"
+		}
 		client := &http.Client{Timeout: 3 * time.Second}
-		resp, err := client.Get("http://127.0.0.1:9527/healthz")
+		resp, err := client.Get("http://" + net.JoinHostPort(host, port) + "/healthz")
 		if err != nil || resp.StatusCode != http.StatusOK {
 			os.Exit(1)
 		}
@@ -58,7 +67,7 @@ func main() {
 		panic(err)
 	}
 	defer st.Close()
-	configureLogging(st)
+	configureLogging(st, cfg.LogLevel)
 	pan := pan115.New()
 	pan.ConfigureHTTP(&http.Client{Transport: netproxy.New(st, "pan"), Timeout: 30 * time.Second})
 	var panCfg struct {
@@ -114,9 +123,11 @@ func main() {
 	if err := st.GetSetting(context.Background(), "cms", &cmsConfig); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		panic(err)
 	}
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
 	migrationReadOnly := cmsConfig.MigrationReadOnly
 	if !migrationReadOnly {
-		jobs.Start(context.Background())
+		jobs.Start(runCtx)
 	}
 	syncService := syncer.New(st, pan, secret, organize.DirectoryConfig{STRMPath: cfg.STRMPath(), PendingPath: cfg.PendingDir, GatewayURL: cfg.PublicURL})
 	syncService.Refresh = jellyClient.Refresh
@@ -130,7 +141,7 @@ func main() {
 	}
 	wecomHandler.Sync = syncService
 	if !migrationReadOnly {
-		syncService.Start(context.Background())
+		syncService.Start(runCtx)
 	}
 	var uploadCfg uploader.Config
 	if err := st.GetSetting(context.Background(), "upload", &uploadCfg); err != nil {
@@ -142,7 +153,7 @@ func main() {
 	uploadService.OpenHTTP = &http.Client{Transport: netproxy.New(st, "pan"), Timeout: 30 * time.Second}
 	uploadService.OnUploaded = jobs.IngestUploaded
 	if !migrationReadOnly {
-		uploadService.Start(context.Background())
+		uploadService.Start(runCtx)
 	}
 
 	auth, err := httpapi.NewAuth(cfg.AdminUser, cfg.AdminPassword, secret, cfg.SessionTTL, strings.HasPrefix(cfg.PublicURL, "https://"))
@@ -159,8 +170,14 @@ func main() {
 	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		panic(err)
 	}
-	if err := st.EnsureUser(context.Background(), cfg.AdminUser, auth.PasswordHash(), "admin"); err != nil {
+	userCount, err := st.CountUsers(context.Background())
+	if err != nil {
 		panic(err)
+	}
+	if userCount == 0 {
+		if err := st.EnsureUser(context.Background(), cfg.AdminUser, auth.PasswordHash(), "admin"); err != nil {
+			panic(err)
+		}
 	}
 	auth.SetUserLookup(func(username string) (httpapi.AuthUser, error) {
 		user, err := st.GetUser(context.Background(), username)
@@ -174,7 +191,7 @@ func main() {
 	gateway.BackendHTTP = &http.Client{Transport: gateway.BackendTransport, Timeout: 15 * time.Second}
 	cmsRuntime := &jellyfin.CMSRuntime{Store: st}
 	gateway.CMSLoader = cmsRuntime.Bridge
-	api := &httpapi.Server{CMS: cmsRuntime, CMSListen: cfg.CMSLegacyAddr, GatewayListen: cfg.GatewayAddr, MigrationReadOnly: migrationReadOnly, Store: st, Pan: pan, Jobs: jobs, TMDB: tmdbClient, Jellyfin: jellyClient, Gateway: gateway, WeCom: wecomHandler, Auth: auth, Sync: syncService, Upload: uploadService, STRMRoot: cfg.STRMPath()}
+	api := &httpapi.Server{CMS: cmsRuntime, CMSListen: cfg.CMSLegacyAddr, GatewayListen: cfg.GatewayAddr, MigrationReadOnly: migrationReadOnly, Store: st, Pan: pan, Jobs: jobs, TMDB: tmdbClient, Jellyfin: jellyClient, Gateway: gateway, WeCom: wecomHandler, Auth: auth, Sync: syncService, Upload: uploadService, STRMRoot: cfg.STRMPath(), DataDir: cfg.DataDir}
 	if !migrationReadOnly {
 		if err := api.RecoverUploadSessions(context.Background()); err != nil {
 			slog.Error("upload session recovery", "error", err)
@@ -195,11 +212,26 @@ func main() {
 	_ = adminServer.Shutdown(ctx)
 	_ = gatewayServer.Shutdown(ctx)
 	_ = legacyServer.Shutdown(ctx)
+	runCancel()
+	// Give background workers holding LibraryMu/SQLite a brief chance to wind down cleanly.
+	jobs.LibraryMutex().Lock()
+	jobs.LibraryMutex().Unlock()
 }
 
-func configureLogging(st *store.Store) {
+func configureLogging(st *store.Store, levels ...string) {
+	level := slog.LevelInfo
+	if len(levels) > 0 {
+		switch strings.ToLower(strings.TrimSpace(levels[0])) {
+		case "debug":
+			level = slog.LevelDebug
+		case "warn", "warning":
+			level = slog.LevelWarn
+		case "error":
+			level = slog.LevelError
+		}
+	}
 	// SetDefault redirects log.Print to slog, so the sink must not use the default log handler.
-	slog.SetDefault(slog.New(&store.LogHandler{Store: st, Next: slog.NewTextHandler(os.Stderr, nil)}))
+	slog.SetDefault(slog.New(&store.LogHandler{Store: st, Next: slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})}))
 }
 
 func serve(name string, server *http.Server) {

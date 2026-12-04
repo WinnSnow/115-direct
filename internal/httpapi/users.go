@@ -71,7 +71,7 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "user_create_failed", err.Error())
 		return
 	}
-	s.Store.Audit(r.Context(), "auth", "创建用户 "+strings.TrimSpace(req.Username)+"（"+role+"）")
+	s.audit(r, "auth", "创建用户 "+strings.TrimSpace(req.Username)+"（"+role+"）")
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true})
 }
 
@@ -93,6 +93,7 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	req.Role = strings.ToLower(strings.TrimSpace(req.Role))
 	if req.Role == "" {
 		req.Role = user.Role
 	}
@@ -148,7 +149,7 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	s.Store.Audit(r.Context(), "auth", "更新用户 "+username)
+	s.audit(r, "auth", "更新用户 "+username)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -182,7 +183,7 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, err)
 		return
 	}
-	s.Store.Audit(r.Context(), "auth", "删除用户 "+username)
+	s.audit(r, "auth", "删除用户 "+username)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

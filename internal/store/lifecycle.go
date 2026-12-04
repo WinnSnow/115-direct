@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"time"
@@ -157,6 +158,17 @@ func (s *Store) Reviews(ctx context.Context) ([]DeletionReview, error) {
 func (s *Store) ResolveReview(ctx context.Context, id, status string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE deletion_reviews SET status=?,updated_at=? WHERE id=?`, status, time.Now().UTC(), id)
 	return err
+}
+
+func (s *Store) ResolveReviewStrict(ctx context.Context, id, status string) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE deletion_reviews SET status=?,updated_at=? WHERE id=?`, status, time.Now().UTC(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := result.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 type Asset struct {

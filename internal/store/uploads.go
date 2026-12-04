@@ -73,7 +73,7 @@ func (s *Store) ListUploadTasks(ctx context.Context, limit int) ([]UploadTask, e
 		return nil, err
 	}
 	defer rows.Close()
-	var out []UploadTask
+	out := make([]UploadTask, 0)
 	for rows.Next() {
 		item, err := scanUploadTask(rows)
 		if err != nil {
@@ -90,7 +90,7 @@ func (s *Store) QueuedUploadTasks(ctx context.Context) ([]UploadTask, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []UploadTask
+	out := make([]UploadTask, 0)
 	for rows.Next() {
 		item, err := scanUploadTask(rows)
 		if err != nil {

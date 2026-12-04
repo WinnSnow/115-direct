@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 )
@@ -54,7 +55,7 @@ func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename
 		return nil, fmt.Errorf("Open OAuth 未授权")
 	}
 	if u.HTTP == nil {
-		u.HTTP = http.DefaultClient
+		u.HTTP = &http.Client{Timeout: 30 * time.Second}
 	}
 	f, err := os.Open(localPath)
 	if err != nil {
@@ -77,7 +78,10 @@ func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename
 		return nil, err
 	}
 	pre := make([]byte, 128*1024)
-	n, _ := io.ReadFull(f, pre)
+	n, readErr := io.ReadFull(f, pre)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return nil, readErr
+	}
 	preIDBytes := sha1.Sum(pre[:n])
 	preID := strings.ToUpper(hex.EncodeToString(preIDBytes[:]))
 	form := url.Values{
@@ -113,7 +117,7 @@ func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename
 			SignCheck   string `json:"sign_check"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&body); err != nil {
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !body.State {
@@ -129,7 +133,7 @@ func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename
 		}
 		start, err1 := strconv.ParseInt(parts[0], 10, 64)
 		end, err2 := strconv.ParseInt(parts[1], 10, 64)
-		if err1 != nil || err2 != nil || start < 0 || end < start {
+		if err1 != nil || err2 != nil || start < 0 || end < start || end >= info.Size() || (end-start+1) > 16<<20 {
 			return nil, fmt.Errorf("Open API 二次校验范围无效")
 		}
 		if _, err := f.Seek(start, 0); err != nil {
@@ -168,7 +172,7 @@ func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename
 				SignCheck   string `json:"sign_check"`
 			} `json:"data"`
 		}{}
-		if err := json.NewDecoder(resp2.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(io.LimitReader(resp2.Body, 4<<20)).Decode(&body); err != nil {
 			return nil, err
 		}
 		if resp2.StatusCode < 200 || resp2.StatusCode >= 300 || !body.State {
@@ -198,17 +202,18 @@ func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename
 			return nil, err
 		}
 		defer tokenResp.Body.Close()
-		if err := json.NewDecoder(tokenResp.Body).Decode(&tokenBody); err != nil {
+		if err := json.NewDecoder(io.LimitReader(tokenResp.Body, 4<<20)).Decode(&tokenBody); err != nil {
 			return nil, err
 		}
-		if tokenBody.Data.AccessKeyID == "" {
-			return nil, fmt.Errorf("Open API 未返回 OSS 上传凭证")
+		if tokenResp.StatusCode < 200 || tokenResp.StatusCode >= 300 || !tokenBody.State || tokenBody.Data.AccessKeyID == "" {
+			return nil, fmt.Errorf("Open API 未返回有效 OSS 上传凭证")
 		}
 		endpoint := tokenBody.Data.Endpoint
 		if endpoint == "" {
 			endpoint = "https://oss-cn-shenzhen.aliyuncs.com"
 		}
-		client, err := oss.New(endpoint, tokenBody.Data.AccessKeyID, tokenBody.Data.AccessKeySecret)
+		ossHTTP := &http.Client{Transport: u.HTTP.Transport}
+		client, err := oss.New(endpoint, tokenBody.Data.AccessKeyID, tokenBody.Data.AccessKeySecret, oss.HTTPClient(ossHTTP), oss.Timeout(30, 300))
 		if err != nil {
 			return nil, err
 		}
@@ -219,17 +224,64 @@ func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename
 		if _, err := f.Seek(0, 0); err != nil {
 			return nil, err
 		}
-		opts := []oss.Option{oss.SetHeader("x-oss-security-token", tokenBody.Data.SecurityToken)}
+		opts := []oss.Option{oss.WithContext(ctx), oss.SetHeader("x-oss-security-token", tokenBody.Data.SecurityToken)}
 		if body.Data.Callback != "" {
 			opts = append(opts, oss.Callback(body.Data.Callback))
 		}
 		if body.Data.CallbackVar != "" {
 			opts = append(opts, oss.CallbackVar(body.Data.CallbackVar))
 		}
-		if err := bucket.PutObject(body.Data.Object, f, opts...); err != nil {
-			return nil, err
+		if info.Size() <= 4<<30 {
+			if err := bucket.PutObject(body.Data.Object, f, opts...); err != nil {
+				return nil, err
+			}
+		} else {
+			imur, err := bucket.InitiateMultipartUpload(body.Data.Object, oss.WithContext(ctx), oss.SetHeader("x-oss-security-token", tokenBody.Data.SecurityToken), oss.Sequential())
+			if err != nil {
+				return nil, err
+			}
+			completed := false
+			defer func() {
+				if !completed {
+					abortCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					_ = bucket.AbortMultipartUpload(imur, oss.WithContext(abortCtx), oss.SetHeader("x-oss-security-token", tokenBody.Data.SecurityToken))
+				}
+			}()
+			partSize := int64(16 << 20)
+			if info.Size()/partSize >= 10000 {
+				partSize = (info.Size() + 9998) / 9999
+			}
+			parts := []oss.UploadPart{}
+			for offset := int64(0); offset < info.Size(); {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				n := min(partSize, info.Size()-offset)
+				part, err := bucket.UploadPart(imur, io.NewSectionReader(f, offset, n), n, len(parts)+1, oss.WithContext(ctx), oss.SetHeader("x-oss-security-token", tokenBody.Data.SecurityToken))
+				if err != nil {
+					return nil, err
+				}
+				parts = append(parts, part)
+				offset += n
+			}
+			if _, err := bucket.CompleteMultipartUpload(imur, parts, opts...); err != nil {
+				return nil, err
+			}
+			completed = true
 		}
-		return &UploadResult{RemoteID: body.Data.FileID, PickCode: body.Data.PickCode, SHA1: fileID, Size: info.Size(), Rapid: false}, nil
+		remoteID, pickCode := body.Data.FileID, body.Data.PickCode
+		if remoteID == "" && u.List != nil {
+			if entries, listErr := u.List(ctx, parentID); listErr == nil {
+				for _, entry := range entries {
+					if !entry.Directory && strings.EqualFold(entry.SHA1, fileID) && entry.Size == info.Size() {
+						remoteID, pickCode = entry.ID, entry.PickCode
+						break
+					}
+				}
+			}
+		}
+		return &UploadResult{RemoteID: remoteID, PickCode: pickCode, SHA1: fileID, Size: info.Size(), Rapid: false}, nil
 	}
 	return &UploadResult{RemoteID: body.Data.FileID, PickCode: body.Data.PickCode, SHA1: fileID, Size: info.Size(), Rapid: true}, nil
 }

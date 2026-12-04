@@ -9,9 +9,16 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/local/115-direct/internal/store"
 )
+
+var cacheEpoch atomic.Uint64
+
+// Invalidate drops cached proxy configurations across all transports so
+// updated proxy settings take effect immediately.
+func Invalidate() { cacheEpoch.Add(1) }
 
 type Config struct {
 	Enabled       bool     `json:"enabled"`
@@ -45,15 +52,37 @@ func (c Config) Validate() error {
 }
 
 type Transport struct {
-	Store     *store.Store
-	Service   string
-	mu        sync.Mutex
-	key       string
-	transport *http.Transport
+	Store      *store.Store
+	Service    string
+	mu         sync.Mutex
+	key        string
+	epoch      uint64
+	settingVer uint64
+	transport  *http.Transport
 }
 
 func New(st *store.Store, service string) *Transport { return &Transport{Store: st, Service: service} }
+
+func (t *Transport) CloseIdleConnections() {
+	t.mu.Lock()
+	tr := t.transport
+	t.mu.Unlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
 func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
+	curEpoch := cacheEpoch.Load()
+	curVer := t.Store.SettingVersion("proxy")
+	t.mu.Lock()
+	if t.transport != nil && t.epoch == curEpoch && t.settingVer == curVer {
+		tr := t.transport
+		t.mu.Unlock()
+		return tr.RoundTrip(r)
+	}
+	t.mu.Unlock()
+
 	c := Defaults()
 	if err := t.Store.GetSetting(r.Context(), "proxy", &c); err != nil && !store.IsMissingSetting(err) {
 		return nil, fmt.Errorf("代理配置读取失败")
@@ -98,18 +127,23 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		t.transport = tr
 		t.key = key
 	}
+	t.epoch = curEpoch
+	t.settingVer = curVer
 	tr := t.transport
 	t.mu.Unlock()
 	return tr.RoundTrip(r)
 }
 func bypass(ctx context.Context, host string, c Config) bool {
-	host = strings.ToLower(host)
+	host = strings.ToLower(strings.Trim(host, "[]"))
 	if c.BypassPrivate {
-		if host == "localhost" || !strings.Contains(host, ".") {
+		if host == "localhost" {
 			return true
 		}
-		ip := net.ParseIP(host)
-		if ip != nil && (ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()) {
+		if ip := net.ParseIP(host); ip != nil {
+			if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+				return true
+			}
+		} else if !strings.Contains(host, ".") {
 			return true
 		}
 	}

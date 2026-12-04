@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const (
@@ -48,7 +50,7 @@ func (c *OpenAuthClient) client() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return http.DefaultClient
+	return &http.Client{Timeout: 30 * time.Second}
 }
 
 func (c *OpenAuthClient) StartDeviceCode(ctx context.Context, clientID string) (*OpenDeviceCode, error) {
@@ -101,7 +103,19 @@ func (c *OpenAuthClient) Refresh(ctx context.Context, clientID, refreshToken str
 }
 
 func (c *OpenAuthClient) request(ctx context.Context, method, endpoint, bearer string, values url.Values, out *map[string]any) error {
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, strings.NewReader(values.Encode()))
+	var body io.Reader
+	if method == http.MethodGet {
+		if encoded := values.Encode(); encoded != "" {
+			if strings.Contains(endpoint, "?") {
+				endpoint += "&" + encoded
+			} else {
+				endpoint += "?" + encoded
+			}
+		}
+	} else {
+		body = strings.NewReader(values.Encode())
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
 		return err
 	}
@@ -116,7 +130,10 @@ func (c *OpenAuthClient) request(ctx context.Context, method, endpoint, bearer s
 		return err
 	}
 	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out); err != nil {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("Open OAuth 请求失败: %s", resp.Status)
+		}
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

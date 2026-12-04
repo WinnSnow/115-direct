@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -45,6 +46,7 @@ type Service struct {
 	Refresh       func(context.Context) error
 	Notify        func(context.Context, string, string)
 	queue         chan string
+	queueOverflow atomic.Bool
 	once          sync.Once
 	operationMu   sync.Mutex
 	shareMu       sync.Mutex
@@ -82,7 +84,8 @@ func (s *Service) Enqueue(id string) {
 	select {
 	case s.queue <- id:
 	default:
-		slog.Warn("organize queue is full", "job", id)
+		s.queueOverflow.Store(true)
+		slog.Warn("organize queue is full; will refill from database", "job", id)
 	}
 }
 
@@ -273,7 +276,28 @@ func (s *Service) ensureNamedDirs(ctx context.Context, parent string, names []st
 	return ids, entries, created, nil
 }
 
+func (s *Service) refillOverflowQueue(ctx context.Context) {
+	if !s.queueOverflow.Swap(false) {
+		return
+	}
+	jobs, err := s.Store.QueuedJobs(ctx)
+	if err != nil {
+		s.queueOverflow.Store(true)
+		return
+	}
+	for _, job := range jobs {
+		select {
+		case s.queue <- job.ID:
+		default:
+			s.queueOverflow.Store(true)
+			return
+		}
+	}
+}
+
 func (s *Service) worker(ctx context.Context) {
+	refill := time.NewTicker(2 * time.Second)
+	defer refill.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -281,6 +305,13 @@ func (s *Service) worker(ctx context.Context) {
 		case id := <-s.queue:
 			if err := s.process(ctx, id); err != nil {
 				slog.Error("job failed", "job", id, "error", err)
+			}
+			if len(s.queue) == 0 && s.queueOverflow.Load() {
+				s.refillOverflowQueue(ctx)
+			}
+		case <-refill.C:
+			if s.queueOverflow.Load() {
+				s.refillOverflowQueue(ctx)
 			}
 		}
 	}
@@ -293,8 +324,10 @@ func (s *Service) process(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	var originalParent *store.TransferJob
 	var correctionID string
 	if err := s.Store.GetSetting(ctx, "correction-job:"+job.ID, &correctionID); err == nil && correctionID != "" {
+		originalParent = job
 		job, err = s.Store.GetJob(ctx, correctionID)
 		if err != nil {
 			return err
@@ -325,6 +358,10 @@ func (s *Service) process(ctx context.Context, id string) error {
 	}
 	if job.Source == "manual" {
 		if job.Status == "completed" {
+			if originalParent != nil && originalParent.Status != "completed" {
+				originalParent.Status, originalParent.Error = "completed", ""
+				_ = s.Store.UpdateJob(ctx, originalParent)
+			}
 			return nil
 		}
 		return s.processManual(ctx, s.Directories(ctx), job, fail)
@@ -346,6 +383,12 @@ func (s *Service) process(ctx context.Context, id string) error {
 	if cfg.InboxCID == "" || cfg.LibraryCID == "" {
 		return fail(fmt.Errorf("接收目录和整理目录尚未配置"))
 	}
+	var savedPlan OrganizePlan
+	if err := s.Store.GetSetting(ctx, "organize_plan:"+job.ID, &savedPlan); err == nil {
+		return s.finishModern(ctx, s.Directories(ctx), job, savedPlan.Request, savedPlan.Details, fail)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return fail(err)
+	}
 	// Completed cloud jobs created by older versions may have already produced
 	// STRM files and durable media links, but lack an organize plan/execution
 	// row.  A retry must reconcile that existing result instead of attempting
@@ -357,14 +400,19 @@ func (s *Service) process(ctx context.Context, id string) error {
 		if recordErr != nil {
 			return fail(recordErr)
 		}
-		ready := false
+		matchedCount := 0
+		allReady := true
 		for _, record := range records {
-			if record.RemoteID != "" && record.OutputPath != "" {
-				ready = true
+			if record.TaskID != job.ID && (record.TaskID != "" || job.StageCID == "" || record.InboxID != job.StageCID) {
+				continue
+			}
+			matchedCount++
+			if record.RemoteID == "" || record.OutputPath == "" || (record.Status != "success" && record.Status != "completed" && record.Status != "cleaned") {
+				allReady = false
 				break
 			}
 		}
-		if ready {
+		if matchedCount > 0 && allReady {
 			if err := s.refreshLibrary(ctx); err != nil {
 				return fail(err)
 			}
@@ -375,12 +423,6 @@ func (s *Service) process(ctx context.Context, id string) error {
 			s.Store.Audit(ctx, "organize", "已复核已有 STRM 和 115 组织记录，任务无需重复接收："+job.ID)
 			return nil
 		}
-	}
-	var savedPlan OrganizePlan
-	if err := s.Store.GetSetting(ctx, "organize_plan:"+job.ID, &savedPlan); err == nil {
-		return s.finishModern(ctx, s.Directories(ctx), job, savedPlan.Request, savedPlan.Details, fail)
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return fail(err)
 	}
 
 	var selection shareSelection
@@ -1119,7 +1161,7 @@ func (s *Service) writeSTRM(ctx context.Context, cfg DirectoryConfig, media stor
 }
 
 func (s *Service) notify(job *store.TransferJob, title, body string) {
-	if s.Notify != nil && job.Sender != "" {
+	if s.Notify != nil && job.Source != "inbox" && job.Sender != "" {
 		s.Notify(context.Background(), job.Sender, title+"\n"+body)
 	}
 }

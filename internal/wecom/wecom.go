@@ -50,7 +50,16 @@ type Handler struct {
 	HTTP        *http.Client
 	mu          sync.Mutex
 	accessToken string
+	tokenKey    string
 	tokenUntil  time.Time
+}
+
+func (h *Handler) InvalidateToken() {
+	h.mu.Lock()
+	h.accessToken = ""
+	h.tokenKey = ""
+	h.tokenUntil = time.Time{}
+	h.mu.Unlock()
 }
 
 var (
@@ -102,7 +111,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.callbackError(w, r, http.StatusBadRequest, "invalid callback payload", "企业微信回调缺少有效的加密消息")
 		return
 	}
-	if Signature(cfg.Token, r.URL.Query().Get("timestamp"), r.URL.Query().Get("nonce"), envelope.Encrypt) != r.URL.Query().Get("msg_signature") {
+	expectedSig := Signature(cfg.Token, r.URL.Query().Get("timestamp"), r.URL.Query().Get("nonce"), envelope.Encrypt)
+	if subtle.ConstantTimeCompare([]byte(expectedSig), []byte(r.URL.Query().Get("msg_signature"))) != 1 {
 		h.callbackError(w, r, http.StatusForbidden, "signature mismatch", "企业微信回调签名校验失败，请核对企业微信签名 Token")
 		return
 	}
@@ -287,9 +297,12 @@ func (h *Handler) menuResponse(req *http.Request) error {
 		ErrMsg  string `json:"errmsg"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
-		return err
+		return fmt.Errorf("WeCom menu HTTP %d: %w", resp.StatusCode, err)
 	}
 	if result.ErrCode != 0 {
+		if result.ErrCode == 40014 || result.ErrCode == 42001 {
+			h.InvalidateToken()
+		}
 		return fmt.Errorf("WeCom menu: %d %s", result.ErrCode, result.ErrMsg)
 	}
 	return nil
@@ -297,7 +310,8 @@ func (h *Handler) menuResponse(req *http.Request) error {
 
 func (h *Handler) verify(w http.ResponseWriter, r *http.Request, cfg Config) {
 	encrypted := r.URL.Query().Get("echostr")
-	if Signature(cfg.Token, r.URL.Query().Get("timestamp"), r.URL.Query().Get("nonce"), encrypted) != r.URL.Query().Get("msg_signature") {
+	expectedSig := Signature(cfg.Token, r.URL.Query().Get("timestamp"), r.URL.Query().Get("nonce"), encrypted)
+	if subtle.ConstantTimeCompare([]byte(expectedSig), []byte(r.URL.Query().Get("msg_signature"))) != 1 {
 		h.callbackError(w, r, http.StatusForbidden, "signature mismatch", "企业微信回调地址验证签名失败，请核对企业微信签名 Token")
 		return
 	}
@@ -382,7 +396,13 @@ func (h *Handler) Send(ctx context.Context, user, content string) error {
 		ErrCode int    `json:"errcode"`
 		ErrMsg  string `json:"errmsg"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result) != nil || result.ErrCode != 0 {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
+		return fmt.Errorf("WeCom send HTTP %d: %w", resp.StatusCode, err)
+	}
+	if result.ErrCode != 0 {
+		if result.ErrCode == 40014 || result.ErrCode == 42001 {
+			h.InvalidateToken()
+		}
 		return fmt.Errorf("WeCom send: %d %s", result.ErrCode, result.ErrMsg)
 	}
 	return nil
@@ -391,7 +411,8 @@ func (h *Handler) Send(ctx context.Context, user, content string) error {
 func (h *Handler) token(ctx context.Context, cfg Config) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.accessToken != "" && time.Now().Before(h.tokenUntil) {
+	key := cfg.CorpID + "\x00" + cfg.Secret
+	if h.accessToken != "" && h.tokenKey == key && time.Now().Before(h.tokenUntil) {
 		return h.accessToken, nil
 	}
 	endpoint := "https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid=" + url.QueryEscape(cfg.CorpID) + "&corpsecret=" + url.QueryEscape(cfg.Secret)
@@ -407,11 +428,19 @@ func (h *Handler) token(ctx context.Context, cfg Config) (string, error) {
 		ErrCode     int    `json:"errcode"`
 		ErrMsg      string `json:"errmsg"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&result) != nil || result.ErrCode != 0 {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
+		return "", fmt.Errorf("WeCom token HTTP %d: %w", resp.StatusCode, err)
+	}
+	if result.ErrCode != 0 || result.AccessToken == "" {
 		return "", fmt.Errorf("WeCom token: %d %s", result.ErrCode, result.ErrMsg)
 	}
 	h.accessToken = result.AccessToken
-	h.tokenUntil = time.Now().Add(time.Duration(result.Expires-120) * time.Second)
+	h.tokenKey = key
+	ttl := result.Expires - 120
+	if ttl < 60 {
+		ttl = 60
+	}
+	h.tokenUntil = time.Now().Add(time.Duration(ttl) * time.Second)
 	return h.accessToken, nil
 }
 

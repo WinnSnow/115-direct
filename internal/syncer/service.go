@@ -280,6 +280,9 @@ func (s *Service) walk(ctx context.Context, dirs organize.DirectoryConfig, cid, 
 		}
 		status.Files++
 		seen[entry.ID] = true
+		s.mu.Lock()
+		s.status.Files = status.Files
+		s.mu.Unlock()
 		media, err := s.Store.GetMediaByRemoteID(ctx, entry.ID)
 		if err != nil && !isNotFound(err) {
 			return err
@@ -288,6 +291,9 @@ func (s *Service) walk(ctx context.Context, dirs organize.DirectoryConfig, cid, 
 			id := mediaID(entry.ID)
 			media = &store.MediaEntry{ID: id, RemoteID: entry.ID}
 			status.Created++
+			s.mu.Lock()
+			s.status.Created = status.Created
+			s.mu.Unlock()
 			*changed = true
 		}
 		media.PickCode, media.SHA1, media.Name, media.RemotePath = entry.PickCode, entry.SHA1, name, rel

@@ -105,7 +105,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	proxy.Transport = timedBackendTransport(g.BackendTransport)
 	baseDirector := proxy.Director
 	playbackInfo := strings.Contains(strings.ToLower(r.URL.Path), "/playbackinfo")
+	basePath := strings.TrimRight(target.Path, "/")
 	proxy.Director = func(req *http.Request) {
+		if basePath != "" && (req.URL.Path == basePath || strings.HasPrefix(req.URL.Path, basePath+"/")) {
+			req.URL.Path = strings.TrimPrefix(req.URL.Path, basePath)
+			if req.URL.Path == "" {
+				req.URL.Path = "/"
+			}
+		}
 		baseDirector(req)
 		req.Host = target.Host
 		if playbackInfo {
@@ -485,16 +492,17 @@ func (g *Gateway) authorize(ctx context.Context, token string) error {
 	if token == "" {
 		return errMissingJellyfinToken
 	}
-	g.mu.Lock()
-	if until := g.authCache[token]; time.Now().Before(until) {
-		g.mu.Unlock()
-		return nil
-	}
-	g.mu.Unlock()
 	cfg, err := g.Config(ctx)
 	if err != nil || cfg.URL == "" {
 		return fmt.Errorf("Jellyfin is not configured")
 	}
+	cacheKey := strings.TrimRight(cfg.URL, "/") + "\x00" + token
+	g.mu.Lock()
+	if until := g.authCache[cacheKey]; time.Now().Before(until) {
+		g.mu.Unlock()
+		return nil
+	}
+	g.mu.Unlock()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(cfg.URL, "/")+"/Users/Me", nil)
 	if err != nil {
 		return err
@@ -530,7 +538,18 @@ func (g *Gateway) authorize(ctx context.Context, token string) error {
 		return errPlaybackForbidden
 	}
 	g.mu.Lock()
-	g.authCache[token] = time.Now().Add(time.Minute)
+	now := time.Now()
+	if len(g.authCache) >= 4096 {
+		for k, until := range g.authCache {
+			if !now.Before(until) {
+				delete(g.authCache, k)
+			}
+		}
+		if len(g.authCache) >= 4096 {
+			clear(g.authCache)
+		}
+	}
+	g.authCache[cacheKey] = now.Add(time.Minute)
 	g.mu.Unlock()
 	return nil
 }

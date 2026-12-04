@@ -49,6 +49,33 @@ func (s *Service) ReconcileLocalLibrary(ctx context.Context) (*LibraryReconcileR
 	return result, nil
 }
 
+func (s *Service) isCategoryName(ctx context.Context, name string) bool {
+	if name == "待整理" {
+		return true
+	}
+	for _, category := range s.taxonomy(ctx) {
+		if name == category.Name {
+			return true
+		}
+		for _, sub := range category.Subcategories {
+			if name == sub {
+				return true
+			}
+		}
+	}
+	for _, category := range libraryTaxonomy {
+		if name == category.Name {
+			return true
+		}
+		for _, sub := range category.Subcategories {
+			if name == sub {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Service) SubmitLocal(ctx context.Context, relative, kind string, tmdbID int64) (*store.TransferJob, error) {
 	if kind != "" && kind != "movie" && kind != "tv" {
 		return nil, fmt.Errorf("媒体类型无效")
@@ -61,18 +88,11 @@ func (s *Service) SubmitLocal(ctx context.Context, relative, kind string, tmdbID
 		return nil, fmt.Errorf("请选择一部电影或电视剧的本地目录")
 	}
 	base := filepath.Base(clean)
-	for _, category := range libraryTaxonomy {
-		if base == category.Name {
-			return nil, fmt.Errorf("请选择单部作品目录，不要选择分类目录")
-		}
-		for _, sub := range category.Subcategories {
-			if base == sub {
-				return nil, fmt.Errorf("请选择单部作品目录，不要选择分类目录")
-			}
-		}
-	}
 	if base == "待整理" {
 		return nil, fmt.Errorf("请选择待整理目录下的单部作品")
+	}
+	if s.isCategoryName(ctx, base) {
+		return nil, fmt.Errorf("请选择单部作品目录，不要选择分类目录")
 	}
 	var cfg DirectoryConfig
 	if err := s.Store.GetSetting(ctx, "directories", &cfg); err != nil {
@@ -265,7 +285,7 @@ func (s *Service) QueuePendingLocalMode(ctx context.Context, full bool) (*LocalO
 	if err != nil {
 		return nil, err
 	}
-	jobs, err := s.Store.ListJobs(ctx, 200)
+	jobs, err := s.Store.QueuedJobs(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -276,18 +296,26 @@ func (s *Service) QueuePendingLocalMode(ctx context.Context, full bool) (*LocalO
 		}
 	}
 	paths := map[string]bool{}
+	queuedSingle := 0
+	skipped := 0
 	for _, item := range ledger {
 		if l, err := s.Store.MediaLink(ctx, item.RemoteID); err == nil && l.Mode == "upload" {
 			if l.Deleted == "" && !l.Unavailable && l.Suppressed == "" && l.OutputPath == "" {
 				if err := s.queueUploadedLocal(ctx, item); err != nil {
-					return nil, err
+					skipped++
+					continue
 				}
+				queuedSingle++
 			}
 			continue
 		}
 		if first(cfg.PendingPath, s.Defaults.PendingPath) != "" {
 			l, err := s.Store.MediaLink(ctx, item.RemoteID)
 			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					skipped++
+					continue
+				}
 				return nil, err
 			}
 			if l.Deleted != "" || l.OutputPath != "" || l.Unavailable || l.Suppressed != "" {
@@ -312,6 +340,14 @@ func (s *Service) QueuePendingLocalMode(ctx context.Context, full bool) (*LocalO
 		if strings.HasPrefix(strings.ToLower(filepath.Base(dir)), "season ") {
 			dir = filepath.Dir(dir)
 		}
+		if s.isCategoryName(ctx, filepath.Base(dir)) {
+			if err := s.queueUploadedLocal(ctx, item); err != nil {
+				skipped++
+				continue
+			}
+			queuedSingle++
+			continue
+		}
 		if !pending[filepath.ToSlash(dir)] {
 			paths[dir] = true
 		}
@@ -321,12 +357,15 @@ func (s *Service) QueuePendingLocalMode(ctx context.Context, full bool) (*LocalO
 		ordered = append(ordered, path)
 	}
 	sort.Strings(ordered)
+	queuedDirs := 0
 	for _, path := range ordered {
 		if _, err := s.SubmitLocal(ctx, path, "", 0); err != nil {
-			return nil, err
+			skipped++
+			continue
 		}
+		queuedDirs++
 	}
-	result := &LocalOrganizeResult{Mode: "incremental", Queued: len(ordered)}
+	result := &LocalOrganizeResult{Mode: "incremental", Queued: queuedDirs + queuedSingle, Skipped: skipped}
 	if !full {
 		return result, nil
 	}

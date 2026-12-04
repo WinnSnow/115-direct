@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,6 +18,8 @@ import (
 )
 
 const sessionCookie = "direct_session"
+
+type authIdentityContextKey struct{}
 
 type AuthUser struct {
 	Username     string
@@ -162,49 +165,63 @@ func (a *Auth) Logout(w http.ResponseWriter) {
 		SameSite: http.SameSiteStrictMode, MaxAge: -1})
 }
 
-func (a *Auth) session(r *http.Request) (string, bool) {
+func (a *Auth) HasUserLookup() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.lookup != nil
+}
+
+func (a *Auth) resolveSession(r *http.Request) (string, AuthIdentity, bool) {
 	cookie, err := r.Cookie(sessionCookie)
 	if err != nil {
-		return "", false
+		return "", AuthIdentity{}, false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(cookie.Value)
 	if err != nil {
-		return "", false
+		return "", AuthIdentity{}, false
 	}
 	parts := strings.Split(string(raw), "|")
 	if len(parts) != 5 {
-		return "", false
+		return "", AuthIdentity{}, false
 	}
 	expires, err := strconv.ParseInt(parts[1], 10, 64)
 	if err != nil || time.Now().Unix() > expires {
-		return "", false
+		return "", AuthIdentity{}, false
 	}
 	payload := strings.Join(parts[:4], "|")
 	if !hmac.Equal([]byte(parts[4]), []byte(a.sign(payload))) {
-		return "", false
+		return "", AuthIdentity{}, false
 	}
 	a.mu.RLock()
 	lookup := a.lookup
 	defaultUser, defaultHash := a.user, append([]byte(nil), a.passwordHash...)
 	a.mu.RUnlock()
 	var currentHash []byte
+	identity := AuthIdentity{Username: parts[0], Role: "admin"}
 	if lookup != nil {
 		user, lookupErr := lookup(parts[0])
 		if lookupErr != nil || !user.Enabled || user.Username != parts[0] {
-			return "", false
+			return "", AuthIdentity{}, false
 		}
 		currentHash = []byte(user.PasswordHash)
+		if user.Role != "" {
+			identity.Role = user.Role
+		}
 	} else {
 		if parts[0] != defaultUser {
-			return "", false
+			return "", AuthIdentity{}, false
 		}
 		currentHash = defaultHash
 	}
-	validRevision := hmac.Equal([]byte(parts[3]), []byte(passwordRevision(currentHash)))
-	if !validRevision {
-		return "", false
+	if !hmac.Equal([]byte(parts[3]), []byte(passwordRevision(currentHash))) {
+		return "", AuthIdentity{}, false
 	}
-	return string(raw), true
+	return string(raw), identity, true
+}
+
+func (a *Auth) session(r *http.Request) (string, bool) {
+	token, _, ok := a.resolveSession(r)
+	return token, ok
 }
 
 func (a *Auth) passwordRevisionLocked() string {
@@ -217,23 +234,11 @@ func passwordRevision(hash []byte) string {
 }
 
 func (a *Auth) Identity(r *http.Request) (AuthIdentity, bool) {
-	token, ok := a.session(r)
-	if !ok {
-		return AuthIdentity{}, false
+	if identity, ok := r.Context().Value(authIdentityContextKey{}).(AuthIdentity); ok && identity.Username != "" {
+		return identity, true
 	}
-	parts := strings.Split(string(token), "|")
-	identity := AuthIdentity{Username: parts[0], Role: "admin"}
-	a.mu.RLock()
-	lookup := a.lookup
-	a.mu.RUnlock()
-	if lookup != nil {
-		user, err := lookup(identity.Username)
-		if err != nil || !user.Enabled {
-			return AuthIdentity{}, false
-		}
-		identity.Role = user.Role
-	}
-	return identity, true
+	_, identity, ok := a.resolveSession(r)
+	return identity, ok
 }
 
 func (a *Auth) CurrentUser(r *http.Request) (AuthIdentity, bool) { return a.Identity(r) }
@@ -268,7 +273,7 @@ func (a *Auth) sign(value string) string {
 
 func (a *Auth) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token, ok := a.session(r)
+		token, identity, ok := a.resolveSession(r)
 		if !ok {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "请先登录")
 			return
@@ -278,11 +283,26 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 				writeError(w, http.StatusForbidden, "csrf_failed", "CSRF 校验失败")
 				return
 			}
-			identity, identityOK := a.Identity(r)
-			if identityOK && identity.Role == "viewer" && r.URL.Path != "/api/v1/session/logout" && r.URL.Path != "/api/v1/account/password" {
+			if identity.Role == "viewer" && r.URL.Path != "/api/v1/session/logout" && r.URL.Path != "/api/v1/account/password" {
 				writeError(w, http.StatusForbidden, "read_only_role", "只读用户不能执行写入操作")
 				return
 			}
+		}
+		ctx := context.WithValue(r.Context(), authIdentityContextKey{}, identity)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (a *Auth) RequireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		identity, ok := a.CurrentUser(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "请先登录")
+			return
+		}
+		if identity.Role != "admin" {
+			writeError(w, http.StatusForbidden, "admin_required", "需要管理员权限")
+			return
 		}
 		next.ServeHTTP(w, r)
 	})

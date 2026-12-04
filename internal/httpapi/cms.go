@@ -295,13 +295,13 @@ func migrationBlocked(r *http.Request) bool {
 	if strings.HasPrefix(p, "/callbacks/wecom") {
 		return r.Method != http.MethodGet
 	}
-	if p == "/api/v1/115/qr" || strings.HasPrefix(p, "/api/v1/115/qr/") || strings.HasPrefix(p, "/api/v1/115/open/oauth") {
+	if p == "/api/v1/115/qr" || strings.HasPrefix(p, "/api/v1/115/qr/") || strings.HasPrefix(p, "/api/v1/115/open/oauth") || p == "/api/v1/115/cookie" {
 		return true
 	}
 	if r.Method == "GET" || r.Method == "HEAD" || r.Method == "OPTIONS" {
 		return false
 	}
-	for _, v := range []string{"/api/v1/transfers", "/api/v1/sync/", "/api/v1/uploads/", "/api/v1/upload/", "/api/v1/executions/", "/api/v1/deletion-reviews/", "/api/v1/media/"} {
+	for _, v := range []string{"/api/v1/transfers", "/api/v1/sync/", "/api/v1/uploads/", "/api/v1/upload/", "/api/v1/executions/", "/api/v1/deletion-reviews/", "/api/v1/media/", "/api/v1/records/", "/api/v1/recognition-cache/", "/api/v1/wecom/menu/"} {
 		if strings.HasPrefix(p, v) {
 			return true
 		}

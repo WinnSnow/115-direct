@@ -317,10 +317,12 @@ func (s *Service) previewCloud(ctx context.Context, p *FilePlan) error {
 				parent = entries[parent].ParentID
 			}
 		}
+		itemAffected := []store.MediaLink{}
 		for _, l := range links {
 			parent := l.RemoteID
 			for parent != "" && parent != c.LibraryCID {
 				if parent == id {
+					itemAffected = append(itemAffected, l)
 					p.Affected = append(p.Affected, l)
 					break
 				}
@@ -331,7 +333,7 @@ func (s *Service) previewCloud(ctx context.Context, p *FilePlan) error {
 			if e.Directory {
 				return fmt.Errorf("云端目录删除需逐个关联文件预览，保留接收原件")
 			}
-			if len(p.Affected) == 0 {
+			if len(itemAffected) == 0 {
 				return fmt.Errorf("缺少本地关联，先同步再删除")
 			}
 			if p.Policy != "chain" {
@@ -389,6 +391,15 @@ func (s *Service) ExecuteFiles(ctx context.Context, r FileRequest) ([]store.Exec
 		}
 		single := *p
 		single.Changes = []FileChange{change}
+		if r.Scope == "115" && r.Action == "delete" {
+			filtered := make([]store.MediaLink, 0, len(p.Affected))
+			for _, l := range p.Affected {
+				if l.RemoteID == change.Source {
+					filtered = append(filtered, l)
+				}
+			}
+			single.Affected = filtered
+		}
 		raw, _ := json.Marshal(single)
 		e := store.Execution{ID: "file:" + id, Kind: "file", Status: "planned", Body: raw}
 		if err := s.Store.PutExecution(ctx, e); err != nil {
@@ -445,9 +456,36 @@ func (s *Service) resumeOperation(ctx context.Context, e *store.Execution) (resu
 			}
 		}
 		for _, l := range p.Affected {
-			if within(ch.Source, l.OutputPath) || r.Scope == "115" {
+			if within(ch.Source, l.OutputPath) || (r.Scope == "115" && l.RemoteID == ch.Source) {
 				if err := s.deleteMediaLocked(ctx, p.Config, l.RemoteID, p.Policy, e.ID+":delete:"+l.RemoteID); err != nil {
 					return err
+				}
+				continue
+			}
+			if r.Scope != "115" && len(l.Copies) > 0 {
+				content := ""
+				if m, mErr := s.Store.GetMediaByRemoteID(ctx, l.RemoteID); mErr == nil {
+					content = s.mediaContent(p.Config, *m)
+				}
+				remaining := make([]string, 0, len(l.Copies))
+				changed := false
+				for _, copyPath := range l.Copies {
+					if within(ch.Source, copyPath) {
+						if err := s.removeOwnedSTRM(ctx, p.Config, copyPath, content, l.RemoteID); err != nil {
+							return err
+						}
+						removeGeneratedNFO(strings.TrimSuffix(copyPath, filepath.Ext(copyPath)) + ".nfo")
+						removeEmptyLocalParents(filepath.Dir(copyPath), p.Config.STRMPath)
+						changed = true
+						continue
+					}
+					remaining = append(remaining, copyPath)
+				}
+				if changed {
+					l.Copies = remaining
+					if err := s.Store.PutLink(ctx, l); err != nil {
+						return err
+					}
 				}
 			}
 		}

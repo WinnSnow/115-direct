@@ -32,19 +32,72 @@ const (
 var uploadSessionLocks sync.Map
 
 func (s *Server) uploads(w http.ResponseWriter, r *http.Request) {
+	identity, ok := s.Auth.CurrentUser(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "请先登录")
+		return
+	}
 	items, err := s.Store.ListUploadTasks(r.Context(), 200)
 	if err != nil {
 		writeInternal(w, err)
 		return
 	}
+	if items == nil {
+		items = []store.UploadTask{}
+	}
+	if identity.Role != "admin" {
+		sessions, err := s.Store.ListUploadSessions(r.Context(), identity.Username, false, 500)
+		if err != nil {
+			writeInternal(w, err)
+			return
+		}
+		owned := make(map[string]bool, len(sessions))
+		for _, session := range sessions {
+			if session.UploadTaskID != "" {
+				owned[session.UploadTaskID] = true
+			}
+		}
+		filtered := make([]store.UploadTask, 0, len(owned))
+		for _, item := range items {
+			if owned[item.ID] {
+				item.LocalPath = ""
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (s *Server) retryUpload(w http.ResponseWriter, r *http.Request) {
-	task, err := s.Store.GetUploadTask(r.Context(), chi.URLParam(r, "id"))
+	identity, ok := s.Auth.CurrentUser(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "请先登录")
+		return
+	}
+	taskID := chi.URLParam(r, "id")
+	task, err := s.Store.GetUploadTask(r.Context(), taskID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "upload_not_found", "上传任务不存在")
 		return
+	}
+	if identity.Role != "admin" {
+		sessions, err := s.Store.ListUploadSessions(r.Context(), identity.Username, false, 500)
+		if err != nil {
+			writeInternal(w, err)
+			return
+		}
+		allowed := false
+		for _, session := range sessions {
+			if session.UploadTaskID == task.ID {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			writeError(w, http.StatusForbidden, "upload_forbidden", "没有权限重试该上传任务")
+			return
+		}
 	}
 	task.Status, task.Error = "queued", ""
 	if err := s.Store.UpdateUploadTask(r.Context(), task); err != nil {
@@ -53,6 +106,9 @@ func (s *Server) retryUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.Upload != nil {
 		s.Upload.Enqueue(task.ID)
+	}
+	if identity.Role != "admin" {
+		task.LocalPath = ""
 	}
 	writeJSON(w, http.StatusAccepted, task)
 }
@@ -65,7 +121,52 @@ func (s *Server) uploadSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, cfg)
 }
 
+func (s *Server) validateUploadDir(dir string) error {
+	clean := filepath.Clean(dir)
+	if clean == "" || !filepath.IsAbs(clean) {
+		return errors.New("本地上传目录必须是绝对路径")
+	}
+	info, err := os.Stat(clean)
+	if err != nil || !info.IsDir() {
+		return errors.New("本地上传目录不存在")
+	}
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		resolved = clean
+	}
+	for _, blocked := range []string{"/", "/etc", "/proc", "/sys", "/dev", "/root", "/boot", "/usr", "/bin", "/sbin", "/var/run", "/run"} {
+		if resolved == blocked || (blocked != "/" && strings.HasPrefix(resolved, blocked+string(filepath.Separator))) {
+			return errors.New("本地上传目录不能指向系统敏感目录")
+		}
+	}
+	if strings.TrimSpace(s.DataDir) != "" {
+		dataAbs, err := filepath.Abs(s.DataDir)
+		if err == nil {
+			if dataReal, e := filepath.EvalSymlinks(dataAbs); e == nil {
+				dataAbs = dataReal
+			}
+			if sameOrContainsPath(resolved, dataAbs) || sameOrContainsPath(dataAbs, resolved) {
+				return errors.New("本地上传目录不能与系统数据目录重叠")
+			}
+		}
+	}
+	for _, marker := range []string{"master.key", "115-direct.db"} {
+		if _, err := os.Stat(filepath.Join(resolved, marker)); err == nil {
+			return errors.New("本地上传目录不能包含系统密钥或数据库文件")
+		}
+	}
+	return nil
+}
+
+func sameOrContainsPath(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	return err == nil && (rel == "." || filepath.IsLocal(rel))
+}
+
 func (s *Server) putUploadSettings(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
 	var cfg uploader.Config
 	if !decodeJSON(w, r, &cfg) {
 		return
@@ -74,12 +175,8 @@ func (s *Server) putUploadSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_channel", "上传通道无效")
 		return
 	}
-	if cfg.LocalDir == "" || !filepath.IsAbs(cfg.LocalDir) {
-		writeError(w, http.StatusBadRequest, "invalid_upload_dir", "本地上传目录必须是绝对路径")
-		return
-	}
-	if info, err := os.Stat(cfg.LocalDir); err != nil || !info.IsDir() {
-		writeError(w, http.StatusBadRequest, "invalid_upload_dir", "本地上传目录不存在")
+	if err := s.validateUploadDir(cfg.LocalDir); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_upload_dir", err.Error())
 		return
 	}
 	if cfg.StableSeconds < 1 {
@@ -95,7 +192,7 @@ func (s *Server) putUploadSettings(w http.ResponseWriter, r *http.Request) {
 	if s.Upload != nil {
 		s.Upload.Configure(cfg)
 	}
-	s.Store.Audit(r.Context(), "upload", "上传监控设置已更新")
+	s.audit(r, "upload", "上传监控设置已更新")
 	writeJSON(w, http.StatusOK, cfg)
 }
 
@@ -264,6 +361,11 @@ func (s *Server) uploadSessionPatch(w http.ResponseWriter, r *http.Request) {
 	// reflected before touching the file.
 	session, ok = s.authorizedUploadSession(w, r)
 	if !ok {
+		return
+	}
+	if session.Status != "created" && session.Status != "receiving" {
+		w.Header().Set("Upload-Offset", fmt.Sprintf("%d", session.ReceivedSize))
+		writeError(w, http.StatusConflict, "upload_not_receiving", "上传会话当前状态不能写入")
 		return
 	}
 	if offset != session.ReceivedSize {
@@ -445,8 +547,14 @@ func (s *Server) uploadSessionDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if session.Status == "completed" || session.Status == "remote_uploading" || session.Status == "queued" {
-		writeError(w, http.StatusConflict, "upload_already_started", "远端上传已经开始")
+	unlock := lockUploadSession(session.ID)
+	defer unlock()
+	session, ok = s.authorizedUploadSession(w, r)
+	if !ok {
+		return
+	}
+	if session.Status == "completed" || session.Status == "remote_uploading" || session.Status == "queued" || session.Status == "verifying" {
+		writeError(w, http.StatusConflict, "upload_already_started", "远端上传或校验已经开始")
 		return
 	}
 	s.removeUploadSessionFiles(r.Context(), session)
@@ -537,10 +645,17 @@ func (s *Server) cleanupExpiredUploadSessions(r *http.Request) {
 		return
 	}
 	for i := range items {
-		s.removeUploadSessionFiles(r.Context(), &items[i])
-		items[i].Status = "expired"
-		items[i].Error = "上传会话已过期"
-		_ = s.Store.UpdateUploadSession(r.Context(), &items[i])
+		unlock := lockUploadSession(items[i].ID)
+		latest, err := s.Store.GetUploadSession(r.Context(), items[i].ID)
+		if err != nil || latest.Status == "verifying" || latest.Status == "queued" || latest.Status == "remote_uploading" || latest.Status == "completed" || latest.Status == "cancelled" || latest.Status == "expired" {
+			unlock()
+			continue
+		}
+		s.removeUploadSessionFiles(r.Context(), latest)
+		latest.Status = "expired"
+		latest.Error = "上传会话已过期"
+		_ = s.Store.UpdateUploadSession(r.Context(), latest)
+		unlock()
 	}
 }
 

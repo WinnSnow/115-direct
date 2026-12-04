@@ -931,6 +931,9 @@ func (s *Service) removeOwnedSTRM(ctx context.Context, c DirectoryConfig, path, 
 	}
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
+		if info, lerr := os.Lstat(path); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return os.Remove(path)
+		}
 		return nil
 	}
 	if err != nil {

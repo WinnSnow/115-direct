@@ -31,16 +31,20 @@ type Config struct {
 }
 
 type Service struct {
-	Store      *store.Store
-	Pan        pan115.Provider
-	Cfg        Config
-	queue      chan string
-	once       sync.Once
-	mu         sync.Mutex
-	cfgMu      sync.RWMutex
-	seen       map[string]fileState
-	OnUploaded func(context.Context, *pan115.UploadResult, string) error
-	OpenHTTP   *http.Client
+	Store         *store.Store
+	Pan           pan115.Provider
+	Cfg           Config
+	queue         chan string
+	queueOverflow bool
+	reloadScan    chan struct{}
+	reloadWatch   chan struct{}
+	once          sync.Once
+	mu            sync.Mutex
+	cfgMu         sync.RWMutex
+	oauthMu       sync.Mutex
+	seen          map[string]fileState
+	OnUploaded    func(context.Context, *pan115.UploadResult, string) error
+	OpenHTTP      *http.Client
 }
 
 func (s *Service) Config() Config { s.cfgMu.RLock(); defer s.cfgMu.RUnlock(); return s.Cfg }
@@ -54,12 +58,26 @@ func (s *Service) Configure(cfg Config) {
 	s.cfgMu.Lock()
 	s.Cfg = cfg
 	s.cfgMu.Unlock()
+	if s.reloadScan != nil {
+		select {
+		case s.reloadScan <- struct{}{}:
+		default:
+		}
+	}
+	if s.reloadWatch != nil {
+		select {
+		case s.reloadWatch <- struct{}{}:
+		default:
+		}
+	}
 }
 
 type fileState struct {
-	size   int64
-	mod    time.Time
-	stable int
+	size      int64
+	mod       time.Time
+	stable    int
+	prepared  bool
+	targetCID string
 }
 
 func New(st *store.Store, pan pan115.Provider, cfg Config) *Service {
@@ -69,7 +87,15 @@ func New(st *store.Store, pan pan115.Provider, cfg Config) *Service {
 	if cfg.StableSeconds < 1 {
 		cfg.StableSeconds = 30
 	}
-	return &Service{Store: st, Pan: pan, Cfg: cfg, queue: make(chan string, 256), seen: map[string]fileState{}}
+	return &Service{
+		Store:       st,
+		Pan:         pan,
+		Cfg:         cfg,
+		queue:       make(chan string, 256),
+		reloadScan:  make(chan struct{}, 1),
+		reloadWatch: make(chan struct{}, 1),
+		seen:        map[string]fileState{},
+	}
 }
 
 func (s *Service) Start(ctx context.Context) {
@@ -102,20 +128,54 @@ func (s *Service) enqueue(id string) {
 	select {
 	case s.queue <- id:
 	default:
+		s.mu.Lock()
+		s.queueOverflow = true
+		s.mu.Unlock()
+		slog.Warn("upload queue is full; will refill on next scan", "task", id)
 	}
 }
 func (s *Service) Enqueue(id string) { s.enqueue(id) }
 
+func (s *Service) refillOverflow(ctx context.Context) {
+	s.mu.Lock()
+	overflow := s.queueOverflow
+	s.queueOverflow = false
+	s.mu.Unlock()
+	if !overflow {
+		return
+	}
+	tasks, err := s.Store.QueuedUploadTasks(ctx)
+	if err != nil {
+		s.mu.Lock()
+		s.queueOverflow = true
+		s.mu.Unlock()
+		return
+	}
+	for _, task := range tasks {
+		if task.Status == "queued" {
+			s.enqueue(task.ID)
+		}
+	}
+}
+
 func (s *Service) scanLoop(ctx context.Context) {
-	cfg := s.Config()
-	ticker := time.NewTicker(time.Duration(cfg.ScanInterval) * time.Second)
+	interval := time.Duration(s.Config().ScanInterval) * time.Second
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	_ = s.scan(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.reloadScan:
+			next := time.Duration(s.Config().ScanInterval) * time.Second
+			if next != interval {
+				ticker.Reset(next)
+				interval = next
+			}
+			_ = s.scan(ctx)
 		case <-ticker.C:
+			s.refillOverflow(ctx)
 			_ = s.scan(ctx)
 		}
 	}
@@ -124,17 +184,37 @@ func (s *Service) scanLoop(ctx context.Context) {
 // watchLoop is an event accelerator; the periodic scan remains the recovery
 // mechanism for missed events and for files created while the service is down.
 func (s *Service) watchLoop(ctx context.Context) {
-	cfg := s.Config()
-	if !cfg.Enabled || cfg.LocalDir == "" {
-		return
+	for {
+		cfg := s.Config()
+		if !cfg.Enabled || strings.TrimSpace(cfg.LocalDir) == "" {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.reloadWatch:
+				continue
+			}
+		}
+		if stop := s.watchDir(ctx, cfg.LocalDir); stop {
+			return
+		}
 	}
+}
+
+func (s *Service) watchDir(ctx context.Context, dir string) bool {
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
 		slog.Warn("upload watcher unavailable", "error", err)
-		return
+		select {
+		case <-ctx.Done():
+			return true
+		case <-s.reloadWatch:
+			return false
+		case <-time.After(30 * time.Second):
+			return false
+		}
 	}
 	defer w.Close()
-	_ = filepath.Walk(cfg.LocalDir, func(path string, info os.FileInfo, err error) error {
+	_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 		if err == nil && info.IsDir() {
 			_ = w.Add(path)
 		}
@@ -143,10 +223,12 @@ func (s *Service) watchLoop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return true
+		case <-s.reloadWatch:
+			return false
 		case event, ok := <-w.Events:
 			if !ok {
-				return
+				return false
 			}
 			if event.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename) != 0 {
 				if info, err := os.Stat(event.Name); err == nil && info.IsDir() {
@@ -167,7 +249,8 @@ func (s *Service) scan(ctx context.Context) error {
 	if !cfg.Enabled || strings.TrimSpace(cfg.LocalDir) == "" || strings.TrimSpace(cfg.TargetCID) == "" {
 		return nil
 	}
-	return filepath.Walk(cfg.LocalDir, func(path string, info os.FileInfo, err error) error {
+	present := map[string]bool{}
+	walkErr := filepath.Walk(cfg.LocalDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -177,26 +260,50 @@ func (s *Service) scan(ctx context.Context) error {
 		if info.IsDir() || ignored(path) {
 			return nil
 		}
+		present[path] = true
 		s.mu.Lock()
 		prev, ok := s.seen[path]
-		state := fileState{size: info.Size(), mod: info.ModTime()}
+		state := fileState{size: info.Size(), mod: info.ModTime(), targetCID: cfg.TargetCID}
 		if ok && prev.size == state.size && prev.mod.Equal(state.mod) {
 			state.stable = prev.stable + 1
+			if prev.prepared && prev.targetCID == cfg.TargetCID {
+				state.prepared = true
+			}
 		}
 		s.seen[path] = state
 		s.mu.Unlock()
+		if state.prepared {
+			return nil
+		}
 		if state.stable == 0 || time.Since(info.ModTime()) < time.Duration(cfg.StableSeconds)*time.Second {
 			return nil
 		}
 		task, err := s.prepare(ctx, path, info, cfg)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			slog.Warn("upload scan failed", "path", path, "error", err)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				slog.Warn("upload scan failed", "path", path, "error", err)
+			}
+			return nil
 		}
+		s.mu.Lock()
+		if cur, exists := s.seen[path]; exists && cur.size == state.size && cur.mod.Equal(state.mod) && cur.targetCID == cfg.TargetCID {
+			cur.prepared = true
+			s.seen[path] = cur
+		}
+		s.mu.Unlock()
 		if task != nil && task.Status == "queued" {
 			s.enqueue(task.ID)
 		}
 		return nil
 	})
+	s.mu.Lock()
+	for path := range s.seen {
+		if !present[path] {
+			delete(s.seen, path)
+		}
+	}
+	s.mu.Unlock()
+	return walkErr
 }
 
 func ignored(path string) bool {
@@ -268,7 +375,10 @@ func hashFile(path string) (fileHash, error) {
 		return fileHash{}, err
 	}
 	buf := make([]byte, 128*1024)
-	n, _ := io.ReadFull(f, buf)
+	n, readErr := io.ReadFull(f, buf)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return fileHash{}, readErr
+	}
 	p := sha1.Sum(buf[:n])
 	return fileHash{sha1: strings.ToUpper(hex.EncodeToString(h.Sum(nil))), pre: strings.ToUpper(hex.EncodeToString(p[:]))}, nil
 }
@@ -315,32 +425,53 @@ func rapidLabel(v bool) string {
 }
 
 func (s *Service) upload(ctx context.Context, task *store.UploadTask) (*pan115.UploadResult, string, error) {
-	channel := s.Config().Channel
+	channel := strings.TrimSpace(task.Channel)
+	if channel == "" {
+		channel = strings.TrimSpace(s.Config().Channel)
+	}
 	if channel == "" {
 		channel = "auto"
 	}
 	var open pan115.OpenCredentials
-	_ = s.Store.GetSetting(ctx, "115_open_oauth", &open)
-	if open.AccessToken != "" && open.RefreshToken != "" && open.ExpiresAt > 0 && time.Until(time.Unix(open.ExpiresAt, 0)) < 2*time.Minute {
-		if token, err := (&pan115.OpenAuthClient{HTTP: s.OpenHTTP}).Refresh(ctx, open.ClientID, open.RefreshToken); err == nil {
-			open.AccessToken, open.RefreshToken = token.AccessToken, token.RefreshToken
-			if token.ExpiresIn > 0 {
-				open.ExpiresAt = time.Now().Add(time.Duration(token.ExpiresIn) * time.Second).Unix()
+	openUsable := false
+	if channel == "auto" || channel == "open_oauth" {
+		s.oauthMu.Lock()
+		_ = s.Store.GetSetting(ctx, "115_open_oauth", &open)
+		openUsable = strings.TrimSpace(open.AccessToken) != ""
+		if openUsable && open.RefreshToken != "" && open.ExpiresAt > 0 && time.Until(time.Unix(open.ExpiresAt, 0)) < 2*time.Minute {
+			if token, err := (&pan115.OpenAuthClient{HTTP: s.OpenHTTP}).Refresh(ctx, open.ClientID, open.RefreshToken); err == nil {
+				open.AccessToken = token.AccessToken
+				if strings.TrimSpace(token.RefreshToken) != "" {
+					open.RefreshToken = token.RefreshToken
+				}
+				if token.ExpiresIn > 0 {
+					open.ExpiresAt = time.Now().Add(time.Duration(token.ExpiresIn) * time.Second).Unix()
+				}
+				if putErr := s.Store.PutSetting(ctx, "115_open_oauth", open); putErr != nil {
+					slog.Warn("Open OAuth token save failed", "error", putErr)
+				}
+			} else {
+				slog.Warn("Open OAuth refresh failed; Cookie channel may be used", "error", err)
+				if channel == "auto" && time.Now().Unix() >= open.ExpiresAt {
+					openUsable = false
+				}
 			}
-			_ = s.Store.PutSetting(ctx, "115_open_oauth", open)
-		} else {
-			slog.Warn("Open OAuth refresh failed; Cookie channel may be used", "error", err)
 		}
+		s.oauthMu.Unlock()
 	}
-	if (channel == "auto" || channel == "open_oauth") && open.AccessToken != "" {
+	if (channel == "auto" || channel == "open_oauth") && openUsable {
 		u := &pan115.OpenUploader{Creds: open, HTTP: s.OpenHTTP}
+		if s.Pan != nil {
+			u.List = s.Pan.List
+		}
 		result, err := u.Upload(ctx, task.LocalPath, task.TargetCID, task.Filename)
 		if err == nil {
 			return result, "open_oauth", nil
 		}
-		if channel == "open_oauth" || !errors.Is(err, pan115.ErrOpenUploadRequiresDataChannel) {
+		if channel == "open_oauth" || ctx.Err() != nil {
 			return nil, "open_oauth", err
 		}
+		slog.Warn("Open OAuth upload failed in auto mode; falling back to Cookie channel", "task", task.ID, "error", err)
 	}
 	u, ok := s.Pan.(pan115.Uploader)
 	if !ok {

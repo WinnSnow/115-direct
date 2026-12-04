@@ -28,10 +28,16 @@ func normalizeUserRole(role string) string {
 
 func validateUsername(username string) error {
 	username = strings.TrimSpace(username)
-	if username == "" || len(username) > 64 || strings.ContainsAny(username, "\r\n\t /\\") {
+	if username == "" || len(username) > 64 || strings.ContainsAny(username, "\r\n\t /\\|") {
 		return fmt.Errorf("用户名无效")
 	}
 	return nil
+}
+
+func (s *Store) CountUsers(ctx context.Context) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count)
+	return count, err
 }
 
 func (s *Store) EnsureUser(ctx context.Context, username, passwordHash, role string) error {

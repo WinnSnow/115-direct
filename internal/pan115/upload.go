@@ -29,12 +29,9 @@ type Uploader interface {
 }
 
 // Upload negotiates rapid upload before sending file data, and records which
-// path actually succeeded. Mutations share the move/delete serialization lock.
+// path actually succeeded. Local hashing and OSS data transfers run outside
+// mutationMu so long uploads do not block unrelated 115 folder mutations.
 func (p *DriverProvider) Upload(ctx context.Context, localPath, parentID, filename string) (*UploadResult, error) {
-	if err := p.beginMutation(ctx); err != nil {
-		return nil, err
-	}
-	defer p.mutationMu.Unlock()
 	c, _, err := p.current()
 	if err != nil {
 		return nil, err

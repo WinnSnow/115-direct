@@ -50,7 +50,7 @@ func (s *Service) QueueReceivedMode(ctx context.Context, full bool) (*ReceivedOr
 	if err != nil {
 		return nil, err
 	}
-	jobs, err := s.Store.ListJobs(ctx, 200)
+	jobs, err := s.Store.StageJobs(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +130,7 @@ func (s *Service) QueueReceivedMode(ctx context.Context, full bool) (*ReceivedOr
 			return nil, err
 		}
 		raw, _ := json.Marshal(files)
-		job := &store.TransferJob{ID: id, Source: "inbox", Sender: "手动整理接收目录", Status: "queued", StageCID: entry.ID, Title: entry.Name, Expected: raw, Actual: raw}
+		job := &store.TransferJob{ID: id, Source: "inbox", Sender: "", Status: "queued", StageCID: entry.ID, Title: entry.Name, Expected: raw, Actual: raw}
 		if err := s.Store.CreateJob(ctx, job); err != nil {
 			return nil, err
 		}
@@ -165,9 +165,15 @@ func (s *Service) CleanupReceived(ctx context.Context) (*ReceivedCleanupResult, 
 	for _, child := range children {
 		childByID[child.ID] = child
 	}
-	jobs, err := s.Store.ListJobs(ctx, 200)
+	jobs, err := s.Store.StageJobs(ctx)
 	if err != nil {
 		return nil, err
+	}
+	activeStages := map[string]bool{}
+	for _, job := range jobs {
+		if job.StageCID != "" && job.Status != "completed" && job.Status != "cleaned" && job.Status != "failed" {
+			activeStages[job.StageCID] = true
+		}
 	}
 	cutoff := time.Now().Add(-time.Duration(o.ReceiveCleanupDays) * 24 * time.Hour)
 	for _, job := range jobs {
@@ -175,7 +181,11 @@ func (s *Service) CleanupReceived(ctx context.Context) (*ReceivedCleanupResult, 
 			continue
 		}
 		entry, ok := childByID[job.StageCID]
-		if !ok || !entry.Directory || strings.Contains(entry.Name, "[接收中-") {
+		if !ok || !entry.Directory || activeStages[entry.ID] {
+			result.Skipped++
+			continue
+		}
+		if strings.Contains(entry.Name, "[接收中-") && !strings.HasSuffix(entry.Name, " [接收中-"+shortJobID(job.ID)+"]") {
 			result.Skipped++
 			continue
 		}

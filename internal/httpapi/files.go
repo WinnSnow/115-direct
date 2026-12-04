@@ -62,24 +62,24 @@ func (s *Server) browseSTRM(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, err)
 		return
 	}
+	var knownSymlinks map[string]bool
 	items := make([]localEntry, 0, len(entries))
 	for _, entry := range entries {
 		if entry.Type()&os.ModeSymlink != 0 {
-			known := false
-			if s.Store != nil {
+			if knownSymlinks == nil && s.Store != nil {
+				knownSymlinks = map[string]bool{}
 				links, err := s.Store.ListLinks(r.Context())
 				if err != nil {
 					writeInternal(w, err)
 					return
 				}
 				for _, l := range links {
-					if l.Mode == "symlink" && l.OutputPath == filepath.Join(path, entry.Name()) && l.Deleted == "" {
-						known = true
-						break
+					if l.Mode == "symlink" && l.Deleted == "" && l.OutputPath != "" {
+						knownSymlinks[l.OutputPath] = true
 					}
 				}
 			}
-			if !known {
+			if !knownSymlinks[filepath.Join(path, entry.Name())] {
 				continue
 			}
 		}
@@ -163,12 +163,13 @@ func (s *Server) readSTRM(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listLogs(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-	events, total, err := s.Store.QueryLogs(r.Context(), store.LogFilter{Category: strings.TrimSpace(r.URL.Query().Get("category")), Level: r.URL.Query().Get("level"), Search: r.URL.Query().Get("q"), Limit: limit, Offset: offset})
-	if err != nil {
-		writeInternal(w, err)
-		return
-	}
+	filter := store.LogFilter{Category: strings.TrimSpace(r.URL.Query().Get("category")), Level: r.URL.Query().Get("level"), Search: r.URL.Query().Get("q"), Limit: limit, Offset: offset}
 	if r.URL.Query().Get("export") == "csv" {
+		events, _, err := s.Store.ExportLogs(r.Context(), filter)
+		if err != nil {
+			writeInternal(w, err)
+			return
+		}
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename="115-direct-logs.csv"`)
 		out := csv.NewWriter(w)
@@ -181,6 +182,11 @@ func (s *Server) listLogs(w http.ResponseWriter, r *http.Request) {
 			_ = out.Write([]string{e.CreatedAt.Format(time.RFC3339), e.Category, e.Level, message})
 		}
 		out.Flush()
+		return
+	}
+	events, total, err := s.Store.QueryLogs(r.Context(), filter)
+	if err != nil {
+		writeInternal(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": events, "total": total, "offset": offset})

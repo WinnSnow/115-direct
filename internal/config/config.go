@@ -34,7 +34,7 @@ func Load() Config {
 		UploadDir:     env("UPLOAD_PATH", filepath.Join(dataDir, "uploads")),
 		ListenAddr:    env("LISTEN_ADDR", ":9527"),
 		GatewayAddr:   env("GATEWAY_ADDR", ":9096"),
-		CMSLegacyAddr: env("CMS_LEGACY_ADDR", ":9528"),
+		CMSLegacyAddr: env("CMS_LEGACY_ADDR", "127.0.0.1:9528"),
 		AdminUser:     env("ADMIN_USERNAME", "admin"),
 		AdminPassword: env("ADMIN_PASSWORD", ""),
 		SessionTTL:    time.Duration(envInt("SESSION_TTL_HOURS", 12)) * time.Hour,

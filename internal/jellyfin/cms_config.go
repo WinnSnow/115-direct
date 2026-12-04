@@ -115,13 +115,17 @@ func (m *CMSRuntime) Bridge(ctx context.Context) *CMSBridge {
 	if time.Since(m.loaded) < 2*time.Second {
 		return m.bridge
 	}
-	m.loaded = time.Now()
 	cfg := DefaultCMSConfig()
 	err := m.Store.GetSetting(ctx, "cms", &cfg)
 	if err != nil {
+		if ctx.Err() != nil {
+			return m.bridge
+		}
+		m.loaded = time.Now()
 		m.bridge = nil
 		return nil
 	}
+	m.loaded = time.Now()
 	cfg.Normalize()
 	if m.bridge != nil && sameCMSConfig(cfg, m.config) {
 		return m.bridge

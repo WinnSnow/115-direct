@@ -44,6 +44,16 @@ func (s *Service) IngestUploaded(ctx context.Context, result *pan115.UploadResul
 			return err
 		}
 	}
+	existingLink, existingLinkErr := s.Store.MediaLink(ctx, result.RemoteID)
+	preserveExisting := existingLinkErr == nil && existingLink.Deleted == "" && (existingLink.OutputPath != "" || existingLink.TMDBID > 0)
+	if preserveExisting {
+		m := store.MediaEntry{ID: id, RemoteID: result.RemoteID, PickCode: result.PickCode, SHA1: result.SHA1, Name: clean, RemotePath: relative, STRMPath: first(existingLink.SourcePath, strm), UpdatedAt: time.Now().UTC()}
+		if err := s.Store.PutMedia(ctx, m); err != nil {
+			return err
+		}
+		s.Store.Audit(ctx, "upload", "上传文件命中已有媒体关联，保留既有成品："+clean)
+		return nil
+	}
 	m := store.MediaEntry{ID: id, RemoteID: result.RemoteID, PickCode: result.PickCode, SHA1: result.SHA1, Name: clean, RemotePath: relative, STRMPath: strm, UpdatedAt: time.Now().UTC()}
 	if err := writeAtomic(strm, []byte(s.mediaContent(c, m))); err != nil {
 		return err

@@ -38,10 +38,14 @@ type DriverProvider struct {
 	http          *http.Client
 	qrMu          sync.Mutex
 	qr            map[string]*driver.QRCodeSession
+	qrCreated     map[string]time.Time
 	qrDone        map[string]terminalQRStatus
 	accountMu     sync.Mutex
 	account       *AccountInfo
 	accountAt     time.Time
+	checkMu       sync.Mutex
+	checkErr      error
+	checkAt       time.Time
 	mutationMu    sync.Mutex
 	lastMutation  time.Time
 	shareReadMu   sync.Mutex
@@ -55,10 +59,11 @@ type terminalQRStatus struct {
 
 func New() *DriverProvider {
 	return &DriverProvider{
-		client: driver.Default(),
-		http:   &http.Client{Timeout: 30 * time.Second},
-		qr:     map[string]*driver.QRCodeSession{},
-		qrDone: map[string]terminalQRStatus{},
+		client:    driver.Default(),
+		http:      &http.Client{Timeout: 30 * time.Second},
+		qr:        map[string]*driver.QRCodeSession{},
+		qrCreated: map[string]time.Time{},
+		qrDone:    map[string]terminalQRStatus{},
 	}
 }
 
@@ -76,7 +81,19 @@ func (p *DriverProvider) ConfigureHTTP(client *http.Client) {
 	p.client = c
 }
 func (p *DriverProvider) newClient() *driver.Pan115Client {
-	return driver.New(driver.WithClient(p.http))
+	p.mu.RLock()
+	hc := p.http
+	p.mu.RUnlock()
+	return driver.New(driver.WithClient(hc))
+}
+
+func (p *DriverProvider) ValidateCookie(ctx context.Context, cookie string) error {
+	var credential driver.Credential
+	if err := credential.FromCookie(cookie); err != nil {
+		return err
+	}
+	c := p.newClient().ImportCredential(&credential)
+	return runContext(ctx, c.CookieCheck)
 }
 
 func (p *DriverProvider) SetCookie(cookie string) error {
@@ -85,13 +102,18 @@ func (p *DriverProvider) SetCookie(cookie string) error {
 		return err
 	}
 	p.mu.Lock()
-	p.client = p.newClient().ImportCredential(&credential)
+	hc := p.http
+	p.client = driver.New(driver.WithClient(hc)).ImportCredential(&credential)
 	p.cookie = credential.Cookie()
 	p.mu.Unlock()
 	p.accountMu.Lock()
 	p.account = nil
 	p.accountAt = time.Time{}
 	p.accountMu.Unlock()
+	p.checkMu.Lock()
+	p.checkErr = nil
+	p.checkAt = time.Time{}
+	p.checkMu.Unlock()
 	return nil
 }
 
@@ -109,12 +131,28 @@ func (p *DriverProvider) Check(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return runContext(ctx, c.CookieCheck)
+	err = runContext(ctx, c.CookieCheck)
+	p.checkMu.Lock()
+	p.checkErr = err
+	p.checkAt = time.Now()
+	p.checkMu.Unlock()
+	return err
+}
+
+func (p *DriverProvider) CheckCached(ctx context.Context) error {
+	p.checkMu.Lock()
+	if !p.checkAt.IsZero() && time.Since(p.checkAt) < 30*time.Second {
+		err := p.checkErr
+		p.checkMu.Unlock()
+		return err
+	}
+	p.checkMu.Unlock()
+	return p.Check(ctx)
 }
 
 func (p *DriverProvider) StartQR(ctx context.Context) (*QRSession, error) {
 	c := p.newClient()
-	session, err := c.QRCodeStart()
+	session, err := callContext(ctx, c.QRCodeStart)
 	if err != nil {
 		return nil, err
 	}
@@ -127,27 +165,35 @@ func (p *DriverProvider) StartQR(ctx context.Context) (*QRSession, error) {
 		return nil, err
 	}
 	id := base64.RawURLEncoding.EncodeToString(idBytes)
+	now := time.Now()
 	p.qrMu.Lock()
-	p.pruneQRLocked(time.Now())
+	p.pruneQRLocked(now)
+	if p.qrCreated == nil {
+		p.qrCreated = map[string]time.Time{}
+	}
 	p.qr[id] = session
+	p.qrCreated[id] = now
 	p.qrMu.Unlock()
 	return &QRSession{ID: id, PNGData: "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)}, nil
 }
 
 func (p *DriverProvider) PollQR(ctx context.Context, id string) (*QRStatus, error) {
 	p.qrMu.Lock()
-	defer p.qrMu.Unlock()
 	p.pruneQRLocked(time.Now())
 	if done, ok := p.qrDone[id]; ok {
 		status := done.status
+		p.qrMu.Unlock()
 		return &status, nil
 	}
 	session := p.qr[id]
+	p.qrMu.Unlock()
 	if session == nil {
 		return nil, fmt.Errorf("QR session not found")
 	}
 	c := p.newClient()
-	status, err := c.QRCodeStatus(session)
+	status, err := callContext(ctx, func() (*driver.QRCodeStatus, error) {
+		return c.QRCodeStatus(session)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -157,11 +203,17 @@ func (p *DriverProvider) PollQR(ctx context.Context, id string) (*QRStatus, erro
 	case status.IsScanned():
 		return &QRStatus{State: "scanned"}, nil
 	case status.IsExpired():
+		p.qrMu.Lock()
+		defer p.qrMu.Unlock()
 		return p.finishQRLocked(id, QRStatus{State: "expired"}), nil
 	case status.IsCanceled():
+		p.qrMu.Lock()
+		defer p.qrMu.Unlock()
 		return p.finishQRLocked(id, QRStatus{State: "canceled"}), nil
 	case status.IsAllowed():
-		credential, err := c.QRCodeLoginWithApp(session, driver.LoginQAppAndroid)
+		credential, err := callContext(ctx, func() (*driver.Credential, error) {
+			return c.QRCodeLoginWithApp(session, driver.LoginQAppAndroid)
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -172,6 +224,8 @@ func (p *DriverProvider) PollQR(ctx context.Context, id string) (*QRStatus, erro
 		if err = p.SetCookie(cookie); err != nil {
 			return nil, err
 		}
+		p.qrMu.Lock()
+		defer p.qrMu.Unlock()
 		return p.finishQRLocked(id, QRStatus{State: "confirmed", Cookie: cookie}), nil
 	default:
 		return &QRStatus{State: "unknown"}, nil
@@ -180,6 +234,7 @@ func (p *DriverProvider) PollQR(ctx context.Context, id string) (*QRStatus, erro
 
 func (p *DriverProvider) finishQRLocked(id string, status QRStatus) *QRStatus {
 	delete(p.qr, id)
+	delete(p.qrCreated, id)
 	p.qrDone[id] = terminalQRStatus{status: status, expires: time.Now().Add(5 * time.Minute)}
 	result := status
 	return &result
@@ -189,6 +244,12 @@ func (p *DriverProvider) pruneQRLocked(now time.Time) {
 	for id, done := range p.qrDone {
 		if !now.Before(done.expires) {
 			delete(p.qrDone, id)
+		}
+	}
+	for id, created := range p.qrCreated {
+		if now.Sub(created) > 10*time.Minute {
+			delete(p.qr, id)
+			delete(p.qrCreated, id)
 		}
 	}
 }
@@ -598,7 +659,10 @@ func (p *DriverProvider) shareRequest(ctx context.Context, operation, method, en
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	resp, err := p.http.Do(req)
+	p.mu.RLock()
+	hc := p.http
+	p.mu.RUnlock()
+	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}

@@ -199,8 +199,8 @@ func (s *Service) resumeDelete(ctx context.Context, e *store.Execution) (result 
 			if d.Link.RemoteID == d.Link.InboxID {
 				return fmt.Errorf("目标属于接收原件，已保留")
 			}
-			if d.Config.LibraryCID == "" || d.Config.LibraryCID == d.Config.InboxCID {
-				return fmt.Errorf("115 分类目录无效")
+			if d.Config.LibraryCID == "" || d.Config.InboxCID == "" || d.Config.LibraryCID == d.Config.InboxCID {
+				return fmt.Errorf("115 接收目录或分类目录无效")
 			}
 			entries, err := s.walk(ctx, d.Config.LibraryCID, "")
 			if err != nil {

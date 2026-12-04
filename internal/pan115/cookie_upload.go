@@ -193,7 +193,9 @@ func uploadCookieMultipart(ctx context.Context, c *driver.Pan115Client, client *
 	completed := false
 	defer func() {
 		if !completed {
-			_ = bucket.AbortMultipartUpload(init, oss.WithContext(context.Background()))
+			abortCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = bucket.AbortMultipartUpload(init, oss.WithContext(abortCtx))
 		}
 	}()
 	parts := []oss.UploadPart{}

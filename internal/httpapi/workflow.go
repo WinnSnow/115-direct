@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -138,7 +140,11 @@ func (s *Server) resolveReview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_status", "明确删除请使用删除预览")
 		return
 	}
-	if err := s.Store.ResolveReview(r.Context(), chi.URLParam(r, "id"), req.Status); err != nil {
+	if err := s.Store.ResolveReviewStrict(r.Context(), chi.URLParam(r, "id"), req.Status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "not_found", "待审核记录不存在")
+			return
+		}
 		writeInternal(w, err)
 		return
 	}
@@ -242,7 +248,9 @@ func (s *Server) proxyTest(w http.ResponseWriter, r *http.Request) {
 		}
 		endpoint = strings.TrimRight(cfg.URL, "/") + "/System/Info/Public"
 	}
-	client := &http.Client{Transport: netproxy.New(s.Store, req.Service), Timeout: 15 * time.Second}
+	tr := netproxy.New(s.Store, req.Service)
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 15 * time.Second}
 	request, err := http.NewRequestWithContext(r.Context(), http.MethodGet, endpoint, nil)
 	start := time.Now()
 	if err == nil {
@@ -254,7 +262,7 @@ func (s *Server) proxyTest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeError(w, 502, "proxy_test_failed", "代理连接测试失败")
+	writeError(w, 502, "proxy_test_failed", "代理连接测试失败："+err.Error())
 }
 func decodeSetting(value map[string]any, out any) error {
 	raw, err := json.Marshal(value)
