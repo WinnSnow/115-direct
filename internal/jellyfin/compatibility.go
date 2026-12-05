@@ -12,11 +12,20 @@ import (
 )
 
 type PlaybackOptions struct {
-	PublicURL string `json:"public_url"`
-	CheckLink bool   `json:"check_link"`
+	PublicURL       string `json:"public_url"`
+	CheckLink       bool   `json:"check_link"`
+	PrefetchNext    *bool  `json:"prefetch_next,omitempty"`
+	ProbeIntervalMs int    `json:"probe_interval_ms,omitempty"`
+}
+
+func (o PlaybackOptions) PrefetchEnabled() bool {
+	return o.PrefetchNext == nil || *o.PrefetchNext
 }
 
 func (o PlaybackOptions) Validate() error {
+	if o.ProbeIntervalMs < 0 || o.ProbeIntervalMs > 10000 {
+		return fmt.Errorf("媒体探测限速间隔须在 0 至 10000 毫秒之间")
+	}
 	if o.PublicURL == "" {
 		return nil
 	}

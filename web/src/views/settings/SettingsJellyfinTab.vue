@@ -19,6 +19,8 @@ const clearApiKey = ref(false)
 const playback = reactive<PlaybackSettings>({
   public_url: '',
   check_link: false,
+  prefetch_next: true,
+  probe_interval_ms: 800,
 })
 
 const dirCache = reactive<DirectorySettings>({
@@ -66,6 +68,8 @@ async function load() {
     if (pRes) {
       playback.public_url = pRes.public_url || ''
       playback.check_link = Boolean(pRes.check_link)
+      playback.prefetch_next = pRes.prefetch_next ?? true
+      playback.probe_interval_ms = pRes.probe_interval_ms ?? 800
     }
     if (dRes) Object.assign(dirCache, dRes)
   } catch (err) {
@@ -119,6 +123,8 @@ async function savePlayback() {
     await settingsApi.put('playback', {
       public_url: playback.public_url.trim(),
       check_link: playback.check_link,
+      prefetch_next: playback.prefetch_next ?? true,
+      probe_interval_ms: Math.max(0, Math.min(10000, Number(playback.probe_interval_ms) || 0)),
     })
     pushToast('302 播放与反代设置已保存', 'ok')
   } catch (err) {
@@ -284,6 +290,38 @@ onMounted(() => {
             :disabled="!isAdmin"
           />
           <span class="field-help">当服务位于 Nginx / Caddy 反向代理之后时建议填写，确保客户端 302 跳转地址与协议准确。</span>
+        </div>
+
+        <div class="switch-row">
+          <div class="switch-copy">
+            <strong>追剧自动预签下一集直链（Next-Episode Prefetch）</strong>
+            <small>当 FramePort / Infuse 开播剧集当前集时，后台按同一客户端 UA 静默预签下一集 115 直链进缓存，连播切集零等待。</small>
+          </div>
+          <button
+            type="button"
+            class="switch"
+            :class="{ on: playback.prefetch_next }"
+            role="switch"
+            :aria-checked="playback.prefetch_next"
+            :disabled="!isAdmin"
+            @click="playback.prefetch_next = !playback.prefetch_next"
+          />
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="pb-probe-interval">Jellyfin 批量扫描（ffprobe）温和限速间隔（毫秒，0 = 不限速）</label>
+          <input
+            id="pb-probe-interval"
+            v-model.number="playback.probe_interval_ms"
+            type="number"
+            min="0"
+            max="10000"
+            step="100"
+            class="input num"
+            style="max-width: 220px"
+            :disabled="!isAdmin"
+          />
+          <span class="field-help">新入库大批 STRM 时对 Jellyfin 后台 ffprobe 探测限流（建议 600~1200 ms），防止并发扫库触发 115 频控；不影响正常看片。</span>
         </div>
 
         <div class="switch-row">

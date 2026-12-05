@@ -12,15 +12,68 @@ import {
   Wifi,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { panApi } from '../../api/endpoints'
-import type { OpenDeviceCodeResponse, OpenOAuthStatus } from '../../api/types'
+import { panApi, settingsApi } from '../../api/endpoints'
+import type { OpenDeviceCodeResponse, OpenOAuthStatus, PanRateLimitStatus } from '../../api/types'
 import StatusBadge from '../../components/StatusBadge.vue'
 import { appStore, isAdmin, pushToast, refreshPanAccount, reportError } from '../../stores/app'
-import { copyToClipboard } from '../../utils/format'
+import { copyToClipboard, formatDateTime } from '../../utils/format'
 
 const cookieInput = ref('')
 const savingCookie = ref(false)
 const testingPan = ref(false)
+
+// 115 Rate Limit & Risk-Control Gate
+const rateStatus = ref<PanRateLimitStatus | null>(null)
+const rateForm = reactive({
+  mutation_interval_ms: 1000,
+  download_interval_ms: 250,
+  cooldown_seconds: 120,
+})
+const savingRate = ref(false)
+const clearingCooldown = ref(false)
+
+async function loadRateLimit() {
+  try {
+    const res = await panApi.rateLimitStatus()
+    rateStatus.value = res
+    if (res?.config) {
+      rateForm.mutation_interval_ms = res.config.mutation_interval_ms || 1000
+      rateForm.download_interval_ms = res.config.download_interval_ms ?? 250
+      rateForm.cooldown_seconds = res.config.cooldown_seconds || 120
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+async function saveRateLimit() {
+  savingRate.value = true
+  try {
+    await settingsApi.put('pan_ratelimit', {
+      mutation_interval_ms: Number(rateForm.mutation_interval_ms) || 1000,
+      download_interval_ms: Number(rateForm.download_interval_ms) || 0,
+      cooldown_seconds: Number(rateForm.cooldown_seconds) || 120,
+    })
+    pushToast('115 防风控限速参数已保存并生效', 'ok')
+    await loadRateLimit()
+  } catch (err) {
+    reportError(err, '保存防风控参数失败')
+  } finally {
+    savingRate.value = false
+  }
+}
+
+async function clearCooldown() {
+  clearingCooldown.value = true
+  try {
+    rateStatus.value = await panApi.clearCooldown()
+    pushToast('已手动解除 115 冷静期', 'ok')
+  } catch (err) {
+    reportError(err, '解除冷静期失败')
+  } finally {
+    clearingCooldown.value = false
+  }
+}
 
 // QR Login
 const qrSession = reactive({
@@ -255,6 +308,7 @@ async function copyCode(text: string) {
 onMounted(() => {
   void refreshPanAccount(false)
   void loadOpenOAuth()
+  void loadRateLimit()
 })
 
 onBeforeUnmount(() => {
@@ -546,6 +600,59 @@ onBeforeUnmount(() => {
       <div v-if="!isAdmin" class="callout warn" style="margin-top: 14px">
         <ShieldAlert :size="16" />
         <span>仅管理员可修改 115 Cookie、扫码登录或 Open OAuth 凭据。</span>
+      </div>
+    </section>
+
+    <!-- 115 Anti-Risk-Control Rate Limit Gate -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">115 防风控限速闸门与频控退避</h3>
+          <p class="card-desc">控制 115 写操作与直链签发节拍；一旦遇到频控/风控信号自动进入冷静退避并推送企业微信告警。</p>
+        </div>
+        <div class="page-actions">
+          <StatusBadge
+            :status="rateStatus?.in_cooldown ? 'failed' : 'completed'"
+            :label="rateStatus?.in_cooldown ? '冷静保护中' : '运行正常'"
+          />
+          <button
+            v-if="rateStatus?.in_cooldown"
+            type="button"
+            class="btn btn-sm"
+            :disabled="!isAdmin || clearingCooldown"
+            @click="clearCooldown"
+          >
+            {{ clearingCooldown ? '解除中…' : '手动解除冷静期' }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="rateStatus?.in_cooldown" class="callout danger" style="margin-bottom: 12px">
+        <span>冷静期持续至 {{ formatDateTime(rateStatus.cooldown_until) }}（触发原因：{{ rateStatus.last_reason || '115 频控' }}）</span>
+      </div>
+
+      <div class="form-grid form-grid-3">
+        <label class="field">
+          <span class="field-label">写操作最小间隔（ms，200~10000）</span>
+          <input v-model.number="rateForm.mutation_interval_ms" type="number" min="200" max="10000" step="100" class="input num" :disabled="!isAdmin" />
+          <span class="field-help">转存、移动、重命名、离线的串行保护间隔</span>
+        </label>
+        <label class="field">
+          <span class="field-label">302 取链最小间隔（ms，0~5000）</span>
+          <input v-model.number="rateForm.download_interval_ms" type="number" min="0" max="5000" step="50" class="input num" :disabled="!isAdmin" />
+          <span class="field-help">防止并发请求瞬间打爆 115 直链接口</span>
+        </label>
+        <label class="field">
+          <span class="field-label">触发风控自动冷静时间（秒，15~900）</span>
+          <input v-model.number="rateForm.cooldown_seconds" type="number" min="15" max="900" step="15" class="input num" :disabled="!isAdmin" />
+          <span class="field-help">历史触发次数：{{ rateStatus?.trigger_count ?? 0 }} 次</span>
+        </label>
+      </div>
+
+      <div class="toolbar" style="margin-top: 14px; justify-content: flex-end">
+        <button type="button" class="btn btn-primary btn-sm" :disabled="!isAdmin || savingRate" @click="saveRateLimit">
+          {{ savingRate ? '保存中…' : '保存防风控参数' }}
+        </button>
       </div>
     </section>
   </div>

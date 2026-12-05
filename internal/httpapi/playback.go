@@ -5,9 +5,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/local/115-direct/internal/jellyfin"
+	"github.com/local/115-direct/internal/pan115"
 )
 
 func (s *Server) diagnosePlayback(w http.ResponseWriter, r *http.Request) {
@@ -84,4 +86,36 @@ func (s *Server) playbackEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
+}
+
+func (s *Server) playbackStats(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
+	if days <= 0 {
+		days = 7
+	}
+	report, err := s.Store.PlaybackStats(r.Context(), days, 50)
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	writeJSON(w, 200, report)
+}
+
+func (s *Server) panRateLimitStatus(w http.ResponseWriter, _ *http.Request) {
+	if dp, ok := s.Pan.(*pan115.DriverProvider); ok && dp != nil {
+		writeJSON(w, 200, dp.RateLimitStatus())
+		return
+	}
+	writeJSON(w, 200, pan115.RateLimitStatus{Config: pan115.DefaultRateLimitConfig()})
+}
+
+func (s *Server) clearPanCooldown(w http.ResponseWriter, r *http.Request) {
+	if dp, ok := s.Pan.(*pan115.DriverProvider); ok && dp != nil {
+		dp.ClearCooldown()
+		s.audit(r, "settings", "管理员手动解除 115 防风控冷静期")
+		writeJSON(w, 200, dp.RateLimitStatus())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }

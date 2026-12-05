@@ -156,6 +156,8 @@ func (s *Server) Handler() http.Handler {
 		api.Get("/api/v1/cms/records", s.cmsRecords)
 		api.Post("/api/v1/playback/diagnose", s.diagnosePlayback)
 		api.Get("/api/v1/playback/events", s.playbackEvents)
+		api.Get("/api/v1/playback/stats", s.playbackStats)
+		api.Get("/api/v1/115/ratelimit", s.panRateLimitStatus)
 		api.Get("/api/v1/sync/status", s.syncStatus)
 		api.Post("/api/v1/sync/full", s.runFullSync)
 		api.Post("/api/v1/sync/incremental", s.runIncrementalSync)
@@ -184,6 +186,7 @@ func (s *Server) Handler() http.Handler {
 			admin.Delete("/api/v1/115/open/oauth", s.deleteOpenOAuth)
 			admin.Post("/api/v1/115/open/oauth/device", s.startOpenOAuthDevice)
 			admin.Post("/api/v1/115/open/oauth/device/token", s.exchangeOpenOAuthDevice)
+			admin.Post("/api/v1/115/ratelimit/clear", s.clearPanCooldown)
 			admin.Put("/api/v1/settings/{key}", s.putSetting)
 			admin.Put("/api/v1/upload/settings", s.putUploadSettings)
 			admin.Post("/api/v1/proxy/test", s.proxyTest)
@@ -463,7 +466,7 @@ func (s *Server) directories(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"cid": cid, "entries": dirs})
 }
 
-var settingKeys = map[string]bool{"directories": true, "tmdb": true, "wecom": true, "jellyfin": true, "sync": true, "playback": true, "organization": true, "proxy": true, "logging": true, "classification": true, "recognition": true, "cms": true, "ingest_webhook": true}
+var settingKeys = map[string]bool{"directories": true, "tmdb": true, "wecom": true, "jellyfin": true, "sync": true, "playback": true, "organization": true, "proxy": true, "logging": true, "classification": true, "recognition": true, "cms": true, "ingest_webhook": true, "pan_ratelimit": true}
 
 func (s *Server) getSetting(w http.ResponseWriter, r *http.Request) {
 	key := urlParam(r, "key")
@@ -502,6 +505,9 @@ func (s *Server) getSetting(w http.ResponseWriter, r *http.Request) {
 			value = map[string]any{"enabled": true, "interval_minutes": 5}
 		case "ingest_webhook":
 			value = map[string]any{"enabled": false, "token": ""}
+		case "pan_ratelimit":
+			raw, _ := json.Marshal(pan115.DefaultRateLimitConfig())
+			_ = json.Unmarshal(raw, &value)
 		}
 	}
 	if key == "cms" {
@@ -660,6 +666,14 @@ func (s *Server) putSetting(w http.ResponseWriter, r *http.Request) {
 		if validation == nil && (c.IntervalMinutes < 1 || c.IntervalMinutes > 1440) {
 			validation = errors.New("同步间隔须为1至1440分钟")
 		}
+	case "pan_ratelimit":
+		var c pan115.RateLimitConfig
+		validation = decodeSetting(value, &c)
+		if validation == nil {
+			c.Normalize()
+			raw, _ := json.Marshal(c)
+			_ = json.Unmarshal(raw, &value)
+		}
 	}
 	if validation != nil {
 		writeError(w, 400, "invalid_setting", validation.Error())
@@ -677,7 +691,12 @@ func (s *Server) putSetting(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 400, "invalid_playback_options", err.Error())
 			return
 		}
-		value = map[string]any{"public_url": options.PublicURL, "check_link": options.CheckLink}
+		value = map[string]any{
+			"public_url":        options.PublicURL,
+			"check_link":        options.CheckLink,
+			"prefetch_next":     options.PrefetchEnabled(),
+			"probe_interval_ms": options.ProbeIntervalMs,
+		}
 	}
 	preserveSecrets(r.Context(), s.Store, key, value)
 	if err := s.Store.PutSetting(r.Context(), key, value); err != nil {
@@ -692,6 +711,14 @@ func (s *Server) putSetting(w http.ResponseWriter, r *http.Request) {
 	}
 	if key == "proxy" {
 		netproxy.Invalidate()
+	}
+	if key == "pan_ratelimit" {
+		if dp, ok := s.Pan.(*pan115.DriverProvider); ok && dp != nil {
+			var c pan115.RateLimitConfig
+			if decodeSetting(value, &c) == nil {
+				dp.SetRateLimit(c)
+			}
+		}
 	}
 	if key == "sync" && s.Scheduler != nil {
 		var c syncer.Config

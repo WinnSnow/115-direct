@@ -118,6 +118,16 @@ func main() {
 	wecomHandler := wecom.NewHandler(st, jobs, wecomLoader)
 	wecomHandler.Pan = pan
 	wecomHandler.HTTP.Transport = netproxy.New(st, "wecom")
+	rateCfg := pan115.DefaultRateLimitConfig()
+	if st.GetSetting(context.Background(), "pan_ratelimit", &rateCfg) == nil {
+		pan.SetRateLimit(rateCfg)
+	}
+	pan.OnRiskControl = func(reason string, until time.Time) {
+		slog.Warn("115 risk control cooldown triggered", "reason", reason, "until", until)
+		st.Log(context.Background(), "runtime", "warning", fmt.Sprintf("触发 115 防风控保护，进入冷静期至 %s：%s", until.Local().Format("15:04:05"), reason))
+		wecomHandler.NotifyAlert(context.Background(), "pan_auth", "pan:risk_control", "触发 115 防风控退避保护",
+			fmt.Sprintf("系统检测到 115 接口频控/风控信号，已自动进入冷静期至 %s，避免继续高频请求。\n原始返回：%s", until.Local().Format("15:04:05"), reason))
+	}
 	jobs.Notify = func(ctx context.Context, user, message string) {
 		if err := wecomHandler.Send(ctx, user, message); err != nil {
 			slog.Warn("WeCom notify failed", "error", err)

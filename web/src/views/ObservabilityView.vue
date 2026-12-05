@@ -11,7 +11,7 @@ import {
 } from 'lucide-vue-next'
 import { computed, onMounted, ref, watch } from 'vue'
 import { observabilityApi, playbackApi } from '../api/endpoints'
-import type { AuditLog, PlaybackEvent } from '../api/types'
+import type { AuditLog, PlaybackEvent, PlaybackStatsReport } from '../api/types'
 import StatusBadge from '../components/StatusBadge.vue'
 import { navigateTo, route, type ObservabilityTab } from '../router'
 import { appStore, reportError } from '../stores/app'
@@ -25,14 +25,29 @@ const activeTab = computed<ObservabilityTab>(() => {
   return 'diagnose'
 })
 
-// Tab 2: Playback Events
+// Tab 3: Playback Events & Persistent Stats
 const events = ref<PlaybackEvent[]>([])
 const eventMediaId = ref('')
 const eventsLoading = ref(false)
 const hideProgressEvents = ref(true)
+const playbackView = ref<'stats' | 'live'>('stats')
+const statsDays = ref<7 | 30>(7)
+const statsReport = ref<PlaybackStatsReport | null>(null)
+const statsLoading = ref(false)
 const visibleEvents = computed(() =>
   hideProgressEvents.value ? events.value.filter(ev => ev.mode !== 'client_progress') : events.value,
 )
+
+async function loadStats() {
+  statsLoading.value = true
+  try {
+    statsReport.value = await playbackApi.stats(statsDays.value)
+  } catch (err) {
+    reportError(err, '读取持久化播放统计失败')
+  } finally {
+    statsLoading.value = false
+  }
+}
 
 // Tab 3: Logs
 const logQuery = ref(route.query.q || '')
@@ -90,8 +105,12 @@ function exportLogsCSV() {
 }
 
 function loadActive() {
-  if (activeTab.value === 'playback') void loadEvents()
-  else if (activeTab.value === 'logs') void loadLogs()
+  if (activeTab.value === 'playback') {
+    void loadStats()
+    void loadEvents()
+  } else if (activeTab.value === 'logs') {
+    void loadLogs()
+  }
 }
 
 watch(
@@ -139,73 +158,179 @@ onMounted(loadActive)
     <!-- Tab 2: Media Library Health Audit -->
     <LibraryHealthTab v-else-if="activeTab === 'health'" />
 
-    <!-- Tab 3: Playback Events -->
+    <!-- Tab 3: Playback Events & Persistent Stats -->
     <template v-else-if="activeTab === 'playback'">
       <section class="card card-compact">
         <div class="toolbar">
+          <div class="pill-row">
+            <button type="button" class="pill" :class="{ active: playbackView === 'stats' }" @click="playbackView = 'stats'; loadStats()">
+              持久化观影统计与历史（重启不丢）
+            </button>
+            <button type="button" class="pill" :class="{ active: playbackView === 'live' }" @click="playbackView = 'live'; loadEvents()">
+              内存实时事件流（含进度心跳）
+            </button>
+          </div>
+          <div class="page-actions">
+            <template v-if="playbackView === 'stats'">
+              <button type="button" class="btn btn-sm" :class="{ 'btn-primary': statsDays === 7 }" @click="statsDays = 7; loadStats()">近 7 天</button>
+              <button type="button" class="btn btn-sm" :class="{ 'btn-primary': statsDays === 30 }" @click="statsDays = 30; loadStats()">近 30 天</button>
+              <button type="button" class="btn btn-sm" :disabled="statsLoading" @click="loadStats">
+                <RefreshCw :size="13" :class="{ spin: statsLoading }" /> 刷新
+              </button>
+            </template>
+            <template v-else>
+              <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer">
+                <input v-model="hideProgressEvents" type="checkbox" />
+                仅看关键节点（隐藏进度心跳）
+              </label>
+              <button type="button" class="btn btn-sm" :disabled="eventsLoading" @click="loadEvents">
+                <RefreshCw :size="13" :class="{ spin: eventsLoading }" /> 刷新
+              </button>
+            </template>
+          </div>
+        </div>
+      </section>
+
+      <!-- Persistent SQLite Stats & History View -->
+      <template v-if="playbackView === 'stats'">
+        <section v-if="statsReport" class="stats-kpi-grid">
+          <article class="card card-compact stats-kpi">
+            <span>近 {{ statsReport.days }} 天 302 放行</span>
+            <strong class="num">{{ statsReport.total_redirects }}</strong>
+            <small>确认开播 {{ statsReport.total_starts }} 次 · 异常 {{ statsReport.failed_links }} 次</small>
+          </article>
+          <article class="card card-compact stats-kpi">
+            <span>302 成功率</span>
+            <strong class="num" style="color: var(--status-ok)">{{ statsReport.success_rate.toFixed(1) }}%</strong>
+            <small>直链放行占总取链比例</small>
+          </article>
+          <article class="card card-compact stats-kpi">
+            <span>直链缓存命中率</span>
+            <strong class="num" style="color: var(--accent)">{{ statsReport.cache_hit_rate.toFixed(1) }}%</strong>
+            <small>含追剧预签下一集缓存命中</small>
+          </article>
+          <article class="card card-compact stats-kpi">
+            <span>平均取链耗时</span>
+            <strong class="num">{{ statsReport.avg_elapsed_ms }} ms</strong>
+            <small>仅统计 115 直链签发往返耗时</small>
+          </article>
+        </section>
+
+        <section v-if="statsReport && (statsReport.clients.length || statsReport.top_media.length)" class="card card-compact">
+          <div class="stats-pills-wrap">
+            <div v-if="statsReport.clients.length" class="stats-pill-group">
+              <span class="field-label">客户端分布</span>
+              <div class="pill-row">
+                <span v-for="c in statsReport.clients" :key="c.client" class="chip accent">
+                  {{ formatClientLabel(c.client) }} · {{ c.count }} 次
+                </span>
+              </div>
+            </div>
+            <div v-if="statsReport.top_media.length" class="stats-pill-group">
+              <span class="field-label">近期热门点播</span>
+              <div class="pill-row">
+                <span v-for="m in statsReport.top_media.slice(0, 6)" :key="m.media_id" class="chip">
+                  {{ m.media_name || m.media_id }} · {{ m.count }} 次
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>时间（最新在上）</th>
+                <th>影片 / 媒体 ID</th>
+                <th>客户端</th>
+                <th>事件类型</th>
+                <th>CDN 节点 / 详情</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="rec in statsReport?.recent || []" :key="rec.id">
+                <td class="mono num">{{ formatDateTime(rec.created_at) }}</td>
+                <td>
+                  <div style="display: flex; flex-direction: column; gap: 2px">
+                    <strong style="font-size: 12.5px">{{ rec.media_name || rec.media_id || '-' }}</strong>
+                    <span v-if="rec.media_id" class="field-help mono" style="font-size: 11px">{{ rec.media_id }}</span>
+                  </div>
+                </td>
+                <td><span class="chip">{{ formatClientLabel(rec.client) }}</span></td>
+                <td><StatusBadge :status="playbackEventMeta(rec).status" :label="playbackEventMeta(rec).label" /></td>
+                <td class="mono" style="font-size: 12px; overflow-wrap: anywhere">
+                  {{ formatPlaybackDetail(rec) }}
+                  <span v-if="rec.elapsed_ms" class="chip num" style="margin-left: 6px">{{ rec.elapsed_ms }} ms</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-if="!statsReport?.recent?.length && !statsLoading" class="empty-state">
+            <Activity :size="22" />
+            <strong>近 {{ statsDays }} 天暂无持久化播放记录</strong>
+            <span>点播任意影片后，关键 302 放行、开播与停止记录将自动落库保存（容器重启不丢）。</span>
+          </div>
+        </div>
+      </template>
+
+      <!-- Live In-Memory Stream View -->
+      <template v-else>
+        <section class="card card-compact">
           <div class="input-group" style="max-width: 420px; width: 100%">
             <input v-model="eventMediaId" class="input mono" placeholder="按 media_id 精确过滤（留空查看全部最近 200 条）" @keyup.enter="loadEvents" />
             <button type="button" class="btn btn-primary btn-sm" :disabled="eventsLoading" @click="loadEvents">
               <Search :size="13" /> 筛选
             </button>
           </div>
-          <div class="page-actions">
-            <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer">
-              <input v-model="hideProgressEvents" type="checkbox" />
-              仅看关键节点（隐藏进度心跳）
-            </label>
-            <button type="button" class="btn btn-sm" :disabled="eventsLoading" @click="loadEvents">
-              <RefreshCw :size="13" :class="{ spin: eventsLoading }" /> 刷新
-            </button>
+        </section>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>时间（最新在上）</th>
+                <th>影片 / 媒体 ID</th>
+                <th>客户端</th>
+                <th>事件类型</th>
+                <th>CDN 节点 / 播放详情</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(ev, idx) in visibleEvents" :key="idx">
+                <td class="mono num">{{ formatDateTime(ev.time || ev.created_at || ev.timestamp) }}</td>
+                <td>
+                  <div style="display: flex; flex-direction: column; gap: 2px">
+                    <strong style="font-size: 12.5px">{{ ev.media_name || ev.media_id || '-' }}</strong>
+                    <button
+                      v-if="ev.media_id"
+                      type="button"
+                      class="btn btn-ghost btn-sm mono"
+                      style="padding: 0; height: auto; justify-content: flex-start; font-size: 11px; color: var(--text-muted)"
+                      @click="eventMediaId = ev.media_id; loadEvents()"
+                    >
+                      {{ ev.media_id }}
+                    </button>
+                  </div>
+                </td>
+                <td><span class="chip">{{ formatClientLabel(ev.client) }}</span></td>
+                <td>
+                  <StatusBadge :status="playbackEventMeta(ev).status" :label="playbackEventMeta(ev).label" />
+                </td>
+                <td style="overflow-wrap: anywhere; font-size: 12px" class="mono">
+                  <span v-if="ev.error" style="color: var(--status-danger)">{{ ev.error }}</span>
+                  <span v-else>{{ formatPlaybackDetail(ev) }}</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-if="!visibleEvents.length && !eventsLoading" class="empty-state">
+            <Activity :size="22" />
+            <strong>暂无内存实时播放事件</strong>
+            <span>当 FramePort / Infuse / Jellyfin 通过 9096 播放网关点播 115 媒体时，此处会实时记录 302 放行与开播状态。</span>
           </div>
         </div>
-      </section>
-
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>时间（最新在上）</th>
-              <th>影片 / 媒体 ID</th>
-              <th>客户端</th>
-              <th>事件类型</th>
-              <th>CDN 节点 / 播放详情</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(ev, idx) in visibleEvents" :key="idx">
-              <td class="mono num">{{ formatDateTime(ev.time || ev.created_at || ev.timestamp) }}</td>
-              <td>
-                <div style="display: flex; flex-direction: column; gap: 2px">
-                  <strong style="font-size: 12.5px">{{ ev.media_name || ev.media_id || '-' }}</strong>
-                  <button
-                    v-if="ev.media_id"
-                    type="button"
-                    class="btn btn-ghost btn-sm mono"
-                    style="padding: 0; height: auto; justify-content: flex-start; font-size: 11px; color: var(--text-muted)"
-                    @click="eventMediaId = ev.media_id; loadEvents()"
-                  >
-                    {{ ev.media_id }}
-                  </button>
-                </div>
-              </td>
-              <td><span class="chip">{{ formatClientLabel(ev.client) }}</span></td>
-              <td>
-                <StatusBadge :status="playbackEventMeta(ev).status" :label="playbackEventMeta(ev).label" />
-              </td>
-              <td style="overflow-wrap: anywhere; font-size: 12px" class="mono">
-                <span v-if="ev.error" style="color: var(--status-danger)">{{ ev.error }}</span>
-                <span v-else>{{ formatPlaybackDetail(ev) }}</span>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-        <div v-if="!visibleEvents.length && !eventsLoading" class="empty-state">
-          <Activity :size="22" />
-          <strong>暂无播放网关事件</strong>
-          <span>当 FramePort / Infuse / Jellyfin 通过 9096 播放网关点播 115 媒体时，此处会实时记录 302 放行与开播状态。</span>
-        </div>
-      </div>
+      </template>
     </template>
 
     <!-- Tab 3: Logs -->
@@ -290,6 +415,45 @@ onMounted(loadActive)
 </template>
 
 <style scoped>
+.stats-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.stats-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stats-kpi span {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.stats-kpi strong {
+  font-size: 24px;
+  line-height: 1.1;
+}
+
+.stats-kpi small {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.stats-pills-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.stats-pill-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .log-filter-grid {
   display: grid;
   grid-template-columns: minmax(220px, 1.5fr) 130px 150px auto;
@@ -298,6 +462,9 @@ onMounted(loadActive)
 }
 
 @media (max-width: 960px) {
+  .stats-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .log-filter-grid {
     grid-template-columns: 1fr 1fr;
   }

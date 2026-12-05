@@ -29,9 +29,11 @@ import type {
   OrganizePlanResponse,
   PanAccountResponse,
   PanEntry,
+  PanRateLimitStatus,
   PlaybackDiagnoseResult,
   PlaybackEvent,
   PlaybackSettings,
+  PlaybackStatsReport,
   ProxySettings,
   RecognitionCacheEntry,
   RecognitionSettings,
@@ -94,6 +96,8 @@ export const panApi = {
       method: 'POST',
       body: JSON.stringify({ client_id, device_code }),
     }),
+  rateLimitStatus: () => apiRequest<PanRateLimitStatus>('/api/v1/115/ratelimit'),
+  clearCooldown: () => apiRequest<PanRateLimitStatus>('/api/v1/115/ratelimit/clear', { method: 'POST', body: '{}' }),
 }
 
 export const ingestApi = {
@@ -235,6 +239,7 @@ export const playbackApi = {
   diagnose: (payload: { path: string; user_agent?: string; check_link: boolean }) =>
     apiRequest<PlaybackDiagnoseResult>('/api/v1/playback/diagnose', { method: 'POST', body: JSON.stringify(payload) }),
   events: (media_id = '') => apiRequest<{ items: PlaybackEvent[] }>(`/api/v1/playback/events${qs({ media_id })}`),
+  stats: (days = 7) => apiRequest<PlaybackStatsReport>(`/api/v1/playback/stats${qs({ days })}`),
 }
 
 export const observabilityApi = {

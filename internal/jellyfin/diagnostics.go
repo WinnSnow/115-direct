@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/local/115-direct/internal/organize"
+	"github.com/local/115-direct/internal/store"
 )
 
 type PlaybackEvent struct {
@@ -117,6 +118,23 @@ func (g *Gateway) recordDelivery(r *http.Request, id, mode string, status int, r
 	e := PlaybackEvent{Time: time.Now().UTC(), MediaID: id, Client: client, Entry: mediaRoutePath(r.URL.Path), Mode: mode, Status: status, CDNHost: host, Cache: result.Cache, Attempts: result.Attempts, ProbeStatus: result.ProbeStatus, Stage: result.Stage}
 	g.addEvent(e)
 	g.trackDeliveryAlert(id, mode, client, result.Stage)
+	if g.Store != nil {
+		elapsedMs := result.DownloadDuration.Milliseconds()
+		if elapsedMs == 0 && result.ProbeDuration > 0 {
+			elapsedMs = result.ProbeDuration.Milliseconds()
+		}
+		_ = g.Store.RecordPlayback(context.Background(), store.PlaybackRecord{
+			MediaID:   id,
+			Client:    client,
+			Mode:      mode,
+			Status:    status,
+			CDNHost:   host,
+			Cache:     result.Cache,
+			ElapsedMs: elapsedMs,
+			Stage:     result.Stage,
+			CreatedAt: e.Time,
+		})
+	}
 	g.Store.Audit(r.Context(), "playback", fmt.Sprintf("%s media=%s client=%s status=%d cdn=%s stage=%s", mode, id, e.Client, status, host, result.Stage))
 }
 
@@ -226,5 +244,15 @@ func (g *Gateway) observePlayback(r *http.Request) {
 	if strings.HasSuffix(path, "/stopped") {
 		mode = "client_stopped"
 	}
-	g.addEvent(PlaybackEvent{Time: time.Now().UTC(), MediaID: id, Client: g.resolveClientName(r), Entry: path, Mode: mode, PositionTicks: event.PositionTicks, PlayMethod: cleanClient(event.PlayMethod), Stage: "client_report"})
+	ev := PlaybackEvent{Time: time.Now().UTC(), MediaID: id, Client: g.resolveClientName(r), Entry: path, Mode: mode, PositionTicks: event.PositionTicks, PlayMethod: cleanClient(event.PlayMethod), Stage: "client_report"}
+	g.addEvent(ev)
+	if g.Store != nil && (mode == "client_started" || mode == "client_stopped") {
+		_ = g.Store.RecordPlayback(context.Background(), store.PlaybackRecord{
+			MediaID:   id,
+			Client:    ev.Client,
+			Mode:      mode,
+			Stage:     ev.Stage,
+			CreatedAt: ev.Time,
+		})
+	}
 }

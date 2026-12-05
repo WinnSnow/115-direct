@@ -656,6 +656,49 @@ export interface CMSRecord {
 export interface PlaybackSettings {
   public_url: string
   check_link: boolean
+  prefetch_next?: boolean
+  probe_interval_ms?: number
+}
+
+export interface PlaybackHistoryRecord {
+  id: number
+  media_id: string
+  media_name?: string
+  client: string
+  mode: string
+  status?: number
+  cdn_host?: string
+  cache?: string
+  elapsed_ms?: number
+  stage?: string
+  created_at: string
+}
+
+export interface PlaybackStatsReport {
+  days: number
+  total_redirects: number
+  total_starts: number
+  failed_links: number
+  success_rate: number
+  cache_hit_rate: number
+  avg_elapsed_ms: number
+  clients: Array<{ client: string; count: number }>
+  top_media: Array<{ media_id: string; media_name: string; count: number }>
+  recent: PlaybackHistoryRecord[]
+}
+
+export interface PanRateLimitConfig {
+  mutation_interval_ms: number
+  download_interval_ms: number
+  cooldown_seconds: number
+}
+
+export interface PanRateLimitStatus {
+  config: PanRateLimitConfig
+  in_cooldown: boolean
+  cooldown_until?: string
+  trigger_count: number
+  last_reason?: string
 }
 
 export interface ProxySettings {

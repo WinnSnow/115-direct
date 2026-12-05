@@ -50,6 +50,14 @@ type DriverProvider struct {
 	lastMutation  time.Time
 	shareReadMu   sync.Mutex
 	lastShareRead time.Time
+	downloadMu    sync.Mutex
+	lastDownload  time.Time
+	rateMu        sync.Mutex
+	rateCfg       RateLimitConfig
+	cooldownUntil time.Time
+	riskTriggers  int
+	riskReason    string
+	OnRiskControl func(reason string, until time.Time)
 }
 
 type terminalQRStatus struct {
@@ -402,8 +410,12 @@ func (p *DriverProvider) beginMutation(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := p.checkCooldown(); err != nil {
+		return err
+	}
+	interval := time.Duration(p.getRateLimit().MutationIntervalMs) * time.Millisecond
 	p.mutationMu.Lock()
-	delay := time.Until(p.lastMutation.Add(time.Second))
+	delay := time.Until(p.lastMutation.Add(interval))
 	if delay > 0 {
 		timer := time.NewTimer(delay)
 		defer timer.Stop()
@@ -423,12 +435,19 @@ func (p *DriverProvider) beginMutation(ctx context.Context) error {
 }
 
 func (p *DriverProvider) DownloadURL(ctx context.Context, pickCode, userAgent string) (string, map[string]string, error) {
+	if err := p.checkCooldown(); err != nil {
+		return "", nil, err
+	}
+	if err := p.waitDownloadGate(ctx); err != nil {
+		return "", nil, err
+	}
 	c, _, err := p.current()
 	if err != nil {
 		return "", nil, err
 	}
 	info, err := callContext(ctx, func() (*driver.DownloadInfo, error) { return c.DownloadWithUA(pickCode, userAgent) })
 	if err != nil {
+		p.observeError(err)
 		return "", nil, err
 	}
 	headers := map[string]string{}

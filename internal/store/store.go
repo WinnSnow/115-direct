@@ -153,6 +153,13 @@ func (s *Store) migrate() error {
 			last_job_id TEXT NOT NULL DEFAULT '', created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_share_subscriptions_enabled ON share_subscriptions(enabled, updated_at)`,
+		`CREATE TABLE IF NOT EXISTS playback_history (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, media_id TEXT NOT NULL, media_name TEXT NOT NULL DEFAULT '',
+			client TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL, status INTEGER NOT NULL DEFAULT 0,
+			cdn_host TEXT NOT NULL DEFAULT '', cache TEXT NOT NULL DEFAULT '', elapsed_ms INTEGER NOT NULL DEFAULT 0,
+			stage TEXT NOT NULL DEFAULT '', created_at DATETIME NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_playback_history_created ON playback_history(created_at DESC)`,
 	}
 	for _, statement := range statements {
 		if _, err := s.db.Exec(statement); err != nil {

@@ -49,6 +49,9 @@ type Gateway struct {
 	events           []PlaybackEvent
 	sources          map[string]string
 	tokenClients     map[string]string
+	prefetchSeen     map[string]time.Time
+	probeMu          sync.Mutex
+	lastProbeAt      time.Time
 	linkFailStreak   int
 	OnAlert          func(ctx context.Context, category, dedupKey, title, body string)
 	CMS              *CMSBridge
@@ -325,6 +328,13 @@ func (g *Gateway) redirectMedia(w http.ResponseWriter, r *http.Request, id strin
 		http.Error(w, "playback configuration unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	probe := isBackendProbe(r)
+	if probe && options.ProbeIntervalMs > 0 {
+		if err := g.throttleBackendProbe(r.Context(), options.ProbeIntervalMs); err != nil {
+			http.Error(w, "probe canceled", http.StatusServiceUnavailable)
+			return
+		}
+	}
 	started = time.Now()
 	result, err := g.resolveLink(r.Context(), media.PickCode, r.UserAgent(), options.CheckLink)
 	addRequestTiming(r.Context(), "link_resolve", started)
@@ -332,7 +342,7 @@ func (g *Gateway) redirectMedia(w http.ResponseWriter, r *http.Request, id strin
 		timing.link = result
 	}
 	if err != nil {
-		g.recordDelivery(r, id, "link_failed", http.StatusBadGateway, result, isBackendProbe(r))
+		g.recordDelivery(r, id, "link_failed", http.StatusBadGateway, result, probe)
 		http.Error(w, "cannot create direct link", http.StatusBadGateway)
 		return
 	}
@@ -342,7 +352,10 @@ func (g *Gateway) redirectMedia(w http.ResponseWriter, r *http.Request, id strin
 	w.Header().Set("Vary", "User-Agent")
 	w.Header().Set("Location", location)
 	w.WriteHeader(http.StatusFound)
-	g.recordDelivery(r, id, "cdn_redirect", http.StatusFound, result, isBackendProbe(r))
+	g.recordDelivery(r, id, "cdn_redirect", http.StatusFound, result, probe)
+	if !probe && options.PrefetchEnabled() {
+		go g.maybePrefetchNext(id, r.UserAgent())
+	}
 }
 
 func (g *Gateway) authorizeDirectRequest(r *http.Request, id string) error {
