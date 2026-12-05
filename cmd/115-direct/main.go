@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/local/115-direct/internal/backup"
 	"github.com/local/115-direct/internal/config"
 	"github.com/local/115-direct/internal/httpapi"
 	"github.com/local/115-direct/internal/jellyfin"
@@ -115,6 +116,7 @@ func main() {
 		return value, err
 	}
 	wecomHandler := wecom.NewHandler(st, jobs, wecomLoader)
+	wecomHandler.Pan = pan
 	wecomHandler.HTTP.Transport = netproxy.New(st, "wecom")
 	jobs.Notify = func(ctx context.Context, user, message string) {
 		if err := wecomHandler.Send(ctx, user, message); err != nil {
@@ -350,6 +352,7 @@ func main() {
 			return fmt.Sprintf("保留 %d 天 · 已清理 %d · 跳过 %d", res.Days, res.Removed, res.Skipped), nil
 		},
 	})
+	backupMgr := backup.New(st, cfg.DataDir)
 	sched.Register(scheduler.JobSpec{
 		ID:              "library_reconcile",
 		Name:            "媒体库台账一致性核对",
@@ -367,11 +370,28 @@ func main() {
 			return fmt.Sprintf("新建目录 %d · 修正 %d · 跳过 %d", res.Created, res.Moved, res.Skipped), nil
 		},
 	})
+	sched.Register(scheduler.JobSpec{
+		ID:              "daily_backup",
+		Name:            "数据库与密钥每日定时快照",
+		Description:     "通过 SQLite 热备生成包含台账与主密钥的一致性 .tar.gz 快照（自动保留最近 7 份）。",
+		Category:        "health",
+		DefaultEnabled:  true,
+		DefaultInterval: 1440,
+		MinInterval:     60,
+		MaxInterval:     10080,
+		Run: func(ctx context.Context) (string, error) {
+			snap, err := backupMgr.CreateSnapshot(ctx, "scheduled")
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("已创建快照 %s（%.1f KB）", snap.Name, float64(snap.Size)/1024), nil
+		},
+	})
 	if !migrationReadOnly {
 		sched.Start(runCtx)
 	}
 
-	api := &httpapi.Server{CMS: cmsRuntime, CMSListen: cfg.CMSLegacyAddr, GatewayListen: cfg.GatewayAddr, MigrationReadOnly: migrationReadOnly, Store: st, Pan: pan, Jobs: jobs, TMDB: tmdbClient, Jellyfin: jellyClient, Gateway: gateway, WeCom: wecomHandler, Auth: auth, Sync: syncService, Upload: uploadService, Scheduler: sched, STRMRoot: cfg.STRMPath(), DataDir: cfg.DataDir}
+	api := &httpapi.Server{CMS: cmsRuntime, CMSListen: cfg.CMSLegacyAddr, GatewayListen: cfg.GatewayAddr, MigrationReadOnly: migrationReadOnly, Store: st, Pan: pan, Jobs: jobs, TMDB: tmdbClient, Jellyfin: jellyClient, Gateway: gateway, WeCom: wecomHandler, Auth: auth, Sync: syncService, Upload: uploadService, Scheduler: sched, Backup: backupMgr, STRMRoot: cfg.STRMPath(), DataDir: cfg.DataDir}
 	if !migrationReadOnly {
 		if err := api.RecoverUploadSessions(context.Background()); err != nil {
 			slog.Error("upload session recovery", "error", err)

@@ -6,6 +6,7 @@ import {
   Radio,
   RefreshCw,
   Search,
+  Stethoscope,
   Terminal,
 } from 'lucide-vue-next'
 import { computed, onMounted, ref, watch } from 'vue'
@@ -17,9 +18,10 @@ import { appStore, reportError } from '../stores/app'
 import { formatDateTime } from '../utils/format'
 import { formatClientLabel, formatPlaybackDetail, playbackEventMeta } from '../utils/playback'
 import FilesView from './FilesView.vue'
+import LibraryHealthTab from './observability/LibraryHealthTab.vue'
 
 const activeTab = computed<ObservabilityTab>(() => {
-  if (route.sub === 'playback' || route.sub === 'logs') return route.sub
+  if (route.sub === 'health' || route.sub === 'playback' || route.sub === 'logs') return route.sub
   return 'diagnose'
 })
 
@@ -119,6 +121,9 @@ onMounted(loadActive)
         <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'diagnose' }" @click="switchTab('diagnose')">
           <Activity :size="14" /> 链路诊断
         </button>
+        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'health' }" @click="switchTab('health')">
+          <Stethoscope :size="14" /> 媒体库体检
+        </button>
         <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'playback' }" @click="switchTab('playback')">
           <Radio :size="14" /> 播放事件
         </button>
@@ -131,7 +136,10 @@ onMounted(loadActive)
     <!-- Tab 1: Full-Width Diagnostics Center -->
     <FilesView v-if="activeTab === 'diagnose'" mode="diagnose" />
 
-    <!-- Tab 2: Playback Events -->
+    <!-- Tab 2: Media Library Health Audit -->
+    <LibraryHealthTab v-else-if="activeTab === 'health'" />
+
+    <!-- Tab 3: Playback Events -->
     <template v-else-if="activeTab === 'playback'">
       <section class="card card-compact">
         <div class="toolbar">

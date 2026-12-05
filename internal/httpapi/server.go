@@ -19,6 +19,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/local/115-direct/internal/backup"
 	"github.com/local/115-direct/internal/jellyfin"
 	"github.com/local/115-direct/internal/netproxy"
 	"github.com/local/115-direct/internal/organize"
@@ -46,6 +47,7 @@ type Server struct {
 	Sync              *syncer.Service
 	Upload            *uploader.Service
 	Scheduler         *scheduler.Scheduler
+	Backup            *backup.Manager
 	CMS               *jellyfin.CMSRuntime
 	CMSListen         string
 	GatewayListen     string
@@ -165,6 +167,12 @@ func (s *Server) Handler() http.Handler {
 		api.Post("/api/v1/subscriptions/check-all", s.checkAllSubscriptions)
 		api.Get("/api/v1/scheduler/jobs", s.listScheduledJobs)
 		api.Post("/api/v1/scheduler/jobs/{id}/run", s.runScheduledJob)
+		api.Get("/api/v1/offline/tasks", s.listOfflineTasks)
+		api.Post("/api/v1/offline/tasks", s.addOfflineTasks)
+		api.Delete("/api/v1/offline/tasks", s.deleteOfflineTasks)
+		api.Post("/api/v1/offline/clear", s.clearOfflineTasks)
+		api.Get("/api/v1/library/health", s.libraryHealth)
+		api.Post("/api/v1/library/health/repair-strms", s.repairMissingSTRMs)
 
 		api.Group(func(admin chi.Router) {
 			admin.Use(s.Auth.RequireAdmin)
@@ -184,6 +192,12 @@ func (s *Server) Handler() http.Handler {
 			admin.Post("/api/v1/wecom/menu/sync", s.syncWecomMenu)
 			admin.Post("/api/v1/wecom/test-alert", s.wecomTestAlert)
 			admin.Put("/api/v1/scheduler/jobs/{id}", s.updateScheduledJob)
+			admin.Get("/api/v1/backup/snapshots", s.listSnapshots)
+			admin.Post("/api/v1/backup/snapshots", s.createSnapshot)
+			admin.Get("/api/v1/backup/snapshots/{name}/download", s.downloadSnapshot)
+			admin.Delete("/api/v1/backup/snapshots/{name}", s.deleteSnapshot)
+			admin.Get("/api/v1/backup/config-export", s.exportRuleConfig)
+			admin.Post("/api/v1/backup/config-import", s.importRuleConfig)
 			admin.Post("/api/v1/cms/check", s.cmsCheck)
 			admin.Post("/api/v1/cms/parse", s.cmsParse)
 			admin.Post("/api/v1/cms/preview", s.cmsPreview)

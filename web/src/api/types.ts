@@ -529,6 +529,88 @@ export interface IngestWebhookSettings {
   token: string
 }
 
+export interface OfflineTask {
+  info_hash: string
+  name: string
+  size: number
+  url: string
+  status: number
+  status_text: string
+  percent: number
+  peers: number
+  rate_download: number
+  left_time: number
+  file_id?: string
+  dir_id?: string
+  added_at?: string
+  updated_at?: string
+}
+
+export interface OfflineListResponse {
+  tasks: OfflineTask[]
+  total: number
+  count: number
+  page: number
+  page_count: number
+  quota: number
+  default_cid?: string
+}
+
+export interface MissingEpisodeGroup {
+  title: string
+  tmdb_id: number
+  season: number
+  have_count: number
+  max_episode: number
+  missing: number[]
+  folder_path?: string
+}
+
+export interface DeadSTRMEntry {
+  media_id: string
+  remote_id: string
+  name: string
+  strm_path: string
+  output_path?: string
+  reason: 'cloud_missing' | 'local_missing' | 'invalid_signature'
+  reason_text: string
+}
+
+export interface DuplicateGroup {
+  key: string
+  kind: string
+  tmdb_id: number
+  title: string
+  season?: number
+  episode?: number
+  items: Array<{
+    remote_id: string
+    output_path: string
+    quality?: MediaQuality
+    ingested_at?: string
+  }>
+}
+
+export interface LibraryHealthReport {
+  checked_at: string
+  total_media: number
+  total_links: number
+  total_shows: number
+  missing_episode_groups: number
+  dead_count: number
+  duplicate_groups: number
+  missing_episodes: MissingEpisodeGroup[]
+  dead_entries: DeadSTRMEntry[]
+  duplicates: DuplicateGroup[]
+}
+
+export interface BackupSnapshot {
+  name: string
+  size: number
+  created_at: string
+  trigger: 'manual' | 'scheduled'
+}
+
 export interface CMSSettings {
   enabled: boolean
   origins: string[]

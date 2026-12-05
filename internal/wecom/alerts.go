@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/tmdb"
 )
@@ -123,6 +124,7 @@ func (h *Handler) handleCommand(ctx context.Context, sender, raw string) bool {
 		h.reply(ctx, sender, strings.Join([]string{
 			"【115 Direct 企微指令】",
 			"• 发送 115 分享链接：自动转存并刮削整理",
+			"• 发送 magnet: / ed2k:// 链接：直接提交 115 离线下载到接收目录",
 			"• 检查更新 <分享链接>：立即核对新集并增量转存",
 			"• 回复 1~9 或「确认 1」：确认最新待匹配影片的 TMDB 候选",
 			"• /状态：查看 115 凭证、媒体库、追更与 302 运行概览",
@@ -141,6 +143,12 @@ func (h *Handler) handleCommand(ctx context.Context, sender, raw string) bool {
 		return true
 	}
 
+	// Magnet / ED2K offline download directly from WeCom!
+	if offlineLinks := pan115.ExtractOfflineLinks(text, false); len(offlineLinks) > 0 {
+		h.handleOfflineLinks(ctx, sender, offlineLinks)
+		return true
+	}
+
 	// Interactive TMDB candidate confirmation: "1" / "确认 1" / "确认 <jobID> 1"
 	var jobID string
 	var pick int
@@ -154,6 +162,25 @@ func (h *Handler) handleCommand(ctx context.Context, sender, raw string) bool {
 	}
 	h.handleConfirmCandidate(ctx, sender, jobID, pick)
 	return true
+}
+
+func (h *Handler) handleOfflineLinks(ctx context.Context, sender string, links []string) {
+	provider, ok := h.Pan.(pan115.OfflineProvider)
+	if !ok || provider == nil {
+		h.reply(ctx, sender, "当前 115 接口尚未就绪，暂不支持离线下载。")
+		return
+	}
+	targetCID := ""
+	if h.Jobs != nil {
+		targetCID = h.Jobs.Directories(ctx).InboxCID
+	}
+	if _, err := provider.AddOfflineTasks(ctx, links, targetCID); err != nil {
+		h.audit(ctx, "企业微信离线下载提交失败："+err.Error())
+		h.reply(ctx, sender, "115 离线下载提交失败："+err.Error())
+		return
+	}
+	h.audit(ctx, fmt.Sprintf("企业微信已提交 %d 条 115 离线下载任务 -> CID=%s", len(links), targetCID))
+	h.reply(ctx, sender, fmt.Sprintf("已提交 %d 条离线下载任务至 115 接收目录。秒离或下载完成后可点击「网盘整理」或等待定时整理自动入库。", len(links)))
 }
 
 func (h *Handler) handleConfirmCandidate(ctx context.Context, sender, jobID string, pick int) {

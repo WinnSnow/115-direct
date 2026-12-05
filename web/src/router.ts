@@ -1,10 +1,10 @@
 import { reactive } from 'vue'
 
 export type RouteSection = 'dashboard' | 'ingest' | 'library' | 'policies' | 'observability' | 'settings' | 'demo'
-export type IngestTab = 'transfers' | 'subscriptions' | 'uploads' | 'sync'
+export type IngestTab = 'transfers' | 'subscriptions' | 'offline' | 'uploads' | 'sync'
 export type LibraryTab = 'records' | 'files' | 'attention'
 export type PoliciesTab = 'version' | 'templates' | 'classification' | 'scheduler'
-export type ObservabilityTab = 'diagnose' | 'playback' | 'logs'
+export type ObservabilityTab = 'diagnose' | 'health' | 'playback' | 'logs'
 export type SettingsTab = 'pan' | 'jellyfin' | 'tmdb' | 'wecom' | 'system' | 'users'
 
 export interface RouteState {
@@ -15,10 +15,10 @@ export interface RouteState {
 
 const VALID_TABS: Record<RouteSection, string[]> = {
   dashboard: [''],
-  ingest: ['transfers', 'subscriptions', 'uploads', 'sync'],
+  ingest: ['transfers', 'subscriptions', 'offline', 'uploads', 'sync'],
   library: ['records', 'files', 'attention'],
   policies: ['version', 'templates', 'classification', 'scheduler'],
-  observability: ['diagnose', 'playback', 'logs'],
+  observability: ['diagnose', 'health', 'playback', 'logs'],
   settings: ['pan', 'jellyfin', 'tmdb', 'wecom', 'system', 'users'],
   demo: ['frost', 'obsidian', 'linear'],
 }

@@ -512,6 +512,7 @@ onMounted(() => {
 
       <div class="cmd-tips">
         <strong>企微对话框内置指令速查：</strong>
+        <span><code class="mono">magnet:/ed2k://</code> 直接提交 115 离线下载</span>
         <span><code class="mono">/状态</code> 查 115 凭证、媒体库与 302 概览</span>
         <span><code class="mono">/追更</code> 查分享追更订阅状态</span>
         <span><code class="mono">1</code>~<code class="mono">5</code> 或 <code class="mono">确认 1</code> 直接确认最新待匹配影片的 TMDB 候选</span>

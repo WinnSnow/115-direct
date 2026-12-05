@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  Archive,
   Cloud,
   Film,
   GitMerge,
@@ -12,6 +13,7 @@ import { computed, ref } from 'vue'
 import { navigateTo, route, type SettingsTab } from '../router'
 import { isAdmin } from '../stores/app'
 import SettingsAdvancedTab from './settings/SettingsAdvancedTab.vue'
+import SettingsBackupTab from './settings/SettingsBackupTab.vue'
 import SettingsCMSTab from './settings/SettingsCMSTab.vue'
 import SettingsDirectoriesTab from './settings/SettingsDirectoriesTab.vue'
 import SettingsJellyfinTab from './settings/SettingsJellyfinTab.vue'
@@ -32,7 +34,7 @@ const navItems: SettingsNavItem[] = [
   { id: 'jellyfin', label: 'Jellyfin 与 302', hint: '媒体服务器与 302 参数' },
   { id: 'tmdb', label: 'TMDB 与缓存', hint: '识别凭据、配额与缓存清理' },
   { id: 'wecom', label: '企业微信与告警', hint: '安全回调、菜单与告警推送' },
-  { id: 'system', label: '网络与系统', hint: '代理分流、日志留存与 CMS 迁移' },
+  { id: 'system', label: '网络与系统', hint: '代理、日志、备份与 CMS 迁移' },
   { id: 'users', label: '用户与权限', hint: 'RBAC 角色管理', adminOnly: true },
 ]
 
@@ -43,7 +45,7 @@ const activeTab = computed<SettingsTab>(() => {
   return valid.includes(route.sub as SettingsTab) ? (route.sub as SettingsTab) : 'pan'
 })
 
-const systemSub = ref<'network' | 'cms'>('network')
+const systemSub = ref<'network' | 'backup' | 'cms'>('network')
 
 function iconFor(id: SettingsTab) {
   const map = {
@@ -104,17 +106,21 @@ function iconFor(id: SettingsTab) {
         <!-- 4. WeCom & Alerts -->
         <SettingsWeComTab v-else-if="activeTab === 'wecom'" />
 
-        <!-- 5. Network, Logging & CMS Migration -->
+        <!-- 5. Network, Backup, Logging & CMS Migration -->
         <div v-else-if="activeTab === 'system'" class="settings-group-stack">
           <div class="pill-row">
             <button type="button" class="pill" :class="{ active: systemSub === 'network' }" @click="systemSub = 'network'">
               <Globe :size="13" /> 出站代理与日志留存
+            </button>
+            <button type="button" class="pill" :class="{ active: systemSub === 'backup' }" @click="systemSub = 'backup'">
+              <Archive :size="13" /> 数据备份与快照
             </button>
             <button type="button" class="pill" :class="{ active: systemSub === 'cms' }" @click="systemSub = 'cms'">
               <GitMerge :size="13" /> CMS 兼容与无损迁移
             </button>
           </div>
           <SettingsAdvancedTab v-if="systemSub === 'network'" />
+          <SettingsBackupTab v-else-if="systemSub === 'backup'" />
           <SettingsCMSTab v-else />
         </div>
 

@@ -49,6 +49,7 @@ type Config struct {
 
 type Handler struct {
 	Store          *store.Store
+	Pan            pan115.Provider
 	Jobs           *organize.Service
 	Sync           *syncer.Service
 	Config         func(context.Context) (Config, error)

@@ -1,6 +1,7 @@
 import { apiRequest, rawFetch } from './client'
 import type {
   AuditLog,
+  BackupSnapshot,
   ClassificationConfig,
   CMSRecord,
   CMSScanItem,
@@ -16,9 +17,11 @@ import type {
   IngestWebhookSettings,
   JellyfinSettings,
   JobPreviewResponse,
+  LibraryHealthReport,
   LocalFileEntry,
   LoggingSettings,
   ManagedUser,
+  OfflineListResponse,
   OpenDeviceCodeResponse,
   OpenOAuthStatus,
   OrganizationOptions,
@@ -341,4 +344,45 @@ export const schedulerApi = {
     apiRequest<{ item: ScheduledJob }>(`/api/v1/scheduler/jobs/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
   run: (id: string) =>
     apiRequest<{ item: ScheduledJob }>(`/api/v1/scheduler/jobs/${encodeURIComponent(id)}/run`, { method: 'POST', body: '{}' }),
+}
+
+export const offlineApi = {
+  list: (page = 1) => apiRequest<OfflineListResponse>(`/api/v1/offline/tasks${qs({ page })}`),
+  add: (payload: { text?: string; urls?: string[]; target_cid?: string }) =>
+    apiRequest<{ ok: boolean; submitted: number; hashes: string[]; target_cid: string }>('/api/v1/offline/tasks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  delete: (hashes: string[], delete_files = false) =>
+    apiRequest<{ ok: boolean }>('/api/v1/offline/tasks', {
+      method: 'DELETE',
+      body: JSON.stringify({ hashes, delete_files }),
+    }),
+  clear: (scope: 'completed' | 'failed' | 'all') =>
+    apiRequest<{ ok: boolean }>('/api/v1/offline/clear', {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
+    }),
+}
+
+export const healthApi = {
+  audit: () => apiRequest<LibraryHealthReport>('/api/v1/library/health'),
+  repairSTRMs: () =>
+    apiRequest<{ created?: number; moved?: number; skipped?: number }>('/api/v1/library/health/repair-strms', {
+      method: 'POST',
+      body: '{}',
+    }),
+}
+
+export const backupApi = {
+  list: () => apiRequest<{ items: BackupSnapshot[]; keep_max: number }>('/api/v1/backup/snapshots'),
+  create: () => apiRequest<{ item: BackupSnapshot }>('/api/v1/backup/snapshots', { method: 'POST', body: '{}' }),
+  downloadURL: (name: string) => `/api/v1/backup/snapshots/${encodeURIComponent(name)}/download`,
+  delete: (name: string) => apiRequest<{ ok: boolean }>(`/api/v1/backup/snapshots/${encodeURIComponent(name)}`, { method: 'DELETE', body: '{}' }),
+  exportRulesURL: () => '/api/v1/backup/config-export',
+  importRules: (bundle: unknown) =>
+    apiRequest<{ ok: boolean; applied: string[] }>('/api/v1/backup/config-import', {
+      method: 'POST',
+      body: JSON.stringify(bundle),
+    }),
 }
