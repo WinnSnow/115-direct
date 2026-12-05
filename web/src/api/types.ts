@@ -357,18 +357,19 @@ export interface FilePreviewResponse {
 
 export interface PlaybackDiagnoseResult {
   media_id?: string
-  remote_id?: string
   name?: string
+  container?: string
+  client?: string
   stage?: string
-  ok?: boolean
-  error?: string
-  cache_status?: string
-  attempts?: number
+  redirect_ready?: boolean
   cdn_host?: string
-  cdn_status?: number
-  range_supported?: boolean
-  client_playback_verified?: boolean
+  cache?: string
+  attempts?: number
+  probe_status?: number
   elapsed_ms?: number
+  error?: string
+  client_playback_verified?: boolean
+  events?: PlaybackEvent[]
   [key: string]: unknown
 }
 

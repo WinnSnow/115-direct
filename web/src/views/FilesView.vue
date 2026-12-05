@@ -104,21 +104,29 @@ const locationLabel = computed(() => {
   if (view.value === 'pan') {
     const label =
       panCID.value === '0'
-        ? '115网盘根目录'
+        ? '115 网盘根目录'
         : panCID.value === dirs.inbox_cid
-          ? '115接收目录'
+          ? '115 接收目录'
           : panCID.value === dirs.library_cid
-            ? '115分类目录'
-            : panCrumbs.value[panCrumbs.value.length - 1]?.name || '115目录'
+            ? '115 分类目录'
+            : panCrumbs.value[panCrumbs.value.length - 1]?.name || '115 目录'
     return `${label} · CID: ${panCID.value}`
   }
-  const base = view.value === 'pending' ? `本地 · 待整理STRM (${dirs.pending_path})` : `本地 · 刮削成品 (${dirs.strm_path})`
-  return localPath.value ? `${base} / ${localPath.value}` : base
+  const base = view.value === 'pending' ? dirs.pending_path : dirs.strm_path
+  return localPath.value ? `${base}/${localPath.value}` : base
 })
 
 const isSelectedSTRM = computed(() =>
   Boolean(selected.value && !selected.value.directory && selected.value.name.toLowerCase().endsWith('.strm') && view.value !== 'pan'),
 )
+
+const diagReady = computed(() => Boolean(diagResult.value?.redirect_ready))
+
+function cacheLabel(c?: string): string {
+  if (!c) return '-'
+  const map: Record<string, string> = { hit: '命中缓存', fresh: '实时签发', miss: '实时签发', refreshed: '已刷新' }
+  return map[c] || c
+}
 
 function toRelativeSTRMPath(fullPath: string): string {
   const root = (dirs.strm_path || '').replace(/\/+$/, '')
@@ -314,18 +322,23 @@ function startOp(action: FileOpAction, entry?: DisplayEntry) {
 async function runDiagnose() {
   const target = diagPath.value.trim()
   if (!target) {
-    pushToast('请先选择成品 STRM 文件或在下方选择近期 STRM', 'warn')
+    pushToast('请先选择成品 STRM 文件或在右侧选择近期 STRM', 'warn')
     return
   }
   diagBusy.value = true
   diagResult.value = null
   diagError.value = ''
+  const started = performance.now()
   try {
-    diagResult.value = await playbackApi.diagnose({
+    const res = await playbackApi.diagnose({
       path: target,
       user_agent: diagUA.value.trim() || undefined,
       check_link: diagCheckCDN.value,
     })
+    if (res.elapsed_ms === undefined) {
+      res.elapsed_ms = Math.round(performance.now() - started)
+    }
+    diagResult.value = res
   } catch (err) {
     diagError.value = err instanceof Error ? err.message : String(err)
   } finally {
@@ -359,7 +372,6 @@ async function triggerOrganizeItem(entry: DisplayEntry) {
     }
     return
   }
-  // Single STRM file: resolve remote_id via /api/v1/media to open fine-grained manual organize modal
   try {
     const ledger = await organizeApi.mediaLinks()
     const rootPrefix = (view.value === 'pending' ? dirs.pending_path : dirs.strm_path).replace(/\/+$/, '')
@@ -396,83 +408,71 @@ onMounted(async () => {
       <div class="page-header-copy">
         <span class="page-kicker">STORAGE &amp; PLAYBACK DIAGNOSTICS</span>
         <h1 class="page-title">目录管理与播放诊断</h1>
-        <p class="page-subtitle">单击文件夹直接进入，悬停行尾显示整理/重命名/移动/复制/删除操作；右侧随时可执行单文件 302 播放诊断。</p>
+        <p class="page-subtitle">单击文件夹直接进入，鼠标悬停行尾弹出操作菜单；右侧常驻单文件 302 播放直链诊断。</p>
       </div>
       <div class="tab-bar" role="tablist">
-        <button type="button" role="tab" class="tab-btn" :class="{ active: view === 'pan' }" @click="switchView('pan')">
-          <Cloud :size="14" /> 115 网盘
+        <button type="button" role="tab" class="tab-btn" :class="{ active: view === 'output' }" @click="switchView('output')">
+          <HardDrive :size="14" /> 本地 · 刮削成品
         </button>
         <button type="button" role="tab" class="tab-btn" :class="{ active: view === 'pending' }" @click="switchView('pending')">
           <Inbox :size="14" /> 本地 · 待整理 STRM
         </button>
-        <button type="button" role="tab" class="tab-btn" :class="{ active: view === 'output' }" @click="switchView('output')">
-          <HardDrive :size="14" /> 本地 · 刮削成品
+        <button type="button" role="tab" class="tab-btn" :class="{ active: view === 'pan' }" @click="switchView('pan')">
+          <Cloud :size="14" /> 115 网盘
         </button>
       </div>
     </div>
 
+    <!-- Clean 2-Column Layout: Spacious File Explorer + Right 302 Diagnostics Workbench -->
     <div class="files-layout">
-      <!-- Left Bookmarks & Location Sidebar -->
-      <aside class="card card-compact files-aside">
-        <span class="page-kicker">QUICK ROOTS</span>
-        <template v-if="view === 'pan'">
-          <button type="button" class="root-btn" :class="{ active: panCID === '0' }" @click="jumpPanRoot('0', '115 网盘根目录')">
-            <Cloud :size="15" /> 网盘根目录 (CID 0)
-          </button>
-          <button
-            type="button"
-            class="root-btn"
-            :class="{ active: Boolean(dirs.inbox_cid) && panCID === dirs.inbox_cid }"
-            :disabled="!dirs.inbox_cid"
-            @click="jumpPanRoot(dirs.inbox_cid, '115 接收目录')"
-          >
-            <Inbox :size="15" /> 接收目录
-          </button>
-          <button
-            type="button"
-            class="root-btn"
-            :class="{ active: Boolean(dirs.library_cid) && panCID === dirs.library_cid }"
-            :disabled="!dirs.library_cid"
-            @click="jumpPanRoot(dirs.library_cid, '115 分类目录')"
-          >
-            <Library :size="15" /> 分类整理目录
-          </button>
-          <p class="field-help" style="margin-top: 8px">
-            安全边界：仅 115 分类目录内支持重命名、移动、复制与关联删除；根目录与接收目录为只读浏览（可新建目录）。
-          </p>
-        </template>
-        <template v-else>
-          <button type="button" class="root-btn" :class="{ active: view === 'pending' && !localPath }" @click="switchView('pending')">
-            <Inbox :size="15" /> 待整理 STRM 根目录
-          </button>
-          <button type="button" class="root-btn" :class="{ active: view === 'output' && !localPath }" @click="switchView('output')">
-            <HardDrive :size="15" /> 刮削成品根目录
-          </button>
-          <p class="field-help" style="margin-top: 8px">
-            单击文件夹直接进入；悬停任意行显示操作菜单；点击 <code class="mono">.strm</code> 文件即可在右侧读取内容并执行 302 播放诊断。
-          </p>
-        </template>
-      </aside>
-
-      <!-- Center File Browser -->
+      <!-- Left / Main File Explorer -->
       <section class="card card-compact files-main">
+        <!-- Quick Pan Root Pills (only in 115 view) + Search & Actions -->
         <div class="toolbar">
-          <div class="location-pill mono" aria-label="当前存储位置">{{ locationLabel }}</div>
+          <div class="left-tools">
+            <template v-if="view === 'pan'">
+              <div class="pill-row">
+                <button type="button" class="pill" :class="{ active: panCID === '0' }" @click="jumpPanRoot('0', '115 网盘根目录')">
+                  <Cloud :size="12" /> 根目录
+                </button>
+                <button
+                  type="button"
+                  class="pill"
+                  :class="{ active: Boolean(dirs.inbox_cid) && panCID === dirs.inbox_cid }"
+                  :disabled="!dirs.inbox_cid"
+                  @click="jumpPanRoot(dirs.inbox_cid, '115 接收目录')"
+                >
+                  <Inbox :size="12" /> 接收目录
+                </button>
+                <button
+                  type="button"
+                  class="pill"
+                  :class="{ active: Boolean(dirs.library_cid) && panCID === dirs.library_cid }"
+                  :disabled="!dirs.library_cid"
+                  @click="jumpPanRoot(dirs.library_cid, '115 分类目录')"
+                >
+                  <Library :size="12" /> 分类目录
+                </button>
+              </div>
+            </template>
+            <div v-else class="location-pill mono" :title="locationLabel">{{ locationLabel }}</div>
+          </div>
+
           <div class="page-actions">
-            <label class="search-box" style="max-width: 220px">
+            <label class="search-box" style="max-width: 210px">
               <Search :size="13" />
               <input v-model="filterText" class="input" placeholder="筛选当前目录…" />
             </label>
             <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="startOp('mkdir')">
               <FolderPlus :size="13" /> 新建目录
             </button>
-            <button type="button" class="btn btn-sm" :disabled="loading" @click="loadEntries">
-              <RefreshCw :size="13" :class="{ spin: loading }" />
+            <button type="button" class="btn btn-sm btn-icon" title="刷新目录" :disabled="loading" @click="loadEntries">
+              <RefreshCw :size="14" :class="{ spin: loading }" />
             </button>
           </div>
         </div>
 
-        <!-- Breadcrumb -->
+        <!-- Breadcrumb Bar -->
         <div class="crumb-bar">
           <button type="button" class="btn btn-ghost btn-sm" :disabled="!canGoUp" @click="goUp">
             <ArrowLeft :size="13" /> 上一级
@@ -485,16 +485,17 @@ onMounted(async () => {
           </template>
           <template v-else>
             <button type="button" class="crumb-btn" @click="jumpLocalCrumb('')">
-              {{ view === 'pending' ? '待整理根目录' : '成品根目录' }}
+              {{ view === 'pending' ? '待整理根目录' : '刮削成品根目录' }}
             </button>
             <template v-for="c in localBreadcrumbs" :key="c.path">
               <ChevronRight :size="12" style="color: var(--text-muted)" />
               <button type="button" class="crumb-btn" @click="jumpLocalCrumb(c.path)">{{ c.name }}</button>
             </template>
           </template>
+          <span class="crumb-count num">共 {{ filteredEntries.length }} 项</span>
         </div>
 
-        <!-- Batch Action Strip (only when checkboxes are ticked) -->
+        <!-- Batch Action Strip (only shown when checkboxes are ticked) -->
         <div v-if="checkedPaths.length > 0" class="selection-bar">
           <span>已勾选 <strong>{{ checkedPaths.length }}</strong> 项</span>
           <div class="page-actions">
@@ -514,116 +515,112 @@ onMounted(async () => {
           </div>
         </div>
 
-        <!-- Entries List -->
-        <div class="table-wrap" style="margin-top: 10px">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th style="width: 34px"></th>
-                <th>名称</th>
-                <th style="width: 90px">大小</th>
-                <th style="width: 136px">更新时间</th>
-                <th class="actions-col-head">快捷操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="item in filteredEntries"
-                :key="item.path || item.name"
-                class="entry-row"
-                :class="{ 'row-active': selected?.path === item.path, 'is-dir': item.directory }"
-                @click="onRowClick(item)"
-              >
-                <td @click.stop>
-                  <input
-                    type="checkbox"
-                    :checked="checkedPaths.includes(item.path)"
-                    :aria-label="`选择 ${item.name}`"
-                    @change="toggleCheck(item.path)"
-                  />
-                </td>
-                <td>
-                  <div class="file-name-cell">
-                    <Folder v-if="item.directory" :size="16" style="color: var(--accent); flex-shrink: 0" />
-                    <FileCode v-else-if="item.name.toLowerCase().endsWith('.strm')" :size="16" style="color: var(--status-info); flex-shrink: 0" />
-                    <File v-else :size="16" style="color: var(--text-muted); flex-shrink: 0" />
-                    <span class="file-name-text">{{ item.name }}</span>
-                    <span v-if="item.symlink" class="chip">软链</span>
-                  </div>
-                </td>
-                <td class="num">{{ item.directory ? '-' : formatBytes(item.size) }}</td>
-                <td class="num">{{ item.updated }}</td>
-                <td class="row-actions-cell" @click.stop>
-                  <div class="hover-actions">
-                    <button
-                      v-if="view === 'output' && !item.directory && item.name.toLowerCase().endsWith('.strm')"
-                      type="button"
-                      class="row-act primary"
-                      title="执行 302 播放诊断"
-                      @click="diagnoseEntryNow(item)"
-                    >
-                      <Play :size="12" /> 诊断
-                    </button>
-                    <button
-                      v-if="view !== 'pan'"
-                      type="button"
-                      class="row-act accent"
-                      title="整理 / 纠错"
-                      :disabled="!canWrite"
-                      @click="triggerOrganizeItem(item)"
-                    >
-                      <WandSparkles :size="12" /> 整理/纠错
-                    </button>
-                    <button
-                      type="button"
-                      class="row-act"
-                      title="重命名"
-                      :disabled="!canWrite"
-                      @click="startOp('rename', item)"
-                    >
-                      <Pencil :size="12" /> 重命名
-                    </button>
-                    <button
-                      type="button"
-                      class="row-act"
-                      title="移动"
-                      :disabled="!canWrite"
-                      @click="startOp('move', item)"
-                    >
-                      <FolderInput :size="12" /> 移动
-                    </button>
-                    <button
-                      type="button"
-                      class="row-act"
-                      title="复制"
-                      :disabled="!canWrite"
-                      @click="startOp('copy', item)"
-                    >
-                      <Copy :size="12" /> 复制
-                    </button>
-                    <button
-                      type="button"
-                      class="row-act danger"
-                      title="删除"
-                      :disabled="!canWrite"
-                      @click="startOp('delete', item)"
-                    >
-                      <Trash2 :size="12" /> 删除
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-          <div v-if="!filteredEntries.length && !loading" class="empty-state">
+        <!-- Clean Flex File List (Hover-overlaid right actions -> ZERO squeezing or overflow!) -->
+        <div class="file-list-box">
+          <div class="file-list-head">
+            <span class="col-chk"></span>
+            <span class="col-name">名称（单击文件夹直接进入）</span>
+            <span class="col-size">大小</span>
+            <span class="col-time">更新时间</span>
+          </div>
+
+          <div v-if="filteredEntries.length" class="file-list-body">
+            <div
+              v-for="item in filteredEntries"
+              :key="item.path || item.name"
+              class="file-row"
+              :class="{ 'row-active': selected?.path === item.path, 'is-dir': item.directory }"
+              @click="onRowClick(item)"
+            >
+              <div class="col-chk" @click.stop>
+                <input
+                  type="checkbox"
+                  :checked="checkedPaths.includes(item.path)"
+                  :aria-label="`选择 ${item.name}`"
+                  @change="toggleCheck(item.path)"
+                />
+              </div>
+
+              <div class="col-name">
+                <Folder v-if="item.directory" :size="17" class="ic-dir" />
+                <FileCode v-else-if="item.name.toLowerCase().endsWith('.strm')" :size="17" class="ic-strm" />
+                <File v-else :size="16" class="ic-file" />
+                <span class="file-name-text" :title="item.name">{{ item.name }}</span>
+                <span v-if="item.symlink" class="chip">软链</span>
+              </div>
+
+              <div class="col-size num">{{ item.directory ? '-' : formatBytes(item.size) }}</div>
+              <div class="col-time num">{{ item.updated }}</div>
+
+              <!-- Hover-revealed floating action bar cleanly overlaid on right edge -->
+              <div class="row-hover-bar" @click.stop>
+                <button
+                  v-if="view === 'output' && !item.directory && item.name.toLowerCase().endsWith('.strm')"
+                  type="button"
+                  class="row-act primary"
+                  title="执行 302 播放诊断"
+                  @click="diagnoseEntryNow(item)"
+                >
+                  <Play :size="12" /> 诊断
+                </button>
+                <button
+                  v-if="view !== 'pan'"
+                  type="button"
+                  class="row-act accent"
+                  title="整理 / 纠错"
+                  :disabled="!canWrite"
+                  @click="triggerOrganizeItem(item)"
+                >
+                  <WandSparkles :size="12" /> 整理/纠错
+                </button>
+                <button
+                  type="button"
+                  class="row-act"
+                  title="重命名"
+                  :disabled="!canWrite"
+                  @click="startOp('rename', item)"
+                >
+                  <Pencil :size="12" /> 重命名
+                </button>
+                <button
+                  type="button"
+                  class="row-act"
+                  title="移动"
+                  :disabled="!canWrite"
+                  @click="startOp('move', item)"
+                >
+                  <FolderInput :size="12" /> 移动
+                </button>
+                <button
+                  type="button"
+                  class="row-act"
+                  title="复制"
+                  :disabled="!canWrite"
+                  @click="startOp('copy', item)"
+                >
+                  <Copy :size="12" /> 复制
+                </button>
+                <button
+                  type="button"
+                  class="row-act danger"
+                  title="删除"
+                  :disabled="!canWrite"
+                  @click="startOp('delete', item)"
+                >
+                  <Trash2 :size="12" /> 删除
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div v-else-if="!loading" class="empty-state">
             <strong>当前目录为空或暂不可访问</strong>
           </div>
         </div>
       </section>
 
-      <!-- Right Always-Visible Playback Diagnostics & Inspector -->
+      <!-- Right Always-Visible 302 Playback Diagnostics & Inspector -->
       <aside class="card card-compact files-inspector">
-        <!-- Always-Visible 302 Direct Playback Diagnostics Workbench -->
         <div class="diag-workbench">
           <div class="diag-head">
             <div>
@@ -646,7 +643,7 @@ onMounted(async () => {
           </div>
 
           <p class="field-help">
-            点击左侧任意成品 <code class="mono">.strm</code>，或从下方选择近期 STRM 文件，即可一键验证签名、115 取链与 CDN Range 支持。
+            点击左侧任意成品 <code class="mono">.strm</code>，或从下方选择近期 STRM 文件，即可验证签名、115 取链与 CDN Range 206 支持。
           </p>
 
           <div v-if="directProbeInfo" class="callout ok" style="padding: 9px 11px; font-size: 12px">
@@ -694,7 +691,7 @@ onMounted(async () => {
 
           <label class="check-label">
             <input v-model="diagCheckCDN" type="checkbox" />
-            同时检查 CDN 连通性（发送 Range: bytes=0-0 轻量探测）
+            同时检查 CDN 连通性（Range: bytes=0-0 轻量探测）
           </label>
 
           <div class="page-actions">
@@ -710,25 +707,26 @@ onMounted(async () => {
 
           <div v-if="diagError" class="callout danger">{{ diagError }}</div>
 
-          <div v-if="diagResult" class="diag-card">
+          <div v-if="diagResult" class="diag-card" :class="diagReady ? 'ok' : 'fail'">
             <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
               <strong>诊断结果</strong>
               <StatusBadge
-                :status="diagResult.ok ? 'completed' : 'failed'"
-                :label="diagResult.ok ? '302 链路可用' : `失败阶段: ${diagResult.stage || 'unknown'}`"
+                :status="diagReady ? 'completed' : 'failed'"
+                :label="diagReady ? '302 链路可用' : `失败阶段: ${diagResult.stage || 'unknown'}`"
               />
             </div>
             <div v-if="diagResult.error" class="field-help" style="color: var(--status-danger)">{{ diagResult.error }}</div>
             <dl class="diag-kv">
+              <div v-if="diagResult.name"><dt>影片文件</dt><dd>{{ diagResult.name }}</dd></div>
               <div v-if="diagResult.media_id"><dt>媒体 ID</dt><dd class="mono">{{ diagResult.media_id }}</dd></div>
-              <div v-if="diagResult.cache_status"><dt>缓存状态</dt><dd>{{ diagResult.cache_status }}</dd></div>
+              <div v-if="diagResult.client"><dt>客户端标识</dt><dd>{{ diagResult.client }}</dd></div>
+              <div v-if="diagResult.cache"><dt>直链缓存</dt><dd>{{ cacheLabel(diagResult.cache) }}</dd></div>
               <div v-if="diagResult.attempts !== undefined"><dt>取链次数</dt><dd class="num">{{ diagResult.attempts }}</dd></div>
               <div v-if="diagResult.cdn_host"><dt>CDN 主机</dt><dd class="mono">{{ diagResult.cdn_host }}</dd></div>
-              <div v-if="diagResult.cdn_status"><dt>CDN HTTP</dt><dd class="num">{{ diagResult.cdn_status }}</dd></div>
-              <div v-if="diagResult.range_supported !== undefined"><dt>Range 拖拽</dt><dd>{{ diagResult.range_supported ? '支持 (206)' : '未确认' }}</dd></div>
-              <div v-if="diagResult.elapsed_ms !== undefined"><dt>总耗时</dt><dd class="num">{{ diagResult.elapsed_ms }} ms</dd></div>
+              <div v-if="diagResult.probe_status"><dt>CDN Range</dt><dd class="num">HTTP {{ diagResult.probe_status }}{{ diagResult.probe_status === 206 ? ' (支持拖拽)' : '' }}</dd></div>
+              <div v-if="diagResult.elapsed_ms !== undefined"><dt>诊断耗时</dt><dd class="num">{{ diagResult.elapsed_ms }} ms</dd></div>
             </dl>
-            <small class="field-help">注：CDN 探测由服务端出口发起，不能替代真实播放器硬件解码验收。</small>
+            <small class="field-help">注：CDN 探测由服务端出口发起，实际解码播放仍以客户端为准。</small>
           </div>
         </div>
 
@@ -759,53 +757,40 @@ onMounted(async () => {
 <style scoped>
 .files-layout {
   display: grid;
-  grid-template-columns: 210px minmax(0, 1fr) 360px;
-  gap: 14px;
+  grid-template-columns: minmax(0, 1fr) 368px;
+  gap: 16px;
   align-items: start;
 }
 
-.files-aside,
+.files-main {
+  min-width: 0;
+}
+
 .files-inspector {
+  position: sticky;
+  top: calc(var(--topbar-height) + 28px);
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
-.root-btn {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 9px 11px;
-  border: 0;
-  border-radius: 11px;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 13px;
-  font-weight: 600;
-  text-align: left;
-  transition: background 0.14s ease, color 0.14s ease;
-}
-
-.root-btn:hover:not(:disabled) {
-  background: var(--bg-elevated);
-  color: var(--text-primary);
-}
-
-.root-btn.active {
-  background: var(--accent-grad);
-  color: #ffffff;
-  box-shadow: 0 6px 16px rgba(37, 99, 235, 0.22);
+.left-tools {
+  min-width: 0;
+  flex: 1;
 }
 
 .location-pill {
+  display: inline-block;
+  max-width: 100%;
   padding: 5px 10px;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-inset);
   font-size: 12px;
   color: var(--text-secondary);
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .crumb-bar {
@@ -822,14 +807,20 @@ onMounted(async () => {
   border: 0;
   background: transparent;
   color: var(--accent);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
-  padding: 2px 5px;
+  padding: 2px 6px;
   border-radius: 6px;
 }
 
 .crumb-btn:hover {
   background: var(--accent-soft);
+}
+
+.crumb-count {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .selection-bar {
@@ -846,50 +837,125 @@ onMounted(async () => {
   font-size: 13px;
 }
 
-.entry-row {
-  cursor: pointer;
+/* Clean Flex File List */
+.file-list-box {
+  margin-top: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  overflow: hidden;
 }
 
-.file-name-cell {
+.file-list-head {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) 84px 140px;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--bg-inset);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-secondary);
+}
+
+.file-list-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.file-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) 84px 140px;
+  align-items: center;
+  gap: 10px;
+  min-height: 46px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.file-row:last-child {
+  border-bottom: 0;
+}
+
+.file-row:hover {
+  background: var(--bg-surface);
+}
+
+.file-row.row-active {
+  background: var(--accent-soft);
+}
+
+.col-chk {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: center;
+}
+
+.col-name {
+  display: flex;
+  align-items: center;
+  gap: 9px;
   min-width: 0;
 }
 
+.ic-dir { color: var(--accent); flex-shrink: 0; }
+.ic-strm { color: var(--status-info); flex-shrink: 0; }
+.ic-file { color: var(--text-muted); flex-shrink: 0; }
+
 .file-name-text {
-  overflow-wrap: anywhere;
+  font-size: 13.5px;
   font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.entry-row.is-dir:hover .file-name-text {
+.file-row.is-dir:hover .file-name-text {
   color: var(--accent);
 }
 
-.actions-col-head {
-  text-align: right;
-  width: 1%;
-  white-space: nowrap;
-}
-
-.row-actions-cell {
+.col-size,
+.col-time {
+  font-size: 12px;
+  color: var(--text-muted);
   text-align: right;
   white-space: nowrap;
+  transition: opacity 0.12s ease;
 }
 
-.hover-actions {
+/* Hover-overlaid right-aligned action toolbar (zero layout shift!) */
+.row-hover-bar {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
   display: inline-flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
+  gap: 5px;
+  padding: 4px 6px;
+  border-radius: 10px;
+  background: var(--bg-surface-solid);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-sm);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.14s ease;
+  z-index: 3;
 }
 
-.entry-row:hover .hover-actions,
-.entry-row:focus-within .hover-actions,
-.entry-row.row-active .hover-actions {
+.file-row:hover .col-size,
+.file-row:hover .col-time,
+.file-row:focus-within .col-size,
+.file-row:focus-within .col-time {
+  opacity: 0;
+}
+
+.file-row:hover .row-hover-bar,
+.file-row:focus-within .row-hover-bar {
   opacity: 1;
   pointer-events: auto;
 }
@@ -898,13 +964,13 @@ onMounted(async () => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 26px;
-  padding: 0 8px;
+  height: 27px;
+  padding: 0 9px;
   border-radius: 7px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -937,7 +1003,7 @@ onMounted(async () => {
   color: var(--status-danger);
 }
 
-/* Always-Visible Diagnostics Workbench */
+/* Diagnostics Workbench */
 .diag-workbench {
   display: flex;
   flex-direction: column;
@@ -952,8 +1018,8 @@ onMounted(async () => {
 }
 
 .inspector-file-box {
-  margin-top: 8px;
-  padding-top: 14px;
+  margin-top: 6px;
+  padding-top: 12px;
   border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
@@ -1012,6 +1078,14 @@ onMounted(async () => {
   background: var(--bg-elevated);
 }
 
+.diag-card.ok {
+  border-color: rgba(16, 185, 129, 0.36);
+}
+
+.diag-card.fail {
+  border-color: rgba(239, 68, 68, 0.36);
+}
+
 .diag-kv {
   margin: 0;
   display: flex;
@@ -1028,6 +1102,7 @@ onMounted(async () => {
 
 .diag-kv dt {
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .diag-kv dd {
@@ -1036,30 +1111,42 @@ onMounted(async () => {
   overflow-wrap: anywhere;
 }
 
-@media (hover: none) {
-  .hover-actions {
-    opacity: 1;
-    pointer-events: auto;
-  }
-}
-
-@media (max-width: 1280px) {
-  .files-layout {
-    grid-template-columns: 196px minmax(0, 1fr);
-  }
-  .files-inspector {
-    grid-column: 1 / -1;
-  }
-}
-
-@media (max-width: 820px) {
+@media (max-width: 1120px) {
   .files-layout {
     grid-template-columns: 1fr;
   }
-  .hover-actions {
+  .files-inspector {
+    position: static;
+  }
+}
+
+@media (hover: none), (max-width: 768px) {
+  .file-list-head {
+    grid-template-columns: 32px minmax(0, 1fr);
+  }
+  .file-list-head .col-size,
+  .file-list-head .col-time {
+    display: none;
+  }
+  .file-row {
+    grid-template-columns: 32px minmax(0, 1fr);
+    row-gap: 6px;
+  }
+  .file-row .col-size,
+  .file-row .col-time {
+    display: none;
+  }
+  .row-hover-bar {
+    position: static;
+    transform: none;
+    grid-column: 2;
     opacity: 1;
     pointer-events: auto;
     flex-wrap: wrap;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+    padding: 0;
   }
 }
 </style>

@@ -862,13 +862,13 @@ onBeforeUnmount(() => window.clearInterval(pollTimer))
           <div v-else-if="diagModal.result" class="diag-grid mono">
             <div class="diag-cell">
               <span>诊断结果</span>
-              <strong :style="{ color: diagModal.result.ok ? 'var(--status-ok)' : 'var(--status-danger)' }">
-                {{ diagModal.result.ok ? '302 签名正常' : diagModal.result.error || '异常' }}
+              <strong :style="{ color: diagModal.result.redirect_ready ? 'var(--status-ok)' : 'var(--status-danger)' }">
+                {{ diagModal.result.redirect_ready ? '302 链路可用' : diagModal.result.error || `失败(${diagModal.result.stage || 'unknown'})` }}
               </strong>
             </div>
             <div class="diag-cell">
-              <span>耗时</span>
-              <strong>{{ diagModal.result.elapsed_ms ?? '-' }} ms</strong>
+              <span>耗时 / HTTP</span>
+              <strong>{{ diagModal.result.elapsed_ms ?? '-' }} ms{{ diagModal.result.probe_status ? ` · ${diagModal.result.probe_status}` : '' }}</strong>
             </div>
             <div class="diag-cell">
               <span>CDN 节点</span>
@@ -876,7 +876,7 @@ onBeforeUnmount(() => window.clearInterval(pollTimer))
             </div>
             <div class="diag-cell">
               <span>缓存状态</span>
-              <strong>{{ diagModal.result.cache_status || '-' }}</strong>
+              <strong>{{ diagModal.result.cache || '-' }}</strong>
             </div>
           </div>
         </div>

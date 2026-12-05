@@ -42,6 +42,7 @@ type Diagnostic struct {
 	Cache                  string          `json:"cache,omitempty"`
 	Attempts               int             `json:"attempts"`
 	ProbeStatus            int             `json:"probe_status,omitempty"`
+	ElapsedMs              int64           `json:"elapsed_ms"`
 	Error                  string          `json:"error,omitempty"`
 	ClientPlaybackVerified bool            `json:"client_playback_verified"`
 	Events                 []PlaybackEvent `json:"events"`
@@ -53,10 +54,12 @@ func (g *Gateway) MediaID(raw string) (string, bool) {
 }
 
 func (g *Gateway) Diagnose(ctx context.Context, id, ua string, check bool) Diagnostic {
+	started := time.Now()
 	d := Diagnostic{MediaID: id, Stage: "media_lookup", Events: g.PlaybackEvents(id)}
 	media, err := g.Store.GetMedia(ctx, id)
 	if err != nil {
 		d.Error = "媒体台账中未找到此文件"
+		d.ElapsedMs = time.Since(started).Milliseconds()
 		return d
 	}
 	d.Name, d.Container = media.Name, mediaExtension(media.Name)
@@ -76,6 +79,7 @@ func (g *Gateway) Diagnose(ctx context.Context, id, ua string, check bool) Diagn
 	if !check {
 		d.ProbeStatus = 0
 	}
+	d.ElapsedMs = time.Since(started).Milliseconds()
 	g.Store.Audit(ctx, "playback", fmt.Sprintf("单文件诊断 media=%s stage=%s cdn=%s status=%d", id, d.Stage, d.CDNHost, d.ProbeStatus))
 	return d
 }
