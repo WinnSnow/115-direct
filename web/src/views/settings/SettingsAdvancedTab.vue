@@ -3,19 +3,8 @@ import { Check, RefreshCw, ShieldAlert, Wifi } from 'lucide-vue-next'
 import { onMounted, reactive, ref } from 'vue'
 import { settingsApi } from '../../api/endpoints'
 import type { LoggingSettings, ProxySettings } from '../../api/types'
-import StatusBadge from '../../components/StatusBadge.vue'
+import { navigateTo } from '../../router'
 import { isAdmin, pushToast, reportError } from '../../stores/app'
-
-type ProbeService = 'tmdb' | 'images' | 'pan' | 'wecom' | 'jellyfin' | 'pan_direct'
-
-const probeServices: Array<{ id: ProbeService; label: string; desc: string }> = [
-  { id: 'tmdb', label: 'TMDB API', desc: '元数据识别接口' },
-  { id: 'images', label: 'TMDB 图片', desc: '海报与背景图 CDN' },
-  { id: 'pan', label: '115 网盘（走代理策略）', desc: '按代理配置路由' },
-  { id: 'pan_direct', label: '115 网盘（强制直连）', desc: '对比直连网络延迟' },
-  { id: 'wecom', label: '企业微信 API', desc: '消息推送与菜单同步' },
-  { id: 'jellyfin', label: 'Jellyfin / Emby', desc: '媒体服务器连接' },
-]
 
 const proxy = reactive<ProxySettings>({
   enabled: false,
@@ -45,23 +34,6 @@ const logMaxMB = ref(50)
 const loading = ref(false)
 const savingProxy = ref(false)
 const savingLog = ref(false)
-const testingAll = ref(false)
-const probeBusy = reactive<Record<ProbeService, boolean>>({
-  tmdb: false,
-  images: false,
-  pan: false,
-  wecom: false,
-  jellyfin: false,
-  pan_direct: false,
-})
-const probeResults = reactive<Record<ProbeService, { ok: boolean; status?: number; ms?: number; error?: string } | null>>({
-  tmdb: null,
-  images: null,
-  pan: null,
-  wecom: null,
-  jellyfin: null,
-  pan_direct: null,
-})
 
 async function load() {
   loading.value = true
@@ -123,28 +95,6 @@ async function saveProxy() {
     reportError(err, '保存网络代理配置失败')
   } finally {
     savingProxy.value = false
-  }
-}
-
-async function testOne(service: ProbeService) {
-  probeBusy[service] = true
-  try {
-    const res = await settingsApi.testProxy(service)
-    probeResults[service] = { ok: res.connected, status: res.status, ms: res.elapsed_ms }
-  } catch (err) {
-    probeResults[service] = { ok: false, error: err instanceof Error ? err.message : String(err) }
-  } finally {
-    probeBusy[service] = false
-  }
-}
-
-async function testAllServices() {
-  testingAll.value = true
-  try {
-    await Promise.allSettled(probeServices.map(s => testOne(s.id)))
-    pushToast('6 项网络服务连通性与延迟探测已完成', 'info')
-  } finally {
-    testingAll.value = false
   }
 }
 
@@ -299,55 +249,13 @@ onMounted(() => {
         />
       </div>
 
-      <div class="toolbar" style="margin-top: 16px; justify-content: flex-end">
+      <div class="toolbar" style="margin-top: 16px; justify-content: space-between; gap: 10px">
+        <button type="button" class="btn btn-sm" @click="navigateTo('files', 'diagnose')">
+          <Wifi :size="14" /> 保存后前往「链路诊断中心」测速 →
+        </button>
         <button type="button" class="btn btn-primary" :disabled="!isAdmin || savingProxy" @click="saveProxy">
           <Check :size="15" /> {{ savingProxy ? '保存中…' : '保存网络代理设置' }}
         </button>
-      </div>
-    </section>
-
-    <!-- 6-Service Connectivity Probe Bar -->
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h3 class="card-title">服务连通性与延迟实时探测</h3>
-          <p class="card-desc">一键验证已保存代理策略下 6 个核心上游服务的连通状态与往返耗时（请先保存代理设置再测）。</p>
-        </div>
-        <button type="button" class="btn btn-sm btn-primary" :disabled="!isAdmin || testingAll" @click="testAllServices">
-          <Wifi :size="14" /> {{ testingAll ? '探测中…' : '全部探测' }}
-        </button>
-      </div>
-
-      <div class="probe-grid">
-        <div v-for="svc in probeServices" :key="svc.id" class="probe-card">
-          <div class="probe-top">
-            <div>
-              <strong>{{ svc.label }}</strong>
-              <small>{{ svc.desc }}</small>
-            </div>
-            <button
-              type="button"
-              class="btn btn-sm"
-              :disabled="!isAdmin || probeBusy[svc.id]"
-              @click="testOne(svc.id)"
-            >
-              {{ probeBusy[svc.id] ? '探测中…' : '测试' }}
-            </button>
-          </div>
-          <div class="probe-res">
-            <template v-if="probeResults[svc.id]">
-              <StatusBadge
-                :tone="probeResults[svc.id]?.ok ? 'ok' : 'danger'"
-                :label="probeResults[svc.id]?.ok ? `HTTP ${probeResults[svc.id]?.status}` : '不可达'"
-              />
-              <span v-if="probeResults[svc.id]?.ms !== undefined" class="num mono">
-                {{ probeResults[svc.id]?.ms }} ms
-              </span>
-              <span v-else class="probe-err">{{ probeResults[svc.id]?.error }}</span>
-            </template>
-            <span v-else class="field-help">尚未探测</span>
-          </div>
-        </div>
       </div>
     </section>
 
@@ -448,63 +356,9 @@ onMounted(() => {
   cursor: pointer;
 }
 
-.probe-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.probe-card {
-  padding: 13px 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-inset);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.probe-top {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.probe-top strong {
-  display: block;
-  font-size: 13px;
-  color: var(--text-primary);
-}
-
-.probe-top small {
-  display: block;
-  font-size: 11px;
-  color: var(--text-muted);
-  margin-top: 2px;
-}
-
-.probe-res {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-height: 24px;
-  font-size: 12px;
-}
-
-.probe-err {
-  color: var(--status-danger);
-  font-size: 11px;
-  word-break: break-all;
-}
-
 @media (max-width: 1024px) {
   .scope-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .probe-grid {
-    grid-template-columns: 1fr;
   }
 }
 </style>

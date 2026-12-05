@@ -28,7 +28,7 @@ import {
 } from 'lucide-vue-next'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { filesApi, ingestApi, organizeApi, panApi, playbackApi, settingsApi } from '../api/endpoints'
-import type { DirectorySettings, OrganizationRecord, PlaybackDiagnoseResult, PlaybackEvent } from '../api/types'
+import type { DirectorySettings, OrganizationRecord, PlaybackDiagnoseResult } from '../api/types'
 import FileOpModal, { type FileOpAction, type FileOpRequest } from '../components/FileOpModal.vue'
 import MatchCorrectionModal, { type MatchModalTarget } from '../components/MatchCorrectionModal.vue'
 import PathChain from '../components/PathChain.vue'
@@ -93,15 +93,9 @@ const diagResult = ref<PlaybackDiagnoseResult | null>(null)
 const diagError = ref('')
 const diagSTRMContent = ref('')
 const recentSTRMs = ref<Array<{ label: string; relPath: string }>>([])
-const playbackEvents = ref<PlaybackEvent[]>([])
-const eventsLoading = ref(false)
-const hideProgressEvents = ref(true)
-const visiblePlaybackEvents = computed(() => {
-  const list = hideProgressEvents.value
-    ? playbackEvents.value.filter(ev => ev.mode !== 'client_progress')
-    : playbackEvents.value
-  return list.slice(0, 20)
-})
+const diagFileKeyEvents = computed(() =>
+  (diagResult.value?.events || []).filter(ev => ev.mode !== 'client_progress').slice(0, 4),
+)
 
 const probeServices: Array<{ id: ProbeService; label: string; desc: string }> = [
   { id: 'pan_direct', label: '115 CDN 直链签名', desc: '抽检媒体库 302 签发耗时' },
@@ -222,18 +216,6 @@ async function loadRecentSTRMs() {
   }
 }
 
-async function loadPlaybackEvents() {
-  eventsLoading.value = true
-  try {
-    const res = await playbackApi.events()
-    playbackEvents.value = res.items || []
-  } catch {
-    // non-fatal
-  } finally {
-    eventsLoading.value = false
-  }
-}
-
 async function loadEntries() {
   if (activeTab.value === 'diagnose') return
   loading.value = true
@@ -281,7 +263,7 @@ function switchTab(next: FilesTab) {
 
 watch(activeTab, next => {
   if (next === 'diagnose') {
-    void Promise.all([loadRecentSTRMs(), loadPlaybackEvents()])
+    void loadRecentSTRMs()
   } else {
     void loadEntries()
   }
@@ -471,7 +453,6 @@ async function runCenterDiagnose() {
       const res = diagRes.value
       if (res.elapsed_ms === undefined) res.elapsed_ms = Math.round(performance.now() - started)
       diagResult.value = res
-      void loadPlaybackEvents()
     } else {
       throw diagRes.reason
     }
@@ -554,7 +535,7 @@ async function testAllProbes() {
 onMounted(async () => {
   await loadDirectories()
   if (activeTab.value === 'diagnose') {
-    await Promise.all([loadRecentSTRMs(), loadPlaybackEvents()])
+    await loadRecentSTRMs()
   } else {
     await Promise.all([loadEntries(), loadRecentSTRMs()])
   }
@@ -891,6 +872,9 @@ onMounted(async () => {
             <h2 class="card-title">单文件 302 原画直链播放诊断</h2>
             <p class="card-desc">选择任意成品 STRM，完整校验签名、媒体台账、115 直链签发与 CDN Range 206 拖拽支持。</p>
           </div>
+          <div class="page-actions">
+            <button type="button" class="btn btn-sm" @click="navigateTo('observability', 'playback')">查看全站播放记录 →</button>
+          </div>
         </div>
 
         <div class="diag-split">
@@ -974,6 +958,15 @@ onMounted(async () => {
                 <span class="field-label" style="display: block; margin-bottom: 5px">STRM 签名内容</span>
                 <PathChain :value="diagSTRMContent" copyable />
               </div>
+              <div v-if="diagFileKeyEvents.length" class="diag-file-events">
+                <span class="field-label">该文件近期播放核验</span>
+                <div v-for="(ev, idx) in diagFileKeyEvents" :key="idx" class="diag-file-ev-row">
+                  <StatusBadge :status="playbackEventMeta(ev).status" :label="playbackEventMeta(ev).label" />
+                  <span class="chip">{{ formatClientLabel(ev.client) }}</span>
+                  <span class="mono field-help" style="flex: 1">{{ formatPlaybackDetail(ev) }}</span>
+                  <span class="num field-help">{{ formatDateTime(ev.time || ev.created_at) }}</span>
+                </div>
+              </div>
             </div>
 
             <div v-else class="diag-placeholder">
@@ -982,68 +975,6 @@ onMounted(async () => {
               <span>结果将展示 CDN 节点、HTTP 206 Range 支持、直链缓存命中与 STRM 签名内容。</span>
             </div>
           </div>
-        </div>
-      </section>
-
-      <!-- 3. Recent 302 Playback Events Stream -->
-      <section class="card">
-        <div class="card-header">
-          <div>
-            <span class="page-kicker">RECENT 302 PLAYBACK STREAM</span>
-            <h2 class="card-title">近期 302 播放与重定向事件流</h2>
-            <p class="card-desc">按时间倒序（最新在上）展示播放器通过 9096 网关发起的 302 原画直链与开播记录。</p>
-          </div>
-          <div class="page-actions">
-            <label class="check-label" style="margin-right: 4px">
-              <input v-model="hideProgressEvents" type="checkbox" />
-              仅看关键节点（隐藏进度心跳）
-            </label>
-            <button type="button" class="btn btn-sm" @click="navigateTo('observability', 'playback')">查看全部记录</button>
-            <button type="button" class="btn btn-sm" :disabled="eventsLoading" @click="loadPlaybackEvents">
-              <RefreshCw :size="13" :class="{ spin: eventsLoading }" /> 刷新
-            </button>
-          </div>
-        </div>
-
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>时间（最新在上）</th>
-                <th>影片</th>
-                <th>客户端</th>
-                <th>事件类型</th>
-                <th>CDN 节点 / 播放详情</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(ev, idx) in visiblePlaybackEvents" :key="idx">
-                <td class="num">{{ formatDateTime(ev.time || ev.created_at) }}</td>
-                <td>
-                  <div class="ev-media-cell">
-                    <strong>{{ ev.media_name || ev.media_id || '-' }}</strong>
-                    <small v-if="ev.media_name && ev.media_id" class="mono">{{ ev.media_id }}</small>
-                  </div>
-                </td>
-                <td><span class="chip">{{ formatClientLabel(ev.client) }}</span></td>
-                <td>
-                  <StatusBadge
-                    :status="playbackEventMeta(ev).status"
-                    :label="playbackEventMeta(ev).label"
-                  />
-                </td>
-                <td class="mono" style="font-size: 12px">{{ formatPlaybackDetail(ev) }}</td>
-              </tr>
-              <tr v-if="!visiblePlaybackEvents.length">
-                <td colspan="5">
-                  <div class="empty-state">
-                    <strong>暂无近期播放事件</strong>
-                    <span>在 Jellyfin 或播放器点播任意影片后，实时 302 重定向事件会立即在此出现。</span>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
         </div>
       </section>
     </template>
@@ -1591,22 +1522,24 @@ onMounted(async () => {
   cursor: pointer;
 }
 
-.ev-media-cell {
+.diag-file-events {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  min-width: 0;
+  gap: 6px;
 }
 
-.ev-media-cell strong {
-  font-size: 12.5px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
-.ev-media-cell small {
-  font-size: 11px;
-  color: var(--text-muted);
+.diag-file-ev-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--bg-inset);
+  font-size: 12px;
 }
 
 .modal-diag-section {
