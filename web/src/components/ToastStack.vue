@@ -38,10 +38,11 @@ import { appStore, dismissToast } from '../stores/app'
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 11px 14px;
+  padding: 11px 15px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-surface);
+  border: 1px solid var(--border-glass);
+  background: var(--bg-surface-solid);
+  backdrop-filter: var(--glass-blur);
   color: var(--text-primary);
   box-shadow: var(--shadow-md);
   font-size: 13px;

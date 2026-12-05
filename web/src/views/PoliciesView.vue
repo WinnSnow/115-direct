@@ -650,21 +650,23 @@ onMounted(() => void loadAll())
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 14px;
+  padding: 14px 15px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
-  background: var(--bg-inset);
+  background: var(--bg-elevated);
   text-align: left;
-  transition: border-color 0.15s ease, background 0.15s ease;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
 }
 
 .mode-card:hover:not(:disabled) {
-  border-color: var(--border-strong);
+  border-color: var(--accent);
+  transform: translateY(-1px);
 }
 
 .mode-card.active {
   border-color: var(--accent);
   background: var(--accent-soft);
+  box-shadow: 0 6px 18px rgba(37, 99, 235, 0.14);
 }
 
 .mode-card strong {

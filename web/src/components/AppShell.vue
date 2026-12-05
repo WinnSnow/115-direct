@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowDownToLine,
+  Bell,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -40,7 +41,7 @@ interface NavItem {
 const navGroups: Array<{ title: string; items: NavItem[] }> = [
   {
     title: '总览',
-    items: [{ id: 'dashboard', label: '工作台总览', shortLabel: '总览', group: '总览' }],
+    items: [{ id: 'dashboard', label: '仪表盘总览', shortLabel: '总览', group: '总览' }],
   },
   {
     title: '媒体链路',
@@ -89,6 +90,16 @@ const panStatus = computed(() => {
   return { label: '115 检查中', tone: 'neutral' }
 })
 
+const panUsagePct = computed(() => {
+  const { totalTB, usedTB, ready } = appStore.pan.account
+  if (!ready || totalTB <= 0) return 0
+  return Math.min(100, Math.round((usedTB / totalTB) * 100))
+})
+
+const totalAlerts = computed(
+  () => appStore.badges.failedExecutions + appStore.badges.pendingReviews + appStore.badges.waitingMatch,
+)
+
 const userInitials = computed(() => (appStore.session.username || 'AD').slice(0, 2).toUpperCase())
 
 function iconFor(id: RouteSection) {
@@ -109,6 +120,12 @@ function go(section: RouteSection, sub = '') {
   mobileDrawerOpen.value = false
   userMenuOpen.value = false
   navigateTo(section, sub)
+}
+
+function openAlerts() {
+  if (appStore.badges.failedExecutions > 0) go('organize', 'executions')
+  else if (appStore.badges.pendingReviews > 0) go('organize', 'reviews')
+  else go('organize', 'records')
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
@@ -138,14 +155,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app-shell" :class="{ collapsed: appStore.sidebarCollapsed }">
-    <!-- Desktop Sidebar -->
-    <aside class="app-sidebar" aria-label="主导航">
+  <div class="frost-shell" :class="{ collapsed: appStore.sidebarCollapsed }">
+    <!-- Floating Detached Desktop Sidebar -->
+    <aside class="frost-sidebar" aria-label="主导航">
       <div class="sidebar-brand" @click="go('dashboard')">
         <span class="brand-mark"><Cloud :size="18" /></span>
         <div v-if="!appStore.sidebarCollapsed" class="brand-copy">
           <strong>115 Direct</strong>
-          <span>Media Ops Console</span>
+          <span>Media NAS</span>
         </div>
       </div>
 
@@ -174,11 +191,42 @@ onBeforeUnmount(() => {
         </div>
       </nav>
 
+      <!-- Bottom Live 115 Quota Mini Card -->
+      <button
+        v-if="!appStore.sidebarCollapsed"
+        type="button"
+        class="sidebar-quota"
+        @click="go('settings', 'pan')"
+      >
+        <div class="quota-top">
+          <strong>{{ appStore.pan.account.ready ? appStore.pan.account.vip : '115 云盘' }}</strong>
+          <span class="num">{{ appStore.pan.account.ready ? `${panUsagePct}%` : '--' }}</span>
+        </div>
+        <div class="progress-track">
+          <div
+            class="progress-fill"
+            :class="{ warn: panUsagePct > 85, danger: panUsagePct > 95 }"
+            :style="{ width: `${panUsagePct}%` }"
+          />
+        </div>
+        <small class="num">
+          <template v-if="appStore.pan.account.ready">
+            已用 {{ appStore.pan.account.usedTB.toFixed(1) }} TB · 剩 {{ appStore.pan.account.remainTB.toFixed(1) }} TB
+          </template>
+          <template v-else>{{ appStore.pan.error || '点击登录 115 账号' }}</template>
+        </small>
+      </button>
+
       <div class="sidebar-footer">
-        <button type="button" class="collapse-btn" :title="appStore.sidebarCollapsed ? '展开侧边栏' : '折叠侧边栏'" @click="toggleSidebar">
+        <button
+          type="button"
+          class="collapse-btn"
+          :title="appStore.sidebarCollapsed ? '展开侧边栏' : '折叠侧边栏'"
+          @click="toggleSidebar"
+        >
           <ChevronRight v-if="appStore.sidebarCollapsed" :size="16" />
           <ChevronLeft v-else :size="16" />
-          <span v-if="!appStore.sidebarCollapsed">收起导航</span>
+          <span v-if="!appStore.sidebarCollapsed">收起侧栏</span>
         </button>
       </div>
     </aside>
@@ -191,7 +239,7 @@ onBeforeUnmount(() => {
             <span class="brand-mark"><Cloud :size="18" /></span>
             <div class="brand-copy">
               <strong>115 Direct</strong>
-              <span>Media Ops Console</span>
+              <span>Media NAS</span>
             </div>
           </div>
           <button type="button" class="btn btn-ghost btn-icon" aria-label="关闭菜单" @click="mobileDrawerOpen = false">
@@ -220,9 +268,9 @@ onBeforeUnmount(() => {
       </aside>
     </div>
 
-    <!-- Main Column -->
-    <div class="app-main-col">
-      <header class="app-topbar">
+    <!-- Full-Width Main Column -->
+    <div class="frost-main-col">
+      <header class="frost-topbar">
         <div class="topbar-left">
           <button type="button" class="btn btn-ghost btn-icon mobile-menu-btn" aria-label="导航" @click="mobileDrawerOpen = true">
             <Menu :size="18" />
@@ -253,23 +301,34 @@ onBeforeUnmount(() => {
 
           <button
             type="button"
-            class="btn btn-ghost btn-icon"
-            title="打开实时日志窗口"
-            aria-label="打开实时日志窗口"
-            @click="appStore.liveLogOpen = true"
+            class="circle-icon-btn"
+            title="查看待处理与失败项"
+            aria-label="查看待处理与失败项"
+            @click="openAlerts"
           >
-            <Terminal :size="17" />
+            <Bell :size="16" />
+            <span v-if="totalAlerts > 0" class="bell-count num">{{ totalAlerts }}</span>
           </button>
 
           <button
             type="button"
-            class="btn btn-ghost btn-icon"
+            class="circle-icon-btn"
+            title="打开实时日志窗口"
+            aria-label="打开实时日志窗口"
+            @click="appStore.liveLogOpen = true"
+          >
+            <Terminal :size="16" />
+          </button>
+
+          <button
+            type="button"
+            class="circle-icon-btn"
             :title="appStore.theme === 'dark' ? '切换浅色主题' : '切换深色主题'"
             :aria-label="appStore.theme === 'dark' ? '切换浅色主题' : '切换深色主题'"
             @click="toggleTheme"
           >
-            <Sun v-if="appStore.theme === 'dark'" :size="17" />
-            <Moon v-else :size="17" />
+            <Sun v-if="appStore.theme === 'dark'" :size="16" />
+            <Moon v-else :size="16" />
           </button>
 
           <div class="user-menu-wrap" @click.stop>
@@ -306,7 +365,7 @@ onBeforeUnmount(() => {
       </header>
 
       <!-- Global Condition Banners -->
-      <div class="banner-region">
+      <div v-if="appStore.badges.migrationReadOnly || appStore.session.role === 'viewer' || appStore.badges.pendingReviews > 0" class="banner-region">
         <div v-if="appStore.badges.migrationReadOnly" class="global-banner warn">
           <ShieldAlert :size="16" />
           <span>当前处于 <strong>CMS 迁移只读模式</strong>：转存、整理、同步与文件修改已暂停。可在 CMS 设置关闭并重启后恢复。</span>
@@ -323,7 +382,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <main class="app-content">
+      <main class="frost-content">
         <slot />
       </main>
     </div>
@@ -346,53 +405,62 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.app-shell {
+.frost-shell {
+  width: 100%;
   min-height: 100vh;
   display: flex;
-  background: var(--bg-canvas);
+  gap: 16px;
+  padding: 14px 16px 24px;
 }
 
-.app-sidebar {
+/* Detached Floating Sidebar */
+.frost-sidebar {
   position: sticky;
-  top: 0;
-  height: 100vh;
+  top: 14px;
+  height: calc(100vh - 28px);
   width: var(--sidebar-width);
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
+  gap: 12px;
+  padding: 14px 11px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-glass);
   background: var(--bg-sidebar);
-  border-right: 1px solid var(--border-subtle);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow-md);
   transition: width 0.2s ease;
   z-index: 30;
 }
 
-.app-shell.collapsed .app-sidebar {
+.frost-shell.collapsed .frost-sidebar {
   width: var(--sidebar-collapsed);
+  padding: 14px 8px;
 }
 
 .sidebar-brand {
-  height: var(--topbar-height);
   display: flex;
   align-items: center;
-  gap: 11px;
-  padding: 0 16px;
+  gap: 10px;
+  padding: 4px 6px 10px;
   border-bottom: 1px solid var(--border-subtle);
   cursor: pointer;
 }
 
-.app-shell.collapsed .sidebar-brand {
+.frost-shell.collapsed .sidebar-brand {
   justify-content: center;
-  padding: 0;
+  padding: 4px 0 10px;
 }
 
 .brand-mark {
-  width: 34px;
-  height: 34px;
-  border-radius: 9px;
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
   display: grid;
   place-items: center;
-  background: var(--accent);
-  color: var(--text-inverse);
+  background: var(--accent-grad);
+  color: #ffffff;
+  box-shadow: 0 8px 18px rgba(37, 99, 235, 0.25);
   flex-shrink: 0;
 }
 
@@ -405,25 +473,21 @@ onBeforeUnmount(() => {
 
 .brand-copy strong {
   font-size: 15px;
-  font-weight: 700;
+  font-weight: 750;
   letter-spacing: -0.02em;
 }
 
 .brand-copy span {
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--accent);
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 .sidebar-nav {
   flex: 1;
   overflow-y: auto;
-  padding: 14px 10px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
 }
 
 .nav-group {
@@ -433,9 +497,9 @@ onBeforeUnmount(() => {
 }
 
 .nav-group-label {
-  padding: 0 10px 4px;
-  font-size: 11px;
-  font-weight: 700;
+  padding: 0 10px 3px;
+  font-size: 10.5px;
+  font-weight: 750;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--text-muted);
@@ -446,19 +510,19 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 38px;
-  padding: 0 11px;
-  border: 1px solid transparent;
-  border-radius: 8px;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 12px;
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
   font-weight: 600;
   text-align: left;
-  transition: background 0.14s ease, color 0.14s ease;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
-.app-shell.collapsed .app-sidebar .nav-item {
+.frost-shell.collapsed .frost-sidebar .nav-item {
   justify-content: center;
   padding: 0;
 }
@@ -469,9 +533,9 @@ onBeforeUnmount(() => {
 }
 
 .nav-item.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
+  background: var(--accent-grad);
+  color: #ffffff;
+  box-shadow: 0 8px 20px rgba(37, 99, 235, 0.25);
 }
 
 .nav-label {
@@ -489,23 +553,47 @@ onBeforeUnmount(() => {
   font-weight: 700;
 }
 
-.nav-badge.info {
-  background: var(--status-info-bg);
-  color: var(--status-info);
+.nav-badge.info { background: var(--status-info-bg); color: var(--status-info); }
+.nav-badge.warn { background: var(--status-warn-bg); color: var(--status-warn); }
+.nav-badge.danger { background: var(--status-danger-bg); color: var(--status-danger); }
+
+.nav-item.active .nav-badge {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
 }
 
-.nav-badge.warn {
-  background: var(--status-warn-bg);
-  color: var(--status-warn);
+/* Sidebar Mini 115 Quota Widget */
+.sidebar-quota {
+  width: 100%;
+  padding: 12px 13px;
+  border-radius: 14px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  text-align: left;
 }
 
-.nav-badge.danger {
-  background: var(--status-danger-bg);
-  color: var(--status-danger);
+.sidebar-quota:hover {
+  border-color: var(--accent);
+}
+
+.quota-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.sidebar-quota small {
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 .sidebar-footer {
-  padding: 10px;
+  padding-top: 6px;
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -514,42 +602,45 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 6px;
   min-height: 34px;
   border: 1px solid var(--border-subtle);
-  border-radius: 7px;
-  background: transparent;
+  border-radius: 10px;
+  background: var(--bg-elevated);
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 600;
 }
 
 .collapse-btn:hover {
-  background: var(--bg-elevated);
-  color: var(--text-primary);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 /* Main Column */
-.app-main-col {
+.frost-main-col {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
+  gap: 16px;
 }
 
-.app-topbar {
+.frost-topbar {
   position: sticky;
-  top: 0;
+  top: 14px;
   z-index: 25;
   height: var(--topbar-height);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 0 24px;
+  padding: 0 14px;
+  border-radius: 18px;
+  border: 1px solid var(--border-glass);
   background: var(--bg-glass);
-  border-bottom: 1px solid var(--border-subtle);
-  backdrop-filter: blur(14px);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow-sm);
 }
 
 .topbar-left,
@@ -569,19 +660,19 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 9px;
   height: 36px;
-  min-width: 260px;
-  max-width: 380px;
+  min-width: 280px;
+  max-width: 420px;
   padding: 0 12px;
-  border-radius: 8px;
+  border-radius: 11px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  background: var(--bg-elevated);
   color: var(--text-muted);
   font-size: 13px;
   text-align: left;
 }
 
 .command-trigger:hover {
-  border-color: var(--border-strong);
+  border-color: var(--accent);
   color: var(--text-secondary);
 }
 
@@ -594,9 +685,9 @@ onBeforeUnmount(() => {
 
 .command-trigger kbd {
   padding: 1px 6px;
-  border-radius: 4px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-elevated);
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-secondary);
@@ -606,20 +697,53 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 11px;
+  height: 33px;
+  padding: 0 12px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  background: var(--bg-elevated);
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
 }
 
-.status-pill.ok { color: var(--status-ok); border-color: var(--accent-border); }
-.status-pill.danger { color: var(--status-danger); border-color: rgba(248, 113, 113, 0.35); }
-.status-pill.info { color: var(--status-info); border-color: rgba(96, 165, 250, 0.35); }
+.status-pill.ok { color: var(--status-ok); }
+.status-pill.danger { color: var(--status-danger); border-color: rgba(239, 68, 68, 0.35); }
+.status-pill.info { color: var(--status-info); border-color: var(--accent-border); }
 .status-pill.neutral { color: var(--text-secondary); }
+
+.circle-icon-btn {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  display: grid;
+  place-items: center;
+}
+
+.circle-icon-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.bell-count {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--status-danger);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+}
 
 .user-menu-wrap {
   position: relative;
@@ -629,28 +753,28 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 34px;
-  padding: 0 10px 0 4px;
+  height: 35px;
+  padding: 0 11px 0 4px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  background: var(--bg-elevated);
   color: var(--text-primary);
   font-size: 13px;
   font-weight: 600;
 }
 
 .user-trigger:hover {
-  border-color: var(--border-strong);
+  border-color: var(--accent);
 }
 
 .user-avatar {
-  width: 26px;
-  height: 26px;
+  width: 27px;
+  height: 27px;
   border-radius: 50%;
   display: grid;
   place-items: center;
-  background: var(--accent);
-  color: var(--text-inverse);
+  background: var(--accent-grad);
+  color: #ffffff;
   font-size: 11px;
   font-weight: 800;
 }
@@ -658,13 +782,13 @@ onBeforeUnmount(() => {
 .user-dropdown {
   position: absolute;
   right: 0;
-  top: calc(100% + 6px);
-  width: 210px;
+  top: calc(100% + 8px);
+  width: 214px;
   padding: 6px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-md);
+  border: 1px solid var(--border-glass);
+  background: var(--bg-surface-solid);
+  box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -689,7 +813,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding: 8px 10px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 8px;
   background: transparent;
   color: var(--text-primary);
   font-size: 13px;
@@ -708,15 +832,18 @@ onBeforeUnmount(() => {
 .banner-region {
   display: flex;
   flex-direction: column;
+  gap: 8px;
 }
 
 .global-banner {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 24px;
+  padding: 11px 16px;
   font-size: 13px;
-  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  border: 1px solid var(--border-subtle);
+  backdrop-filter: var(--glass-blur);
   flex-wrap: wrap;
 }
 
@@ -727,6 +854,7 @@ onBeforeUnmount(() => {
 
 .global-banner.warn {
   background: var(--status-warn-bg);
+  border-color: rgba(245, 158, 11, 0.34);
   color: var(--text-primary);
 }
 
@@ -737,6 +865,7 @@ onBeforeUnmount(() => {
 
 .global-banner.info {
   background: var(--status-info-bg);
+  border-color: var(--accent-border);
   color: var(--text-primary);
 }
 
@@ -745,13 +874,11 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
-/* Content */
-.app-content {
+/* Full-Width Content */
+.frost-content {
   width: 100%;
-  max-width: 1460px;
-  margin: 0 auto;
-  padding: 22px 24px 48px;
   min-width: 0;
+  padding-bottom: 24px;
 }
 
 /* Mobile Drawer & Bottom Nav */
@@ -759,29 +886,33 @@ onBeforeUnmount(() => {
   position: fixed;
   inset: 0;
   z-index: 80;
-  background: rgba(3, 7, 15, 0.65);
+  background: rgba(8, 15, 30, 0.54);
+  backdrop-filter: blur(4px);
   display: flex;
 }
 
 .mobile-drawer {
-  width: min(280px, 84vw);
+  width: min(286px, 84vw);
   height: 100%;
-  background: var(--bg-sidebar);
-  border-right: 1px solid var(--border-strong);
+  padding: 14px 12px;
+  background: var(--bg-surface-solid);
+  border-right: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
+  gap: 12px;
 }
 
 .mobile-drawer-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding-right: 10px;
   border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 8px;
 }
 
 .mobile-drawer-head .sidebar-brand {
   border-bottom: 0;
+  padding: 0;
 }
 
 .mobile-bottom-nav {
@@ -800,55 +931,62 @@ onBeforeUnmount(() => {
   .pill-text {
     display: none;
   }
-  .status-pill {
-    padding: 0 9px;
-  }
 }
 
-@media (max-width: 768px) {
-  .app-sidebar {
+@media (max-width: 820px) {
+  .frost-shell {
+    padding: 10px 10px 76px;
+  }
+
+  .frost-sidebar {
     display: none;
   }
+
   .mobile-menu-btn {
     display: inline-flex;
   }
-  .app-topbar {
-    padding: 0 12px;
+
+  .frost-topbar {
+    top: 10px;
   }
+
   .user-name {
     display: none;
   }
-  .global-banner {
-    padding: 9px 14px;
-  }
-  .app-content {
-    padding: 16px 12px 84px;
-  }
+
   .mobile-bottom-nav {
     position: fixed;
-    left: 0;
-    right: 0;
-    bottom: 0;
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
     z-index: 40;
-    height: 60px;
+    height: 58px;
     display: grid;
     grid-template-columns: repeat(4, 1fr);
-    background: var(--bg-sidebar);
-    border-top: 1px solid var(--border-subtle);
+    border-radius: 18px;
+    border: 1px solid var(--border-glass);
+    background: var(--bg-glass);
+    backdrop-filter: var(--glass-blur);
+    box-shadow: var(--shadow-md);
+    padding: 4px;
   }
+
   .mobile-tab {
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 3px;
+    gap: 2px;
     border: 0;
+    border-radius: 12px;
     background: transparent;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     font-size: 11px;
     font-weight: 600;
   }
+
   .mobile-tab.active {
+    background: var(--accent-soft);
     color: var(--accent);
   }
 }

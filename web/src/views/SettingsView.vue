@@ -120,7 +120,7 @@ function iconFor(id: SettingsTab) {
 
 .settings-nav {
   position: sticky;
-  top: calc(var(--topbar-height) + 18px);
+  top: calc(var(--topbar-height) + 28px);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -132,13 +132,13 @@ function iconFor(id: SettingsTab) {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 11px;
-  border: 1px solid transparent;
-  border-radius: 8px;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 12px;
   background: transparent;
   color: var(--text-secondary);
   text-align: left;
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .settings-nav-item:hover {
@@ -147,9 +147,13 @@ function iconFor(id: SettingsTab) {
 }
 
 .settings-nav-item.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
+  background: var(--accent-grad);
+  color: #ffffff;
+  box-shadow: 0 8px 18px rgba(37, 99, 235, 0.24);
+}
+
+.settings-nav-item.active .settings-nav-copy span {
+  color: rgba(255, 255, 255, 0.8);
 }
 
 .settings-nav-icon {

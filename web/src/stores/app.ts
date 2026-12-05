@@ -22,7 +22,7 @@ function emptyAccount(): PanAccountState {
   return { userID: 0, username: '', vip: '', expire: '', usedTB: 0, totalTB: 0, remainTB: 0, ready: false, updated: '' }
 }
 
-const savedTheme = (window.localStorage.getItem('direct-v2-theme') as 'dark' | 'light' | null) || 'dark'
+const savedTheme = (window.localStorage.getItem('direct-frost-theme') as 'dark' | 'light' | null) || 'light'
 
 export const appStore = reactive({
   initialized: false,
@@ -83,8 +83,8 @@ export function applyTheme(mode: 'dark' | 'light') {
   appStore.theme = mode
   document.documentElement.setAttribute('data-theme', mode)
   const meta = document.querySelector('meta[name="theme-color"]')
-  if (meta) meta.setAttribute('content', mode === 'dark' ? '#0b0f17' : '#f4f7f6')
-  window.localStorage.setItem('direct-v2-theme', mode)
+  if (meta) meta.setAttribute('content', mode === 'dark' ? '#080f1e' : '#edf4ff')
+  window.localStorage.setItem('direct-frost-theme', mode)
 }
 
 export function toggleTheme() {
