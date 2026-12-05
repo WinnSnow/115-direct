@@ -39,7 +39,10 @@ import { formatBytes, formatDateTime } from '../utils/format'
 import { formatClientLabel, formatPlaybackDetail, playbackEventMeta } from '../utils/playback'
 
 type FilesTab = 'output' | 'pending' | 'pan' | 'diagnose'
+type BrowserScope = 'output' | 'pending' | 'pan'
 type ProbeService = 'pan_direct' | 'pan' | 'tmdb' | 'images' | 'jellyfin' | 'wecom'
+
+const props = withDefaults(defineProps<{ mode?: 'browser' | 'diagnose' }>(), { mode: 'browser' })
 
 interface DisplayEntry {
   name: string
@@ -50,10 +53,23 @@ interface DisplayEntry {
   symlink?: boolean
 }
 
-const activeTab = computed<FilesTab>(() => {
-  if (route.sub === 'pending' || route.sub === 'pan' || route.sub === 'diagnose') return route.sub
+function initialScope(): BrowserScope {
+  const s = route.query.scope
+  if (s === 'pending' || s === 'pan') return s
   return 'output'
-})
+}
+
+const browserScope = ref<BrowserScope>(initialScope())
+const activeTab = computed<FilesTab>(() => (props.mode === 'diagnose' ? 'diagnose' : browserScope.value))
+
+watch(
+  () => route.query.scope,
+  next => {
+    if (next === 'output' || next === 'pending' || next === 'pan') {
+      browserScope.value = next
+    }
+  },
+)
 
 const dirs = reactive<DirectorySettings>({
   inbox_cid: '',
@@ -250,15 +266,15 @@ async function loadEntries() {
   }
 }
 
-function switchTab(next: FilesTab) {
+function switchScope(next: BrowserScope) {
   filterText.value = ''
   if (next === 'pan') {
     panCID.value = '0'
     panCrumbs.value = [{ id: '0', name: '115 网盘根目录' }]
-  } else if (next === 'output' || next === 'pending') {
+  } else {
     localPath.value = ''
   }
-  navigateTo('files', next)
+  browserScope.value = next
 }
 
 watch(activeTab, next => {
@@ -544,33 +560,37 @@ onMounted(async () => {
 
 <template>
   <div class="page-stack">
-    <!-- Unified Header & Clean 4-Tab Bar -->
-    <div class="page-header">
-      <div class="page-header-copy">
-        <span class="page-kicker">STORAGE &amp; DIAGNOSTICS CENTER</span>
-        <h1 class="page-title">目录管理与链路诊断</h1>
-        <p class="page-subtitle">全宽目录浏览支持单击直入与悬停快捷操作；切换「链路诊断中心」可一键体检全部上游服务与 302 播放链路。</p>
-      </div>
-      <div class="tab-bar" role="tablist">
-        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'output' }" @click="switchTab('output')">
-          <HardDrive :size="14" /> 本地 · 刮削成品
-        </button>
-        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'pending' }" @click="switchTab('pending')">
-          <Inbox :size="14" /> 本地 · 待整理
-        </button>
-        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'pan' }" @click="switchTab('pan')">
-          <Cloud :size="14" /> 115 网盘
-        </button>
-        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'diagnose' }" @click="switchTab('diagnose')">
-          <Activity :size="14" /> 链路诊断中心
-        </button>
-      </div>
-    </div>
-
     <!-- ========================================================== -->
-    <!-- TABS 1-3: FULL-WIDTH SPACIOUS DIRECTORY EXPLORER           -->
+    <!-- MODE 1: FULL-WIDTH SPACIOUS DIRECTORY EXPLORER             -->
     <!-- ========================================================== -->
     <section v-if="activeTab !== 'diagnose'" class="card card-compact">
+      <div class="toolbar" style="margin-bottom: 10px">
+        <div class="tab-bar" role="tablist">
+          <button type="button" role="tab" class="tab-btn" :class="{ active: browserScope === 'output' }" @click="switchScope('output')">
+            <HardDrive :size="14" /> 本地 · 刮削成品
+          </button>
+          <button type="button" role="tab" class="tab-btn" :class="{ active: browserScope === 'pending' }" @click="switchScope('pending')">
+            <Inbox :size="14" /> 本地 · 待整理
+          </button>
+          <button type="button" role="tab" class="tab-btn" :class="{ active: browserScope === 'pan' }" @click="switchScope('pan')">
+            <Cloud :size="14" /> 115 网盘
+          </button>
+        </div>
+
+        <div class="page-actions">
+          <label class="search-box" style="max-width: 240px">
+            <Search :size="13" />
+            <input v-model="filterText" class="input" placeholder="筛选当前目录…" />
+          </label>
+          <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="startOp('mkdir')">
+            <FolderPlus :size="13" /> 新建目录
+          </button>
+          <button type="button" class="btn btn-sm btn-icon" title="刷新目录" :disabled="loading" @click="loadEntries">
+            <RefreshCw :size="14" :class="{ spin: loading }" />
+          </button>
+        </div>
+      </div>
+
       <div class="toolbar">
         <div class="left-tools">
           <template v-if="activeTab === 'pan'">
@@ -599,19 +619,6 @@ onMounted(async () => {
             </div>
           </template>
           <div v-else class="location-pill mono" :title="locationLabel">{{ locationLabel }}</div>
-        </div>
-
-        <div class="page-actions">
-          <label class="search-box" style="max-width: 240px">
-            <Search :size="13" />
-            <input v-model="filterText" class="input" placeholder="筛选当前目录…" />
-          </label>
-          <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="startOp('mkdir')">
-            <FolderPlus :size="13" /> 新建目录
-          </button>
-          <button type="button" class="btn btn-sm btn-icon" title="刷新目录" :disabled="loading" @click="loadEntries">
-            <RefreshCw :size="14" :class="{ spin: loading }" />
-          </button>
         </div>
       </div>
 
@@ -824,7 +831,7 @@ onMounted(async () => {
             <p class="card-desc">一键检测 115 直链签名、115 网盘、TMDB API、TMDB 海报节点、Jellyfin 与企业微信的连通状态与延迟。</p>
           </div>
           <div class="page-actions">
-            <button type="button" class="btn btn-sm" @click="navigateTo('settings', 'advanced')">配置代理</button>
+            <button type="button" class="btn btn-sm" @click="navigateTo('settings', 'system')">配置代理</button>
             <button type="button" class="btn btn-primary btn-sm" :disabled="!isAdmin || testingAllProbes" @click="testAllProbes">
               <Wifi :size="14" :class="{ spin: testingAllProbes }" /> {{ testingAllProbes ? '正在探测全部…' : '一键探测全部 6 项' }}
             </button>

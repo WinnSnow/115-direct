@@ -1,11 +1,11 @@
 import { reactive } from 'vue'
 
-export type RouteSection = 'dashboard' | 'ingest' | 'organize' | 'files' | 'observability' | 'policies' | 'settings' | 'demo'
+export type RouteSection = 'dashboard' | 'ingest' | 'library' | 'policies' | 'observability' | 'settings' | 'demo'
 export type IngestTab = 'transfers' | 'subscriptions' | 'uploads' | 'sync'
-export type OrganizeTab = 'records' | 'reviews' | 'executions'
-export type ObservabilityTab = 'logs' | 'playback' | 'transfers' | 'cache' | 'scheduler'
-export type PoliciesTab = 'version' | 'templates' | 'classification'
-export type SettingsTab = 'pan' | 'directories' | 'jellyfin' | 'tmdb' | 'wecom' | 'uploads' | 'cms' | 'advanced' | 'users'
+export type LibraryTab = 'records' | 'files' | 'attention'
+export type PoliciesTab = 'version' | 'templates' | 'classification' | 'scheduler'
+export type ObservabilityTab = 'diagnose' | 'playback' | 'logs'
+export type SettingsTab = 'pan' | 'jellyfin' | 'tmdb' | 'wecom' | 'system' | 'users'
 
 export interface RouteState {
   section: RouteSection
@@ -16,12 +16,48 @@ export interface RouteState {
 const VALID_TABS: Record<RouteSection, string[]> = {
   dashboard: [''],
   ingest: ['transfers', 'subscriptions', 'uploads', 'sync'],
-  organize: ['records', 'reviews', 'executions'],
-  files: ['output', 'pending', 'pan', 'diagnose'],
-  observability: ['logs', 'playback', 'transfers', 'cache', 'scheduler'],
-  policies: ['version', 'templates', 'classification'],
-  settings: ['pan', 'directories', 'jellyfin', 'tmdb', 'wecom', 'uploads', 'cms', 'advanced', 'users'],
+  library: ['records', 'files', 'attention'],
+  policies: ['version', 'templates', 'classification', 'scheduler'],
+  observability: ['diagnose', 'playback', 'logs'],
+  settings: ['pan', 'jellyfin', 'tmdb', 'wecom', 'system', 'users'],
   demo: ['frost', 'obsidian', 'linear'],
+}
+
+// Map legacy URLs seamlessly onto the consolidated 6-menu IA so bookmarks never 404.
+function resolveAlias(rawSection: string, rawSub: string, query: Record<string, string>): RouteState {
+  const q = { ...query }
+  if (rawSection === 'organize') {
+    if (rawSub === 'reviews' || rawSub === 'executions') {
+      return { section: 'library', sub: 'attention', query: q }
+    }
+    return { section: 'library', sub: 'records', query: q }
+  }
+  if (rawSection === 'files') {
+    if (rawSub === 'diagnose') {
+      return { section: 'observability', sub: 'diagnose', query: q }
+    }
+    if (rawSub === 'output' || rawSub === 'pending' || rawSub === 'pan') {
+      q.scope = rawSub
+    }
+    return { section: 'library', sub: 'files', query: q }
+  }
+  if (rawSection === 'observability') {
+    if (rawSub === 'scheduler') return { section: 'policies', sub: 'scheduler', query: q }
+    if (rawSub === 'cache') return { section: 'settings', sub: 'tmdb', query: q }
+    if (rawSub === 'transfers') return { section: 'ingest', sub: 'transfers', query: q }
+  }
+  if (rawSection === 'settings') {
+    if (rawSub === 'directories') return { section: 'settings', sub: 'pan', query: q }
+    if (rawSub === 'uploads') return { section: 'ingest', sub: 'uploads', query: q }
+    if (rawSub === 'advanced' || rawSub === 'cms') return { section: 'settings', sub: 'system', query: q }
+  }
+  if (rawSection in VALID_TABS) {
+    const section = rawSection as RouteSection
+    const allowed = VALID_TABS[section]
+    const sub = rawSub && allowed.includes(rawSub) ? rawSub : allowed[0]
+    return { section, sub, query: q }
+  }
+  return { section: 'dashboard', sub: '', query: q }
 }
 
 function parseLocation(): RouteState {
@@ -32,17 +68,10 @@ function parseLocation(): RouteState {
   sp.forEach((v, k) => {
     query[k] = v
   })
-
   if (parts.length === 0 || parts[0] === 'prototype-b' || parts[0] === 'dashboard') {
     return { section: 'dashboard', sub: '', query }
   }
-  const head = parts[0] as RouteSection
-  if (head in VALID_TABS) {
-    const allowed = VALID_TABS[head]
-    const sub = parts[1] && allowed.includes(parts[1]) ? parts[1] : allowed[0]
-    return { section: head, sub, query }
-  }
-  return { section: 'dashboard', sub: '', query }
+  return resolveAlias(parts[0], parts[1] || '', query)
 }
 
 export const route = reactive<RouteState>(parseLocation())
@@ -62,21 +91,20 @@ export function buildPath(section: RouteSection, sub = '', query?: Record<string
   return pathname
 }
 
-export function navigateTo(section: RouteSection, sub = '', query?: Record<string, string | undefined>) {
-  const allowed = VALID_TABS[section]
-  const resolvedSub = sub && allowed.includes(sub) ? sub : allowed[0]
-  const nextQuery: Record<string, string> = {}
+export function navigateTo(section: RouteSection | string, sub = '', query?: Record<string, string | undefined>) {
+  const cleanQuery: Record<string, string> = {}
   if (query) {
     for (const [k, v] of Object.entries(query)) {
-      if (v) nextQuery[k] = v
+      if (v) cleanQuery[k] = v
     }
   }
-  route.section = section
-  route.sub = resolvedSub
-  route.query = nextQuery
-  const url = buildPath(section, resolvedSub, query)
+  const resolved = resolveAlias(section, sub, cleanQuery)
+  route.section = resolved.section
+  route.sub = resolved.sub
+  route.query = resolved.query
+  const url = buildPath(resolved.section, resolved.sub, resolved.query)
   if (window.location.pathname + window.location.search !== url) {
-    window.history.pushState({ section, sub: resolvedSub }, '', url)
+    window.history.pushState({ section: resolved.section, sub: resolved.sub }, '', url)
   }
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }

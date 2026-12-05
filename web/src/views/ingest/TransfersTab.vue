@@ -4,13 +4,14 @@ import {
   ArrowRight,
   Check,
   ChevronDown,
+  History,
   LoaderCircle,
   RefreshCw,
   Search,
   Trash2,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { ingestApi } from '../../api/endpoints'
+import { ingestApi, observabilityApi } from '../../api/endpoints'
 import type { CloudProjection, OrganizationRecord, TransferJob } from '../../api/types'
 import MatchCorrectionModal, { type MatchModalTarget } from '../../components/MatchCorrectionModal.vue'
 import PathChain from '../../components/PathChain.vue'
@@ -45,6 +46,38 @@ const statusFilter = ref<'all' | 'active' | 'waiting' | 'completed' | 'failed'>(
 const expandedId = ref<string | null>(null)
 const cloudCache = reactive<Record<string, CloudCacheEntry>>({})
 const matchTarget = ref<MatchModalTarget | null>(null)
+const showArchive = ref(false)
+const archiveItems = ref<TransferJob[]>([])
+const archiveTotal = ref(0)
+const archivePage = ref(1)
+const archivePageSize = 30
+const archiveLoading = ref(false)
+const archiveQuery = ref('')
+const archiveStatus = ref('')
+const archiveTotalPages = computed(() => Math.max(1, Math.ceil(archiveTotal.value / archivePageSize)))
+
+async function loadArchive() {
+  archiveLoading.value = true
+  try {
+    const res = await observabilityApi.transferRecords({
+      q: archiveQuery.value.trim() || undefined,
+      status: archiveStatus.value || undefined,
+      limit: archivePageSize,
+      offset: (archivePage.value - 1) * archivePageSize,
+    })
+    archiveItems.value = res.items || []
+    archiveTotal.value = res.total || 0
+  } catch (err) {
+    reportError(err, '读取历史转存归档失败')
+  } finally {
+    archiveLoading.value = false
+  }
+}
+
+function toggleArchive() {
+  showArchive.value = !showArchive.value
+  if (showArchive.value && !archiveItems.value.length) void loadArchive()
+}
 let timer = 0
 
 const transferJobs = computed(() => jobs.value.filter(j => !['local', 'scrape'].includes(j.source)))
@@ -330,14 +363,77 @@ onBeforeUnmount(() => window.clearInterval(timer))
           <Search :size="14" />
           <input v-model="search" class="input" placeholder="搜索片名 / 任务 ID / 链接…" />
         </label>
-        <button type="button" class="btn btn-sm" :disabled="loading" @click="loadJobs">
-          <RefreshCw :size="13" :class="{ spin: loading }" /> 刷新
+        <button type="button" class="btn btn-sm" :class="{ 'btn-primary': showArchive }" @click="toggleArchive">
+          <History :size="13" /> {{ showArchive ? '返回实时队列' : '分页历史归档' }}
+        </button>
+        <button type="button" class="btn btn-sm" :disabled="loading" @click="showArchive ? loadArchive() : loadJobs()">
+          <RefreshCw :size="13" :class="{ spin: loading || archiveLoading }" /> 刷新
         </button>
       </div>
     </div>
 
+    <!-- Optional Full Paginated Transfer Archive (merged from old Observability -> 转存台账) -->
+    <template v-if="showArchive">
+      <section class="card card-compact">
+        <div class="toolbar">
+          <div class="page-actions" style="flex: 1">
+            <label class="search-box" style="max-width: 320px">
+              <Search :size="14" />
+              <input v-model="archiveQuery" class="input" placeholder="服务端检索历史片名 / ID / 链接…" @keyup.enter="archivePage = 1; loadArchive()" />
+            </label>
+            <select v-model="archiveStatus" class="select" style="width: 140px" @change="archivePage = 1; loadArchive()">
+              <option value="">全部状态</option>
+              <option value="completed">已完成</option>
+              <option value="waiting_match">待匹配</option>
+              <option value="failed">失败</option>
+              <option value="cleaned">已清理</option>
+            </select>
+            <button type="button" class="btn btn-primary btn-sm" :disabled="archiveLoading" @click="archivePage = 1; loadArchive()">
+              查询归档
+            </button>
+          </div>
+          <span class="chip num">共 {{ archiveTotal }} 条</span>
+        </div>
+
+        <div class="table-wrap" style="margin-top: 10px">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>任务标题 / ID</th>
+                <th>来源</th>
+                <th>TMDB</th>
+                <th>状态</th>
+                <th>更新时间</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in archiveItems" :key="item.id">
+                <td>
+                  <strong>{{ item.title || item.share_url || item.id }}</strong>
+                  <div class="field-help mono">{{ item.id }}</div>
+                </td>
+                <td><span class="chip">{{ sourceLabel(item.source) }}</span></td>
+                <td class="mono">{{ item.tmdb_id ? `${item.tmdb_kind}:${item.tmdb_id}` : '-' }}</td>
+                <td><StatusBadge :status="item.status" /></td>
+                <td class="num">{{ formatDateTime(item.updated_at || item.created_at) }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-if="!archiveItems.length && !archiveLoading" class="empty-state"><strong>暂无历史转存记录</strong></div>
+        </div>
+
+        <div v-if="archiveTotal > archivePageSize" class="pagination" style="margin-top: 10px">
+          <span class="num">第 {{ archivePage }} / {{ archiveTotalPages }} 页</span>
+          <div class="pagination-controls">
+            <button type="button" class="btn btn-sm" :disabled="archivePage <= 1" @click="archivePage--; loadArchive()">上一页</button>
+            <button type="button" class="btn btn-sm" :disabled="archivePage >= archiveTotalPages" @click="archivePage++; loadArchive()">下一页</button>
+          </div>
+        </div>
+      </section>
+    </template>
+
     <!-- Transfer Job List -->
-    <div class="job-list">
+    <div v-else class="job-list">
       <article v-for="job in filteredJobs" :key="job.id" class="card card-compact job-card" :class="{ expanded: expandedId === job.id }">
         <div class="job-row" @click="toggleExpand(job)">
           <div class="job-main">

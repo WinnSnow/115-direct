@@ -250,8 +250,8 @@ onMounted(() => {
       </div>
 
       <div class="toolbar" style="margin-top: 16px; justify-content: space-between; gap: 10px">
-        <button type="button" class="btn btn-sm" @click="navigateTo('files', 'diagnose')">
-          <Wifi :size="14" /> 保存后前往「链路诊断中心」测速 →
+        <button type="button" class="btn btn-sm" @click="navigateTo('observability', 'diagnose')">
+          <Wifi :size="14" /> 保存后前往「诊断与观测 → 链路诊断」测速 →
         </button>
         <button type="button" class="btn btn-primary" :disabled="!isAdmin || savingProxy" @click="saveProxy">
           <Check :size="15" /> {{ savingProxy ? '保存中…' : '保存网络代理设置' }}

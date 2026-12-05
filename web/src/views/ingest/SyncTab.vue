@@ -130,8 +130,8 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <div class="metric-tile">
           <span>定时计划</span>
           <strong>{{ syncCfg.enabled ? `每 ${syncCfg.interval_minutes} 分钟` : '已关闭' }}</strong>
-          <button type="button" class="btn btn-ghost btn-sm" style="align-self: flex-start; padding-left: 0" @click="navigateTo('settings', 'directories')">
-            <Settings :size="12" /> 调整间隔
+          <button type="button" class="btn btn-ghost btn-sm" style="align-self: flex-start; padding-left: 0" @click="navigateTo('policies', 'scheduler')">
+            <Settings :size="12" /> 在定时调度中调整
           </button>
         </div>
       </div>

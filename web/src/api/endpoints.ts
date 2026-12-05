@@ -212,6 +212,8 @@ export const organizeApi = {
   tmdbSeason: (id: number, season: number) =>
     apiRequest<TMDBSeasonDetails>(`/api/v1/tmdb/seasons${qs({ id, season })}`),
   tmdbImageURL: (path: string) => `/api/v1/tmdb/image${qs({ path })}`,
+  mediaPosterURL: (params: { output_path?: string; kind?: string; tmdb_id?: number }) =>
+    `/api/v1/media/poster${qs({ output_path: params.output_path, kind: params.kind, tmdb_id: params.tmdb_id || undefined })}`,
 }
 
 export const filesApi = {

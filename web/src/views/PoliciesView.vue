@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  Clock,
   Code2,
   FolderKanban,
   Play,
@@ -16,9 +17,10 @@ import { ingestApi, organizeApi, settingsApi } from '../api/endpoints'
 import type { ClassificationConfig, ClassificationRule, OrganizationOptions } from '../api/types'
 import { navigateTo, route, type PoliciesTab } from '../router'
 import { isAdmin, pushToast, reportError } from '../stores/app'
+import SchedulerTab from './policies/SchedulerTab.vue'
 
 const activeTab = computed<PoliciesTab>(() => {
-  if (route.sub === 'templates' || route.sub === 'classification') return route.sub
+  if (route.sub === 'templates' || route.sub === 'classification' || route.sub === 'scheduler') return route.sub
   return 'version'
 })
 
@@ -272,8 +274,8 @@ onMounted(() => void loadAll())
     <div class="page-header">
       <div class="page-header-copy">
         <span class="page-kicker">AUTOMATION POLICIES</span>
-        <h1 class="page-title">整理与分类策略</h1>
-        <p class="page-subtitle">集中管理本地入库方式、多版本淘汰、删除保护矩阵、受限命名模板与 TMDB 二级分类优先级。</p>
+        <h1 class="page-title">规则与策略</h1>
+        <p class="page-subtitle">集中管理整理落位与洗版策略、命名模板、TMDB 二级分类优先级及后台定时任务统一调度。</p>
       </div>
       <div class="tab-bar" role="tablist">
         <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'version' }" @click="switchTab('version')">
@@ -283,7 +285,10 @@ onMounted(() => void loadAll())
           <Code2 :size="14" /> 命名模板
         </button>
         <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'classification' }" @click="switchTab('classification')">
-          <FolderKanban :size="14" /> 分类策略
+          <FolderKanban :size="14" /> 二级分类
+        </button>
+        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'scheduler' }" @click="switchTab('scheduler')">
+          <Clock :size="14" /> 定时调度
         </button>
       </div>
     </div>
@@ -523,7 +528,7 @@ onMounted(() => void loadAll())
     </template>
 
     <!-- Tab 3: Classification Rules -->
-    <template v-else>
+    <template v-else-if="activeTab === 'classification'">
       <div class="class-layout">
         <aside class="card class-sidebar">
           <h2 class="card-title">一级根目录</h2>
@@ -636,6 +641,9 @@ onMounted(() => void loadAll())
         </section>
       </div>
     </template>
+
+    <!-- Tab 4: Unified Background Scheduler -->
+    <SchedulerTab v-else />
   </div>
 </template>
 

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -135,5 +137,56 @@ func TestSubscriptionsSchedulerAndWebhookEndpoints(t *testing.T) {
 	h.ServeHTTP(whRes2, whReq2)
 	if whRes2.Code != 401 {
 		t.Fatalf("expected 401 on wrong webhook token, got %d", whRes2.Code)
+	}
+}
+
+func TestMediaPosterLocalLookup(t *testing.T) {
+	st := subTestStore(t)
+	root := t.TempDir()
+	showDir := filepath.Join(root, "电视剧", "国漫", "沧元图 (2023)")
+	seasonDir := filepath.Join(showDir, "Season 01")
+	if err := os.MkdirAll(seasonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Minimal valid JPEG SOI/EOI + JFIF header so http.DetectContentType returns image/jpeg.
+	jpegStub := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9}
+	if err := os.WriteFile(filepath.Join(showDir, "poster.jpg"), jpegStub, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	epSTRM := filepath.Join(seasonDir, "沧元图 - S01E01.strm")
+	if err := os.WriteFile(epSTRM, []byte("http://direct:9096/direct/demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := NewAuth("admin", "secret-pass", []byte("01234567890123456789012345678901"), 3600, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Store: st, Auth: auth, STRMRoot: root}
+	h := srv.Handler()
+
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/session/login", bytes.NewBufferString(`{"username":"admin","password":"secret-pass"}`))
+	loginRes := httptest.NewRecorder()
+	h.ServeHTTP(loginRes, loginReq)
+	cookies := loginRes.Result().Cookies()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/media/poster?output_path="+url.QueryEscape(filepath.Join("电视剧", "国漫", "沧元图 (2023)", "Season 01", "沧元图 - S01E01.strm")), nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 200 || w.Header().Get("Content-Type") != "image/jpeg" {
+		t.Fatalf("expected 200 image/jpeg for show-level poster.jpg, got %d %q", w.Code, w.Header().Get("Content-Type"))
+	}
+
+	// Path traversal attempt must return 404.
+	badReq := httptest.NewRequest(http.MethodGet, "/api/v1/media/poster?output_path=../../etc/passwd", nil)
+	for _, c := range cookies {
+		badReq.AddCookie(c)
+	}
+	badW := httptest.NewRecorder()
+	h.ServeHTTP(badW, badReq)
+	if badW.Code != 404 {
+		t.Fatalf("expected 404 for traversal attempt, got %d", badW.Code)
 	}
 }

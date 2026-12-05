@@ -2,15 +2,13 @@
 import {
   Cloud,
   Film,
-  FolderCog,
   GitMerge,
   Globe,
   MessageSquare,
   Tv,
-  Upload,
   Users,
 } from 'lucide-vue-next'
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { navigateTo, route, type SettingsTab } from '../router'
 import { isAdmin } from '../stores/app'
 import SettingsAdvancedTab from './settings/SettingsAdvancedTab.vue'
@@ -19,7 +17,6 @@ import SettingsDirectoriesTab from './settings/SettingsDirectoriesTab.vue'
 import SettingsJellyfinTab from './settings/SettingsJellyfinTab.vue'
 import SettingsPanTab from './settings/SettingsPanTab.vue'
 import SettingsTMDBTab from './settings/SettingsTMDBTab.vue'
-import SettingsUploadsTab from './settings/SettingsUploadsTab.vue'
 import SettingsUsersTab from './settings/SettingsUsersTab.vue'
 import SettingsWeComTab from './settings/SettingsWeComTab.vue'
 
@@ -31,14 +28,11 @@ interface SettingsNavItem {
 }
 
 const navItems: SettingsNavItem[] = [
-  { id: 'pan', label: '115 账号与 OAuth', hint: 'Cookie、扫码与开放平台' },
-  { id: 'directories', label: '目录与定时同步', hint: '115 CID 与本地路径' },
-  { id: 'jellyfin', label: 'Jellyfin 与播放', hint: '媒体服务器与 302 代理' },
-  { id: 'tmdb', label: 'TMDB 与缓存', hint: '识别凭据与本地缓存' },
-  { id: 'wecom', label: '企业微信', hint: '安全回调、通知与菜单' },
-  { id: 'uploads', label: '上传监控', hint: '本地监控目录与通道' },
-  { id: 'cms', label: 'CMS 兼容与迁移', hint: '无损继承旧 STRM' },
-  { id: 'advanced', label: '代理与日志', hint: '网络分流、探测与留存' },
+  { id: 'pan', label: '115 与目录', hint: '账号、OAuth 与目录挂载' },
+  { id: 'jellyfin', label: 'Jellyfin 与 302', hint: '媒体服务器与 302 参数' },
+  { id: 'tmdb', label: 'TMDB 与缓存', hint: '识别凭据、配额与缓存清理' },
+  { id: 'wecom', label: '企业微信与告警', hint: '安全回调、菜单与告警推送' },
+  { id: 'system', label: '网络与系统', hint: '代理分流、日志留存与 CMS 迁移' },
   { id: 'users', label: '用户与权限', hint: 'RBAC 角色管理', adminOnly: true },
 ]
 
@@ -49,16 +43,15 @@ const activeTab = computed<SettingsTab>(() => {
   return valid.includes(route.sub as SettingsTab) ? (route.sub as SettingsTab) : 'pan'
 })
 
+const systemSub = ref<'network' | 'cms'>('network')
+
 function iconFor(id: SettingsTab) {
   const map = {
     pan: Cloud,
-    directories: FolderCog,
     jellyfin: Tv,
     tmdb: Film,
     wecom: MessageSquare,
-    uploads: Upload,
-    cms: GitMerge,
-    advanced: Globe,
+    system: Globe,
     users: Users,
   }
   return map[id]
@@ -71,7 +64,7 @@ function iconFor(id: SettingsTab) {
       <div class="page-header-copy">
         <span class="page-kicker">SYSTEM SETTINGS</span>
         <h1 class="page-title">系统设置与集成中心</h1>
-        <p class="page-subtitle">统一管理 115 凭据、目录挂载、媒体服务器、企业微信、CMS 无损迁移与权限体系。</p>
+        <p class="page-subtitle">精简为 6 大底层配置分组，覆盖 115 凭据与目录、Jellyfin 302、TMDB 缓存、企微告警、网络/CMS 与权限管理。</p>
       </div>
     </header>
 
@@ -96,15 +89,37 @@ function iconFor(id: SettingsTab) {
 
       <!-- Active Settings Panel -->
       <div class="settings-body">
-        <SettingsPanTab v-if="activeTab === 'pan'" />
-        <SettingsDirectoriesTab v-else-if="activeTab === 'directories'" />
+        <!-- 1. 115 Account + Directories unified -->
+        <div v-if="activeTab === 'pan'" class="settings-group-stack">
+          <SettingsPanTab />
+          <SettingsDirectoriesTab />
+        </div>
+
+        <!-- 2. Jellyfin & 302 -->
         <SettingsJellyfinTab v-else-if="activeTab === 'jellyfin'" />
+
+        <!-- 3. TMDB & Cache -->
         <SettingsTMDBTab v-else-if="activeTab === 'tmdb'" />
+
+        <!-- 4. WeCom & Alerts -->
         <SettingsWeComTab v-else-if="activeTab === 'wecom'" />
-        <SettingsUploadsTab v-else-if="activeTab === 'uploads'" />
-        <SettingsCMSTab v-else-if="activeTab === 'cms'" />
-        <SettingsAdvancedTab v-else-if="activeTab === 'advanced'" />
-        <SettingsUsersTab v-else-if="activeTab === 'users'" />
+
+        <!-- 5. Network, Logging & CMS Migration -->
+        <div v-else-if="activeTab === 'system'" class="settings-group-stack">
+          <div class="pill-row">
+            <button type="button" class="pill" :class="{ active: systemSub === 'network' }" @click="systemSub = 'network'">
+              <Globe :size="13" /> 出站代理与日志留存
+            </button>
+            <button type="button" class="pill" :class="{ active: systemSub === 'cms' }" @click="systemSub = 'cms'">
+              <GitMerge :size="13" /> CMS 兼容与无损迁移
+            </button>
+          </div>
+          <SettingsAdvancedTab v-if="systemSub === 'network'" />
+          <SettingsCMSTab v-else />
+        </div>
+
+        <!-- 6. Users & RBAC -->
+        <SettingsUsersTab v-else />
       </div>
     </div>
   </div>
@@ -120,7 +135,7 @@ function iconFor(id: SettingsTab) {
 
 .settings-nav {
   position: sticky;
-  top: calc(var(--topbar-height) + 28px);
+  top: calc(var(--topbar-height) + 16px);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -128,61 +143,65 @@ function iconFor(id: SettingsTab) {
 }
 
 .settings-nav-item {
-  width: 100%;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
-  padding: 10px 12px;
-  border: 0;
-  border-radius: 12px;
+  padding: 10px 11px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--text-secondary);
   text-align: left;
-  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+  transition: background 0.14s ease, border-color 0.14s ease;
 }
 
 .settings-nav-item:hover {
-  background: var(--bg-elevated);
-  color: var(--text-primary);
+  background: var(--bg-inset);
 }
 
 .settings-nav-item.active {
-  background: var(--accent-grad);
-  color: #ffffff;
-  box-shadow: 0 8px 18px rgba(37, 99, 235, 0.24);
-}
-
-.settings-nav-item.active .settings-nav-copy span {
-  color: rgba(255, 255, 255, 0.8);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
 }
 
 .settings-nav-icon {
+  margin-top: 2px;
+  color: var(--text-muted);
   flex-shrink: 0;
+}
+
+.settings-nav-item.active .settings-nav-icon {
+  color: var(--accent);
 }
 
 .settings-nav-copy {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
 }
 
 .settings-nav-copy strong {
   font-size: 13px;
   font-weight: 600;
-  color: inherit;
+  color: var(--text-primary);
+}
+
+.settings-nav-item.active .settings-nav-copy strong {
+  color: var(--accent);
 }
 
 .settings-nav-copy span {
   font-size: 11px;
   color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.35;
 }
 
-.settings-body {
+.settings-body,
+.settings-group-stack {
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
 @media (max-width: 960px) {
@@ -198,9 +217,8 @@ function iconFor(id: SettingsTab) {
   }
 
   .settings-nav-item {
-    width: auto;
     flex-shrink: 0;
-    padding: 8px 12px;
+    align-items: center;
   }
 
   .settings-nav-copy span {

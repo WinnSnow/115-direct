@@ -48,16 +48,16 @@ const navGroups: Array<{ title: string; items: NavItem[] }> = [
     items: [
       {
         id: 'ingest',
-        label: '转存与同步',
-        shortLabel: '转存',
+        label: '入库与追更',
+        shortLabel: '入库',
         group: '媒体链路',
         badge: () => appStore.badges.activeIngest,
         badgeTone: 'info',
       },
       {
-        id: 'organize',
-        label: '媒体整理',
-        shortLabel: '整理',
+        id: 'library',
+        label: '媒体库与整理',
+        shortLabel: '媒体库',
         group: '媒体链路',
         badge: () => appStore.badges.waitingMatch + appStore.badges.pendingReviews + appStore.badges.failedExecutions,
         badgeTone: 'warn',
@@ -65,22 +65,16 @@ const navGroups: Array<{ title: string; items: NavItem[] }> = [
     ],
   },
   {
-    title: '存储与观测',
+    title: '策略与运维',
     items: [
-      { id: 'files', label: '目录与诊断', shortLabel: '目录', group: '存储与观测' },
-      { id: 'observability', label: '观测与记录', shortLabel: '观测', group: '存储与观测' },
-    ],
-  },
-  {
-    title: '规则与系统',
-    items: [
-      { id: 'policies', label: '整理策略', shortLabel: '策略', group: '规则与系统' },
-      { id: 'settings', label: '系统设置', shortLabel: '设置', group: '规则与系统' },
+      { id: 'policies', label: '规则与策略', shortLabel: '规则', group: '策略与运维' },
+      { id: 'observability', label: '诊断与观测', shortLabel: '诊断', group: '策略与运维' },
+      { id: 'settings', label: '系统设置', shortLabel: '设置', group: '策略与运维' },
     ],
   },
 ]
 
-const mobileTabIds: RouteSection[] = ['dashboard', 'ingest', 'organize', 'files']
+const mobileTabIds: RouteSection[] = ['dashboard', 'ingest', 'library', 'observability']
 const mobileDrawerOpen = ref(false)
 const userMenuOpen = ref(false)
 
@@ -106,10 +100,9 @@ function iconFor(id: RouteSection) {
   const map = {
     dashboard: LayoutDashboard,
     ingest: ArrowDownToLine,
-    organize: WandSparkles,
-    files: FolderTree,
-    observability: Activity,
+    library: FolderTree,
     policies: SlidersHorizontal,
+    observability: Activity,
     settings: Settings,
     demo: LayoutDashboard,
   }
@@ -123,9 +116,11 @@ function go(section: RouteSection, sub = '') {
 }
 
 function openAlerts() {
-  if (appStore.badges.failedExecutions > 0) go('organize', 'executions')
-  else if (appStore.badges.pendingReviews > 0) go('organize', 'reviews')
-  else go('organize', 'records')
+  if (appStore.badges.failedExecutions > 0 || appStore.badges.pendingReviews > 0 || appStore.badges.waitingMatch > 0) {
+    go('library', 'attention')
+  } else {
+    go('library', 'records')
+  }
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
@@ -378,7 +373,7 @@ onBeforeUnmount(() => {
         <div v-if="appStore.badges.pendingReviews > 0" class="global-banner warn">
           <AlertTriangle :size="16" />
           <span>有 <strong>{{ appStore.badges.pendingReviews }}</strong> 条云端或本地缺失记录等待安全删除确认，系统未自动删除任何文件。</span>
-          <button type="button" class="btn btn-sm" @click="go('organize', 'reviews')">前往审核</button>
+          <button type="button" class="btn btn-sm" @click="go('library', 'attention')">前往审核</button>
         </div>
       </div>
 
@@ -398,7 +393,7 @@ onBeforeUnmount(() => {
         @click="go(id)"
       >
         <component :is="iconFor(id)" :size="18" />
-        <span>{{ id === 'dashboard' ? '总览' : id === 'ingest' ? '转存' : id === 'organize' ? '整理' : '目录' }}</span>
+        <span>{{ id === 'dashboard' ? '总览' : id === 'ingest' ? '入库' : id === 'library' ? '媒体库' : '诊断' }}</span>
       </button>
     </nav>
   </div>

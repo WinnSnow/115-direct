@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { Cloud, FileVideo, Folder, Plus, RefreshCw, Settings, Trash2, Upload } from 'lucide-vue-next'
+import { Cloud, FileVideo, Folder, Plus, RefreshCw, Settings, Trash2, Upload, X } from 'lucide-vue-next'
 import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ingestApi } from '../../api/endpoints'
 import type { UploadConfig, UploadSession, UploadTask } from '../../api/types'
 import StatusBadge from '../../components/StatusBadge.vue'
-import { navigateTo } from '../../router'
 import { canWrite, openDirectoryPicker, pushToast, reportError } from '../../stores/app'
 import { formatBytes, formatDateTime } from '../../utils/format'
+import SettingsUploadsTab from '../settings/SettingsUploadsTab.vue'
 
 const RESUME_KEY = 'direct-v2-upload-sessions'
 const CHUNK_SIZE = 32 * 1024 * 1024
@@ -25,6 +25,7 @@ const overrideChannel = ref<'' | 'auto' | 'open_oauth' | 'cookie'>('')
 const sessions = ref<UploadSession[]>([])
 const tasks = ref<UploadTask[]>([])
 const dragging = ref(false)
+const showConfigModal = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 const activeFiles = new Map<string, Promise<void>>()
 let timer = 0
@@ -288,8 +289,8 @@ onBeforeUnmount(() => window.clearInterval(timer))
         </div>
 
         <div v-if="!config.enabled" class="callout warn" style="width: 100%">
-          <span>本地上传服务尚未启用，请先在上传设置中启用并配置 115 目标目录。</span>
-          <button type="button" class="btn btn-sm" @click="navigateTo('settings', 'uploads')">前往配置</button>
+          <span>本地上传服务尚未启用，请点击右侧按钮启用并配置 115 目标目录。</span>
+          <button type="button" class="btn btn-sm" @click="showConfigModal = true">打开上传监控配置</button>
         </div>
       </section>
 
@@ -307,10 +308,28 @@ onBeforeUnmount(() => window.clearInterval(timer))
           <div><dt>默认通道</dt><dd>{{ config.channel }}</dd></div>
           <div><dt>扫描 / 稳定等待</dt><dd class="num">{{ config.scan_interval_seconds }}s / {{ config.stable_seconds }}s</dd></div>
         </dl>
-        <button type="button" class="btn btn-sm" style="margin-top: auto" @click="navigateTo('settings', 'uploads')">
-          <Settings :size="13" /> 修改上传设置
+        <button type="button" class="btn btn-sm" style="margin-top: auto" @click="showConfigModal = true">
+          <Settings :size="13" /> 修改上传监控配置
         </button>
       </aside>
+    </div>
+
+    <!-- Inline Upload Monitor Settings Modal (formerly Settings -> 上传监控) -->
+    <div v-if="showConfigModal" class="modal-backdrop" @click.self="showConfigModal = false; loadAll()">
+      <div class="modal-panel wide" role="dialog" aria-modal="true" aria-label="本地上传监控配置">
+        <div class="modal-header">
+          <div>
+            <span class="page-kicker">UPLOAD MONITOR CONFIG</span>
+            <h2 class="card-title">本地目录自动上传与通道配置</h2>
+          </div>
+          <button type="button" class="btn btn-ghost btn-icon" @click="showConfigModal = false; loadAll()">
+            <X :size="16" />
+          </button>
+        </div>
+        <div class="modal-body">
+          <SettingsUploadsTab />
+        </div>
+      </div>
     </div>
 
     <!-- Browser Resumable Sessions -->

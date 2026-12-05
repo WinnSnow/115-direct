@@ -144,6 +144,8 @@ const cardGradients = [
   'linear-gradient(145deg, #d97706, #78350f 60%, #1c1917)',
 ]
 
+const brokenPosters = reactive<Record<string, boolean>>({})
+
 function recordDisplayTitle(rec: OrganizationRecord): string {
   if (rec.output_path) {
     const segs = rec.output_path.split('/').filter(Boolean)
@@ -154,13 +156,36 @@ function recordDisplayTitle(rec: OrganizationRecord): string {
   return rec.name.replace(/\.[^.]+$/, '')
 }
 
+function posterURLFor(rec: OrganizationRecord): string {
+  if (!rec.output_path && !rec.tmdb_id) return ''
+  return organizeApi.mediaPosterURL({
+    output_path: rec.output_path,
+    kind: rec.kind,
+    tmdb_id: rec.tmdb_id,
+  })
+}
+
+// Deduplicate consecutive episodes of the same show so the Media Wall showcases up to 8 distinct works.
+const wallRecords = computed(() => {
+  const seen = new Set<string>()
+  const out: OrganizationRecord[] = []
+  for (const rec of recentRecords.value) {
+    const key = rec.tmdb_id ? `${rec.kind || 'media'}:${rec.tmdb_id}` : recordDisplayTitle(rec).toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(rec)
+    if (out.length >= 8) break
+  }
+  return out
+})
+
 async function loadData() {
   const [jobsRes, reviewsRes, execRes, logsRes, recRes, evRes, linksRes, dirRes] = await Promise.allSettled([
     ingestApi.listJobs(),
     organizeApi.reviews(),
     organizeApi.executions(),
     observabilityApi.logs({ limit: 6, offset: 0 }),
-    organizeApi.records({ limit: 8, offset: 0 }),
+    organizeApi.records({ limit: 40, offset: 0 }),
     playbackApi.events(),
     organizeApi.mediaLinks(),
     settingsApi.getDirectories(),
@@ -464,7 +489,7 @@ onBeforeUnmount(() => window.clearInterval(pollTimer))
       <!-- Gauge 3: Pipeline Health Donut -->
       <article
         class="card gauge-card clickable"
-        @click="navigateTo('organize', failedExecutions.length ? 'executions' : pendingReviews.length ? 'reviews' : 'records')"
+        @click="navigateTo('library', failedExecutions.length || pendingReviews.length ? 'attention' : 'records')"
       >
         <div class="gauge-head">
           <div>
@@ -610,7 +635,7 @@ onBeforeUnmount(() => window.clearInterval(pollTimer))
             <button
               type="button"
               class="pipe-node"
-              @click="navigateTo('organize', failedExecutions.length ? 'executions' : 'records')"
+              @click="navigateTo('library', failedExecutions.length ? 'attention' : 'records')"
             >
               <span class="tile-icon violet"><WandSparkles :size="16" /></span>
               <div>
@@ -619,7 +644,7 @@ onBeforeUnmount(() => window.clearInterval(pollTimer))
               </div>
             </button>
             <ArrowRight :size="14" class="pipe-arrow" />
-            <button type="button" class="pipe-node" @click="navigateTo('files')">
+            <button type="button" class="pipe-node" @click="navigateTo('library', 'files')">
               <span class="tile-icon cyan"><HardDrive :size="16" /></span>
               <div>
                 <strong>STRM 本地库</strong>
@@ -644,20 +669,29 @@ onBeforeUnmount(() => window.clearInterval(pollTimer))
               <h2 class="card-title">近期入库媒体墙</h2>
               <p class="card-desc">展示最近完成整理的影片与剧集，点击任意卡片即可执行单文件 302 播放诊断</p>
             </div>
-            <button type="button" class="btn btn-sm" @click="navigateTo('organize', 'records')">
+            <button type="button" class="btn btn-sm" @click="navigateTo('library', 'records')">
               全部整理记录 →
             </button>
           </div>
 
-          <div v-if="recentRecords.length" class="shelf-grid">
+          <div v-if="wallRecords.length" class="shelf-grid">
             <button
-              v-for="(rec, idx) in recentRecords"
+              v-for="(rec, idx) in wallRecords"
               :key="rec.id"
               type="button"
               class="poster-card"
               @click="openQuickDiagnose(rec)"
             >
               <div class="poster-art" :style="{ background: cardGradients[idx % cardGradients.length] }">
+                <img
+                  v-if="!brokenPosters[rec.id] && posterURLFor(rec)"
+                  :src="posterURLFor(rec)"
+                  :alt="recordDisplayTitle(rec)"
+                  class="poster-img"
+                  loading="lazy"
+                  @error="brokenPosters[rec.id] = true"
+                />
+                <div class="poster-scrim" />
                 <div class="poster-tags">
                   <span v-if="formatSeasonEpisode(rec.season, rec.episode, rec.episode_end)" class="poster-tag">
                     {{ formatSeasonEpisode(rec.season, rec.episode, rec.episode_end) }}
@@ -754,7 +788,7 @@ onBeforeUnmount(() => window.clearInterval(pollTimer))
               :key="rev.id"
               type="button"
               class="warn-row"
-              @click="navigateTo('organize', 'reviews')"
+              @click="navigateTo('library', 'attention')"
             >
               <AlertTriangle :size="14" />
               <div>
@@ -769,7 +803,7 @@ onBeforeUnmount(() => window.clearInterval(pollTimer))
               type="button"
               class="btn btn-sm"
               style="width: 100%"
-              @click="navigateTo('organize', 'executions')"
+              @click="navigateTo('library', 'attention')"
             >
               查看全部 {{ failedExecutions.length }} 条失败执行步骤
             </button>
@@ -805,7 +839,7 @@ onBeforeUnmount(() => window.clearInterval(pollTimer))
               <Sparkles :size="15" />
               <span>全库补全刮削</span>
             </button>
-            <button type="button" class="op-btn" @click="navigateTo('settings', 'advanced')">
+            <button type="button" class="op-btn" @click="navigateTo('settings', 'system')">
               <Wifi :size="15" />
               <span>网络代理探测</span>
             </button>
@@ -881,7 +915,7 @@ onBeforeUnmount(() => window.clearInterval(pollTimer))
           </div>
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn" @click="diagModal.record = null; navigateTo('files', 'diagnose')">打开链路诊断中心</button>
+          <button type="button" class="btn" @click="diagModal.record = null; navigateTo('observability', 'diagnose')">打开链路诊断中心</button>
           <button type="button" class="btn btn-primary" :disabled="diagModal.busy" @click="openQuickDiagnose(diagModal.record)">
             <RefreshCw :size="14" :class="{ spin: diagModal.busy }" /> 重新诊断
           </button>
@@ -1247,14 +1281,39 @@ onBeforeUnmount(() => window.clearInterval(pollTimer))
 }
 
 .poster-art {
-  height: 108px;
+  position: relative;
+  aspect-ratio: 2 / 3;
   padding: 10px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
+  overflow: hidden;
+}
+
+.poster-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center top;
+  transition: transform 0.25s ease;
+}
+
+.poster-card:hover .poster-img {
+  transform: scale(1.04);
+}
+
+.poster-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.35) 0%, rgba(15, 23, 42, 0.04) 45%, rgba(15, 23, 42, 0.55) 100%);
+  pointer-events: none;
 }
 
 .poster-tags {
+  position: relative;
+  z-index: 1;
   display: flex;
   gap: 4px;
   flex-wrap: wrap;
@@ -1267,16 +1326,19 @@ onBeforeUnmount(() => window.clearInterval(pollTimer))
   color: #ffffff;
   padding: 2px 7px;
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.36);
+  background: rgba(0, 0, 0, 0.48);
   backdrop-filter: blur(8px);
 }
 
 .poster-play {
+  position: relative;
+  z-index: 1;
   align-self: flex-end;
   width: 30px;
   height: 30px;
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.24);
+  background: rgba(15, 23, 42, 0.52);
+  border: 1px solid rgba(255, 255, 255, 0.3);
   backdrop-filter: blur(8px);
   color: #ffffff;
   display: grid;

@@ -96,6 +96,7 @@ func (s *Server) Handler() http.Handler {
 		api.Get("/api/v1/files/strm", s.browseSTRM)
 		api.Get("/api/v1/files/strm/content", s.readSTRM)
 		api.Get("/api/v1/media", s.mediaLinks)
+		api.Get("/api/v1/media/poster", s.mediaPoster)
 		api.Post("/api/v1/organize/preview", s.organizePreview)
 		api.Post("/api/v1/organize/execute", s.organizeExecute)
 		api.Post("/api/v1/organize/correction/preview", s.correctionPreview)

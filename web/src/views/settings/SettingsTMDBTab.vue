@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { Check, Database, RefreshCw, ShieldAlert, Wifi } from 'lucide-vue-next'
-import { onMounted, reactive, ref } from 'vue'
-import { settingsApi } from '../../api/endpoints'
-import type { RecognitionSettings } from '../../api/types'
-import { navigateTo } from '../../router'
+import { Check, Database, RefreshCw, Search, ShieldAlert, Trash2, Wifi, X } from 'lucide-vue-next'
+import { computed, onMounted, reactive, ref } from 'vue'
+import { observabilityApi, settingsApi } from '../../api/endpoints'
+import type { RecognitionCacheEntry, RecognitionSettings } from '../../api/types'
 import { isAdmin, pushToast, reportError } from '../../stores/app'
+import { formatBytes, formatDateTime } from '../../utils/format'
 
 const tmdbToken = ref('')
 const hasSavedToken = ref(false)
@@ -22,6 +22,55 @@ const rec = reactive<RecognitionSettings>({
 const maxMB = ref(64)
 const savingRec = ref(false)
 const loading = ref(false)
+
+// Embedded Recognition Cache Explorer (consolidated from old Observability -> 识别缓存)
+const cacheItems = ref<RecognitionCacheEntry[]>([])
+const cacheTotal = ref(0)
+const cacheQuery = ref('')
+const cachePage = ref(1)
+const cachePageSize = 30
+const cacheLoading = ref(false)
+const clearCacheDialog = ref(false)
+const cacheTotalPages = computed(() => Math.max(1, Math.ceil(cacheTotal.value / cachePageSize)))
+
+async function loadCache() {
+  cacheLoading.value = true
+  try {
+    const res = await observabilityApi.cacheEntries({
+      q: cacheQuery.value.trim() || undefined,
+      limit: cachePageSize,
+      offset: (cachePage.value - 1) * cachePageSize,
+    })
+    cacheItems.value = res.items || []
+    cacheTotal.value = res.total || 0
+  } catch (err) {
+    reportError(err, '读取识别缓存条目失败')
+  } finally {
+    cacheLoading.value = false
+  }
+}
+
+async function deleteCacheEntry(entry: RecognitionCacheEntry) {
+  try {
+    await observabilityApi.deleteCache(entry.key)
+    pushToast(`已删除缓存：${entry.label || entry.key}`, 'ok')
+    await loadCache()
+  } catch (err) {
+    reportError(err, '删除缓存条目失败')
+  }
+}
+
+async function confirmClearAllCache() {
+  try {
+    await observabilityApi.deleteCache('all', true)
+    clearCacheDialog.value = false
+    pushToast('已清空全部 TMDB 识别缓存', 'ok')
+    cachePage.value = 1
+    await loadCache()
+  } catch (err) {
+    reportError(err, '清空缓存失败')
+  }
+}
 
 async function load() {
   loading.value = true
@@ -96,6 +145,7 @@ async function saveRecognition() {
 
 onMounted(() => {
   void load()
+  void loadCache()
 })
 </script>
 
@@ -162,9 +212,6 @@ onMounted(() => {
           <h3 class="card-title">识别元数据缓存策略</h3>
           <p class="card-desc">控制本地 SQLite 识别缓存的保留周期与容量上限，减少重复请求 TMDB API。</p>
         </div>
-        <button type="button" class="btn btn-sm" @click="navigateTo('observability', 'cache')">
-          <Database :size="14" /> 管理缓存条目
-        </button>
       </div>
 
       <div class="switch-row" style="margin-bottom: 14px">
@@ -226,6 +273,90 @@ onMounted(() => {
         <button type="button" class="btn btn-primary" :disabled="!isAdmin || savingRec" @click="saveRecognition">
           <Check :size="15" /> {{ savingRec ? '保存中…' : '保存缓存策略' }}
         </button>
+      </div>
+    </section>
+
+    <!-- Embedded Recognition Cache Entries Table -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title" style="display: inline-flex; align-items: center; gap: 6px">
+            <Database :size="15" /> 已缓存识别条目（共 {{ cacheTotal }} 条）
+          </h3>
+          <p class="card-desc">检索、单条删除或一键清空本地 TMDB 作品/季集缓存，改完策略可直接在同屏清理生效。</p>
+        </div>
+        <div class="page-actions">
+          <label class="search-box" style="max-width: 240px">
+            <Search :size="13" />
+            <input v-model="cacheQuery" class="input" placeholder="搜索片名或缓存键…" @keyup.enter="cachePage = 1; loadCache()" />
+          </label>
+          <button type="button" class="btn btn-sm" :disabled="cacheLoading" @click="loadCache">
+            <RefreshCw :size="13" :class="{ spin: cacheLoading }" /> 刷新
+          </button>
+          <button type="button" class="btn btn-danger btn-sm" :disabled="!isAdmin || !cacheTotal" @click="clearCacheDialog = true">
+            <Trash2 :size="13" /> 清空全部
+          </button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>条目名称</th>
+              <th>类型</th>
+              <th>命中</th>
+              <th>大小</th>
+              <th>到期时间</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="entry in cacheItems" :key="entry.key">
+              <td>
+                <strong>{{ entry.label || entry.key }}</strong>
+                <div class="field-help mono">{{ entry.key }}</div>
+              </td>
+              <td><span class="chip">{{ entry.kind }}</span></td>
+              <td class="num">{{ entry.hits }}</td>
+              <td class="num">{{ formatBytes(entry.bytes) }}</td>
+              <td class="num">{{ formatDateTime(entry.expires_at) }}</td>
+              <td>
+                <button type="button" class="btn btn-danger btn-sm" :disabled="!isAdmin" @click="deleteCacheEntry(entry)">
+                  <Trash2 :size="13" /> 删除
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-if="!cacheItems.length && !cacheLoading" class="empty-state"><strong>暂无识别缓存</strong></div>
+      </div>
+
+      <div v-if="cacheTotal > cachePageSize" class="pagination" style="margin-top: 10px">
+        <span class="num">第 {{ cachePage }} / {{ cacheTotalPages }} 页</span>
+        <div class="pagination-controls">
+          <button type="button" class="btn btn-sm" :disabled="cachePage <= 1" @click="cachePage--; loadCache()">上一页</button>
+          <button type="button" class="btn btn-sm" :disabled="cachePage >= cacheTotalPages" @click="cachePage++; loadCache()">下一页</button>
+        </div>
+      </div>
+
+      <div v-if="clearCacheDialog" class="modal-backdrop" @click.self="clearCacheDialog = false">
+        <div class="modal-panel narrow" role="dialog" aria-modal="true" aria-label="确认清空缓存">
+          <div class="modal-header">
+            <div>
+              <span class="page-kicker">CLEAR CACHE</span>
+              <h2 class="card-title">确认清空全部识别缓存？</h2>
+            </div>
+            <button type="button" class="btn btn-ghost btn-icon" @click="clearCacheDialog = false"><X :size="16" /></button>
+          </div>
+          <div class="modal-body">
+            <p class="field-help">清空后，后续整理和 TMDB 预览会重新向 TMDB 请求最新元数据，不影响已落盘的媒体与 NFO。</p>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn" @click="clearCacheDialog = false">取消</button>
+            <button type="button" class="btn btn-danger-solid" @click="confirmClearAllCache">确认清空</button>
+          </div>
+        </div>
       </div>
     </section>
 

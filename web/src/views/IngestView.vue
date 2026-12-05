@@ -22,9 +22,9 @@ function switchTab(tab: IngestTab) {
   <div class="page-stack">
     <div class="page-header">
       <div class="page-header-copy">
-        <span class="page-kicker">INGEST & SYNC</span>
-        <h1 class="page-title">转存与同步</h1>
-        <p class="page-subtitle">统一管理 115 分享链接转存、分享追更订阅、本地媒体断点续传与 115 分类库定时同步。</p>
+        <span class="page-kicker">INGEST & SUBSCRIPTIONS</span>
+        <h1 class="page-title">入库与追更</h1>
+        <p class="page-subtitle">统一管理 115 分享转存与历史归档、连载追更订阅、本地断点上传监控与媒体库手动同步。</p>
       </div>
       <div class="tab-bar" role="tablist">
         <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'transfers' }" @click="switchTab('transfers')">

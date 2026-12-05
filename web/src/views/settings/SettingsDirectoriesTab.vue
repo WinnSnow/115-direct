@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { Check, FolderOpen, RefreshCw, ShieldAlert } from 'lucide-vue-next'
+import { Check, Clock, FolderOpen, RefreshCw, ShieldAlert } from 'lucide-vue-next'
 import { onMounted, reactive, ref } from 'vue'
 import { settingsApi } from '../../api/endpoints'
 import type { DirectorySettings } from '../../api/types'
+import { navigateTo } from '../../router'
 import { isAdmin, openDirectoryPicker, pushToast, reportError } from '../../stores/app'
 
 const dirs = reactive<DirectorySettings>({
@@ -14,26 +15,16 @@ const dirs = reactive<DirectorySettings>({
   playback_port: 8097,
 })
 
-const syncCfg = reactive({
-  enabled: true,
-  interval_minutes: 5,
-})
-
 const loading = ref(false)
 const savingDirs = ref(false)
-const savingSync = ref(false)
 
 async function load() {
   loading.value = true
   try {
-    const [d, s] = await Promise.all([settingsApi.getDirectories(), settingsApi.getSync()])
+    const d = await settingsApi.getDirectories()
     if (d) Object.assign(dirs, d)
-    if (s) {
-      syncCfg.enabled = Boolean(s.enabled)
-      syncCfg.interval_minutes = s.interval_minutes || 5
-    }
   } catch (err) {
-    reportError(err, '读取目录与同步配置失败')
+    reportError(err, '读取目录配置失败')
   } finally {
     loading.value = false
   }
@@ -55,21 +46,6 @@ async function saveDirectories() {
     reportError(err, '保存目录配置失败')
   } finally {
     savingDirs.value = false
-  }
-}
-
-async function saveSync() {
-  savingSync.value = true
-  try {
-    await settingsApi.put('sync', {
-      enabled: syncCfg.enabled,
-      interval_minutes: Math.max(1, Math.min(1440, Number(syncCfg.interval_minutes) || 5)),
-    })
-    pushToast('定时自动同步配置已保存', 'ok')
-  } catch (err) {
-    reportError(err, '保存自动同步配置失败')
-  } finally {
-    savingSync.value = false
   }
 }
 
@@ -215,64 +191,19 @@ onMounted(() => {
         </div>
       </div>
 
-      <div class="toolbar" style="margin-top: 16px; justify-content: flex-end">
+      <div class="toolbar" style="margin-top: 16px; justify-content: space-between; gap: 10px">
+        <button type="button" class="btn btn-sm" @click="navigateTo('policies', 'scheduler')">
+          <Clock :size="14" /> 定时同步与后台调度请在「规则与策略 → 定时调度」调整 →
+        </button>
         <button type="button" class="btn btn-primary" :disabled="!isAdmin || savingDirs" @click="saveDirectories">
           <Check :size="15" /> {{ savingDirs ? '保存中…' : '保存目录设置' }}
         </button>
       </div>
     </section>
 
-    <!-- Automatic Sync Schedule -->
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <h3 class="card-title">自动增量同步计划</h3>
-          <p class="card-desc">后台周期性扫描 115 媒体库变化并更新本地 STRM 映射。</p>
-        </div>
-      </div>
-
-      <div class="switch-row" style="margin-bottom: 14px">
-        <div class="switch-copy">
-          <strong>启用后台定时增量同步</strong>
-          <small>关闭后仅在你手动点击同步或企业微信菜单触发时执行扫描。</small>
-        </div>
-        <button
-          type="button"
-          class="switch"
-          :class="{ on: syncCfg.enabled }"
-          role="switch"
-          :aria-checked="syncCfg.enabled"
-          :disabled="!isAdmin"
-          @click="syncCfg.enabled = !syncCfg.enabled"
-        />
-      </div>
-
-      <div class="form-grid">
-        <div class="field">
-          <label class="field-label" for="sync-interval">同步间隔（分钟，1 ~ 1440）</label>
-          <input
-            id="sync-interval"
-            v-model.number="syncCfg.interval_minutes"
-            type="number"
-            min="1"
-            max="1440"
-            class="input num"
-            :disabled="!isAdmin || !syncCfg.enabled"
-          />
-          <span class="field-help">建议设置为 5~30 分钟，兼顾实时性与 115 接口频控安全。</span>
-        </div>
-      </div>
-
-      <div class="toolbar" style="margin-top: 16px; justify-content: flex-end">
-        <button type="button" class="btn btn-primary" :disabled="!isAdmin || savingSync" @click="saveSync">
-          <Check :size="15" /> {{ savingSync ? '保存中…' : '保存自动同步设置' }}
-        </button>
-      </div>
-    </section>
-
     <div v-if="!isAdmin" class="callout warn">
       <ShieldAlert :size="16" />
-      <span>仅管理员可修改目录路径与自动同步计划。</span>
+      <span>仅管理员可修改 115 目录与本地路径配置。</span>
     </div>
   </div>
 </template>
