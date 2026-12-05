@@ -18,6 +18,7 @@ import (
 type PlaybackEvent struct {
 	Time          time.Time `json:"time"`
 	MediaID       string    `json:"media_id"`
+	MediaName     string    `json:"media_name,omitempty"`
 	Client        string    `json:"client"`
 	Entry         string    `json:"entry"`
 	Mode          string    `json:"mode"`
@@ -29,6 +30,7 @@ type PlaybackEvent struct {
 	Stage         string    `json:"stage,omitempty"`
 	PositionTicks int64     `json:"position_ticks,omitempty"`
 	PlayMethod    string    `json:"play_method,omitempty"`
+	Updates       int       `json:"updates,omitempty"`
 }
 
 type Diagnostic struct {
@@ -107,11 +109,12 @@ func (g *Gateway) recordDelivery(r *http.Request, id, mode string, status int, r
 		requestID = timing.id
 		timing.mediaID = id
 	}
-	slog.Info("media delivery", "request_id", requestID, "media", id, "mode", mode, "cdn_host", host, "client", clientName(r), "status", status, "cache", result.Cache, "attempts", result.Attempts, "stage", result.Stage, "backend_probe", probe)
+	client := g.resolveClientName(r)
+	slog.Info("media delivery", "request_id", requestID, "media", id, "mode", mode, "cdn_host", host, "client", client, "status", status, "cache", result.Cache, "attempts", result.Attempts, "stage", result.Stage, "backend_probe", probe)
 	if probe {
 		return
 	}
-	e := PlaybackEvent{Time: time.Now().UTC(), MediaID: id, Client: clientName(r), Entry: mediaRoutePath(r.URL.Path), Mode: mode, Status: status, CDNHost: host, Cache: result.Cache, Attempts: result.Attempts, ProbeStatus: result.ProbeStatus, Stage: result.Stage}
+	e := PlaybackEvent{Time: time.Now().UTC(), MediaID: id, Client: client, Entry: mediaRoutePath(r.URL.Path), Mode: mode, Status: status, CDNHost: host, Cache: result.Cache, Attempts: result.Attempts, ProbeStatus: result.ProbeStatus, Stage: result.Stage}
 	g.addEvent(e)
 	g.Store.Audit(r.Context(), "playback", fmt.Sprintf("%s media=%s client=%s status=%d cdn=%s stage=%s", mode, id, e.Client, status, host, result.Stage))
 }
@@ -119,6 +122,26 @@ func (g *Gateway) recordDelivery(r *http.Request, id, mode string, status int, r
 func (g *Gateway) addEvent(e PlaybackEvent) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if e.Mode == "client_progress" {
+		// Coalesce consecutive progress heartbeats for the same media & client
+		// so 10-second Jellyfin heartbeats don't flood out 302 redirect history.
+		for i := len(g.events) - 1; i >= 0; i-- {
+			if g.events[i].MediaID != e.MediaID {
+				continue
+			}
+			if g.events[i].Mode == "client_progress" && g.events[i].Client == e.Client {
+				updates := g.events[i].Updates
+				if updates < 1 {
+					updates = 1
+				}
+				e.Updates = updates + 1
+				g.events = append(g.events[:i], g.events[i+1:]...)
+				g.events = append(g.events, e)
+				return
+			}
+			break
+		}
+	}
 	if len(g.events) >= 200 {
 		g.events = append(g.events[:0], g.events[1:]...)
 	}
@@ -182,5 +205,5 @@ func (g *Gateway) observePlayback(r *http.Request) {
 	if strings.HasSuffix(path, "/stopped") {
 		mode = "client_stopped"
 	}
-	g.addEvent(PlaybackEvent{Time: time.Now().UTC(), MediaID: id, Client: clientName(r), Entry: path, Mode: mode, PositionTicks: event.PositionTicks, PlayMethod: cleanClient(event.PlayMethod), Stage: "client_report"})
+	g.addEvent(PlaybackEvent{Time: time.Now().UTC(), MediaID: id, Client: g.resolveClientName(r), Entry: path, Mode: mode, PositionTicks: event.PositionTicks, PlayMethod: cleanClient(event.PlayMethod), Stage: "client_report"})
 }

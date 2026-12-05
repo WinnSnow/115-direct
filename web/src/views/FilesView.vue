@@ -36,6 +36,7 @@ import StatusBadge from '../components/StatusBadge.vue'
 import { navigateTo, route } from '../router'
 import { canWrite, isAdmin, pushToast, reportError } from '../stores/app'
 import { formatBytes, formatDateTime } from '../utils/format'
+import { formatClientLabel, formatPlaybackDetail, playbackEventMeta } from '../utils/playback'
 
 type FilesTab = 'output' | 'pending' | 'pan' | 'diagnose'
 type ProbeService = 'pan_direct' | 'pan' | 'tmdb' | 'images' | 'jellyfin' | 'wecom'
@@ -94,6 +95,13 @@ const diagSTRMContent = ref('')
 const recentSTRMs = ref<Array<{ label: string; relPath: string }>>([])
 const playbackEvents = ref<PlaybackEvent[]>([])
 const eventsLoading = ref(false)
+const hideProgressEvents = ref(true)
+const visiblePlaybackEvents = computed(() => {
+  const list = hideProgressEvents.value
+    ? playbackEvents.value.filter(ev => ev.mode !== 'client_progress')
+    : playbackEvents.value
+  return list.slice(0, 20)
+})
 
 const probeServices: Array<{ id: ProbeService; label: string; desc: string }> = [
   { id: 'pan_direct', label: '115 CDN 直链签名', desc: '抽检媒体库 302 签发耗时' },
@@ -218,7 +226,7 @@ async function loadPlaybackEvents() {
   eventsLoading.value = true
   try {
     const res = await playbackApi.events()
-    playbackEvents.value = (res.items || []).slice(0, 20)
+    playbackEvents.value = res.items || []
   } catch {
     // non-fatal
   } finally {
@@ -983,9 +991,13 @@ onMounted(async () => {
           <div>
             <span class="page-kicker">RECENT 302 PLAYBACK STREAM</span>
             <h2 class="card-title">近期 302 播放与重定向事件流</h2>
-            <p class="card-desc">实时展示 Jellyfin / Infuse / VidHub 经本网关发起的 302 原画直链播放记录。</p>
+            <p class="card-desc">按时间倒序（最新在上）展示播放器通过 9096 网关发起的 302 原画直链与开播记录。</p>
           </div>
           <div class="page-actions">
+            <label class="check-label" style="margin-right: 4px">
+              <input v-model="hideProgressEvents" type="checkbox" />
+              仅看关键节点（隐藏进度心跳）
+            </label>
             <button type="button" class="btn btn-sm" @click="navigateTo('observability', 'playback')">查看全部记录</button>
             <button type="button" class="btn btn-sm" :disabled="eventsLoading" @click="loadPlaybackEvents">
               <RefreshCw :size="13" :class="{ spin: eventsLoading }" /> 刷新
@@ -997,30 +1009,33 @@ onMounted(async () => {
           <table class="data-table">
             <thead>
               <tr>
-                <th>时间</th>
-                <th>媒体 ID</th>
+                <th>时间（最新在上）</th>
+                <th>影片</th>
                 <th>客户端</th>
-                <th>模式 / 阶段</th>
-                <th>CDN 节点</th>
-                <th>HTTP</th>
+                <th>事件类型</th>
+                <th>CDN 节点 / 播放详情</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(ev, idx) in playbackEvents" :key="idx">
+              <tr v-for="(ev, idx) in visiblePlaybackEvents" :key="idx">
                 <td class="num">{{ formatDateTime(ev.time || ev.created_at) }}</td>
-                <td class="mono">{{ ev.media_id || '-' }}</td>
-                <td>{{ (ev.client as string) || '-' }}</td>
+                <td>
+                  <div class="ev-media-cell">
+                    <strong>{{ ev.media_name || ev.media_id || '-' }}</strong>
+                    <small v-if="ev.media_name && ev.media_id" class="mono">{{ ev.media_id }}</small>
+                  </div>
+                </td>
+                <td><span class="chip">{{ formatClientLabel(ev.client) }}</span></td>
                 <td>
                   <StatusBadge
-                    :status="ev.mode === 'cdn_redirect' || ev.stage === 'redirect_ready' ? 'completed' : 'info'"
-                    :label="ev.mode || ev.stage || '-'"
+                    :status="playbackEventMeta(ev).status"
+                    :label="playbackEventMeta(ev).label"
                   />
                 </td>
-                <td class="mono">{{ ev.cdn_host || '-' }}</td>
-                <td class="num">{{ ev.status || (ev.probe_status as number) || '-' }}</td>
+                <td class="mono" style="font-size: 12px">{{ formatPlaybackDetail(ev) }}</td>
               </tr>
-              <tr v-if="!playbackEvents.length">
-                <td colspan="6">
+              <tr v-if="!visiblePlaybackEvents.length">
+                <td colspan="5">
                   <div class="empty-state">
                     <strong>暂无近期播放事件</strong>
                     <span>在 Jellyfin 或播放器点播任意影片后，实时 302 重定向事件会立即在此出现。</span>
@@ -1574,6 +1589,24 @@ onMounted(async () => {
   font-size: 12.5px;
   color: var(--text-primary);
   cursor: pointer;
+}
+
+.ev-media-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ev-media-cell strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.ev-media-cell small {
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 .modal-diag-section {

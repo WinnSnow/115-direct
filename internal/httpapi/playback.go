@@ -66,5 +66,22 @@ func (s *Server) playbackEvents(w http.ResponseWriter, r *http.Request) {
 	if s.Gateway != nil {
 		items = s.Gateway.PlaybackEvents(r.URL.Query().Get("media_id"))
 	}
+	if s.Store != nil && len(items) > 0 {
+		names := map[string]string{}
+		for i := range items {
+			id := items[i].MediaID
+			if id == "" || items[i].MediaName != "" {
+				continue
+			}
+			name, ok := names[id]
+			if !ok {
+				if m, err := s.Store.GetMedia(r.Context(), id); err == nil && m != nil {
+					name = m.Name
+				}
+				names[id] = name
+			}
+			items[i].MediaName = name
+		}
+	}
 	writeJSON(w, 200, map[string]any{"items": items})
 }

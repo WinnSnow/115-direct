@@ -72,15 +72,60 @@ func mediaExtension(name string) string {
 	return ""
 }
 
-func clientName(r *http.Request) string {
-	name := queryFold(r.URL.Query(), "X-Emby-Client")
-	if name == "" {
-		name = r.Header.Get("X-Emby-Client")
+func jellyfinAuthClient(r *http.Request) string {
+	if r == nil {
+		return ""
 	}
-	if name != "" {
+	if name := queryFold(r.URL.Query(), "X-Emby-Client"); name != "" {
 		return cleanClient(name)
 	}
-	ua := strings.ToLower(r.UserAgent())
+	if name := r.Header.Get("X-Emby-Client"); name != "" {
+		return cleanClient(name)
+	}
+	for _, header := range []string{"X-Emby-Authorization", "Authorization"} {
+		auth := strings.TrimSpace(r.Header.Get(header))
+		if auth == "" {
+			continue
+		}
+		if idx := strings.IndexByte(auth, ' '); idx >= 0 {
+			scheme := strings.TrimSpace(auth[:idx])
+			if strings.EqualFold(scheme, "MediaBrowser") || strings.EqualFold(scheme, "Emby") {
+				auth = auth[idx+1:]
+			} else {
+				continue
+			}
+		}
+		var device string
+		for _, field := range strings.Split(auth, ",") {
+			parts := strings.SplitN(strings.TrimSpace(field), "=", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			k := strings.TrimSpace(parts[0])
+			v := strings.Trim(strings.TrimSpace(parts[1]), "\"")
+			if v == "" {
+				continue
+			}
+			if strings.EqualFold(k, "Client") {
+				return cleanClient(v)
+			}
+			if strings.EqualFold(k, "Device") && device == "" {
+				device = v
+			}
+		}
+		if device != "" {
+			return cleanClient(device)
+		}
+	}
+	return ""
+}
+
+func clientName(r *http.Request) string {
+	if name := jellyfinAuthClient(r); name != "" {
+		return name
+	}
+	rawUA := strings.TrimSpace(r.UserAgent())
+	ua := strings.ToLower(rawUA)
 	for _, client := range []string{"infuse", "vidhub", "senplayer", "fileball", "mpv", "vlc", "potplayer", "jellyfinmediaplayer", "jellyfin android", "jellyfin"} {
 		if strings.Contains(ua, client) {
 			return client
@@ -91,6 +136,16 @@ func clientName(r *http.Request) string {
 	}
 	if strings.Contains(ua, "lavf") || strings.Contains(ua, "ffprobe") {
 		return "backend_probe"
+	}
+	if rawUA != "" {
+		token := strings.Fields(rawUA)[0]
+		if slash := strings.IndexByte(token, '/'); slash > 0 {
+			token = token[:slash]
+		}
+		lower := strings.ToLower(token)
+		if token != "" && lower != "mozilla" && lower != "okhttp" && lower != "dart" && lower != "cfnetwork" {
+			return cleanClient(token)
+		}
 	}
 	return "unknown"
 }

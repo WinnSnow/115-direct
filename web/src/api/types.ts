@@ -378,11 +378,20 @@ export interface PlaybackEvent {
   created_at?: string
   timestamp?: string
   media_id?: string
+  media_name?: string
+  client?: string
+  entry?: string
   stage?: string
   delivery?: string
   mode?: string
   cdn_host?: string
+  cache?: string
+  attempts?: number
   status?: number
+  probe_status?: number
+  position_ticks?: number
+  play_method?: string
+  updates?: number
   elapsed_ms?: number
   user_agent?: string
   error?: string

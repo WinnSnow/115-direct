@@ -259,3 +259,38 @@ func TestPublicPlaybackURLsAndOriginalContainer(t *testing.T) {
 		t.Fatalf("invalid diagnostic: %+v", d)
 	}
 }
+
+func TestClientNameAndProgressCoalescing(t *testing.T) {
+	reqAuth := httptest.NewRequest(http.MethodPost, "/Sessions/Playing", nil)
+	reqAuth.Header.Set("Authorization", `MediaBrowser Client="FramePort", Device="iPhone", DeviceId="dev1", Version="1.2.0", Token="fp-tok"`)
+	if got := clientName(reqAuth); got != "FramePort" {
+		t.Fatalf("expected FramePort from Authorization header, got %q", got)
+	}
+
+	reqUA := httptest.NewRequest(http.MethodGet, "/direct/m", nil)
+	reqUA.Header.Set("User-Agent", "FramePort/1.2.0 (macOS)")
+	if got := clientName(reqUA); got != "FramePort" {
+		t.Fatalf("expected FramePort from User-Agent, got %q", got)
+	}
+
+	g := NewGateway(gatewayStore(t), &fakePan{}, nil, nil)
+	g.rememberClient(reqAuth)
+	reqStream := httptest.NewRequest(http.MethodGet, "/Videos/item/stream.mkv?api_key=fp-tok", nil)
+	if got := g.resolveClientName(reqStream); got != "FramePort" {
+		t.Fatalf("expected token-associated FramePort, got %q", got)
+	}
+
+	// Consecutive client_progress heartbeats coalesce into a single event.
+	g.addEvent(PlaybackEvent{MediaID: "m1", Client: "FramePort", Mode: "cdn_redirect", Status: 302})
+	g.addEvent(PlaybackEvent{MediaID: "m1", Client: "FramePort", Mode: "client_started"})
+	g.addEvent(PlaybackEvent{MediaID: "m1", Client: "FramePort", Mode: "client_progress", PositionTicks: 10_000_000})
+	g.addEvent(PlaybackEvent{MediaID: "m1", Client: "FramePort", Mode: "client_progress", PositionTicks: 200_000_000})
+	g.addEvent(PlaybackEvent{MediaID: "m1", Client: "FramePort", Mode: "client_progress", PositionTicks: 400_000_000})
+	events := g.PlaybackEvents("m1")
+	if len(events) != 3 {
+		t.Fatalf("expected 3 events after coalescing progress, got %d: %+v", len(events), events)
+	}
+	if events[0].Mode != "client_progress" || events[0].PositionTicks != 400_000_000 || events[0].Updates != 3 {
+		t.Fatalf("unexpected coalesced progress event: %+v", events[0])
+	}
+}

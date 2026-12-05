@@ -48,13 +48,50 @@ type Gateway struct {
 	linkGate         chan struct{}
 	events           []PlaybackEvent
 	sources          map[string]string
+	tokenClients     map[string]string
 	CMS              *CMSBridge
 	CMSLoader        func(context.Context) *CMSBridge
 	linkLookup       func(context.Context, string, string) (string, map[string]string, error)
 }
 
 func NewGateway(st *store.Store, pan pan115.Provider, secret []byte, loader func(context.Context) (Config, error)) *Gateway {
-	return &Gateway{Store: st, Pan: pan, Secret: secret, Config: loader, cache: map[string]cachedLink{}, flights: map[string]*flight{}, authCache: map[string]time.Time{}, sources: map[string]string{}, linkGate: make(chan struct{}, 1), HTTP: &http.Client{Timeout: 15 * time.Second}}
+	return &Gateway{Store: st, Pan: pan, Secret: secret, Config: loader, cache: map[string]cachedLink{}, flights: map[string]*flight{}, authCache: map[string]time.Time{}, sources: map[string]string{}, tokenClients: map[string]string{}, linkGate: make(chan struct{}, 1), HTTP: &http.Client{Timeout: 15 * time.Second}}
+}
+
+func (g *Gateway) rememberClient(r *http.Request) {
+	token := jellyfinToken(r)
+	if token == "" {
+		return
+	}
+	name := jellyfinAuthClient(r)
+	if name == "" {
+		return
+	}
+	key := tokenHash(token)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.tokenClients == nil {
+		g.tokenClients = map[string]string{}
+	}
+	if len(g.tokenClients) > 512 {
+		g.tokenClients = map[string]string{}
+	}
+	g.tokenClients[key] = name
+}
+
+func (g *Gateway) resolveClientName(r *http.Request) string {
+	if name := jellyfinAuthClient(r); name != "" {
+		return name
+	}
+	if token := jellyfinToken(r); token != "" {
+		g.mu.Lock()
+		cached := g.tokenClients[tokenHash(token)]
+		g.mu.Unlock()
+		if cached != "" {
+			return cached
+		}
+	}
+	return clientName(r)
 }
 
 func (g *Gateway) cmsBridge(ctx context.Context) *CMSBridge {
@@ -65,6 +102,7 @@ func (g *Gateway) cmsBridge(ctx context.Context) *CMSBridge {
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	g.rememberClient(r)
 	if timedPlaybackPath(r.URL.Path) {
 		timed, request := beginPlaybackTiming(w, r)
 		w, r = timed, request

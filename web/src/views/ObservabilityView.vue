@@ -20,6 +20,7 @@ import StatusBadge from '../components/StatusBadge.vue'
 import { navigateTo, route, type ObservabilityTab } from '../router'
 import { appStore, isAdmin, pushToast, reportError } from '../stores/app'
 import { formatBytes, formatDateTime, sourceLabel } from '../utils/format'
+import { formatClientLabel, formatPlaybackDetail, playbackEventMeta } from '../utils/playback'
 
 const activeTab = computed<ObservabilityTab>(() => {
   if (route.sub === 'playback' || route.sub === 'transfers' || route.sub === 'cache') return route.sub
@@ -41,6 +42,10 @@ const logTotalPages = computed(() => Math.max(1, Math.ceil(logsTotal.value / log
 const events = ref<PlaybackEvent[]>([])
 const eventMediaId = ref('')
 const eventsLoading = ref(false)
+const hideProgressEvents = ref(true)
+const visibleEvents = computed(() =>
+  hideProgressEvents.value ? events.value.filter(ev => ev.mode !== 'client_progress') : events.value,
+)
 
 // Tab 3: Transfer History
 const transferQuery = ref('')
@@ -288,7 +293,10 @@ onMounted(loadActive)
             </button>
           </div>
           <div class="page-actions">
-            <span class="field-help">展示播放网关内存中最近 200 条直链 / 上报 / 拦截事件（服务重启清空）</span>
+            <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; cursor: pointer">
+              <input v-model="hideProgressEvents" type="checkbox" />
+              仅看关键节点（隐藏进度心跳）
+            </label>
             <button type="button" class="btn btn-sm" :disabled="eventsLoading" @click="loadEvents">
               <RefreshCw :size="13" :class="{ spin: eventsLoading }" /> 刷新
             </button>
@@ -300,48 +308,45 @@ onMounted(loadActive)
         <table class="data-table">
           <thead>
             <tr>
-              <th>时间</th>
-              <th>媒体 ID</th>
-              <th>阶段 / 投递模式</th>
-              <th>CDN 主机 / 状态</th>
-              <th>耗时</th>
-              <th>详情</th>
+              <th>时间（最新在上）</th>
+              <th>影片 / 媒体 ID</th>
+              <th>客户端</th>
+              <th>事件类型</th>
+              <th>CDN 节点 / 播放详情</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="(ev, idx) in events" :key="idx">
+            <tr v-for="(ev, idx) in visibleEvents" :key="idx">
               <td class="mono num">{{ formatDateTime(ev.time || ev.created_at || ev.timestamp) }}</td>
               <td>
-                <button
-                  v-if="ev.media_id"
-                  type="button"
-                  class="btn btn-ghost btn-sm mono"
-                  style="padding: 0 4px"
-                  @click="eventMediaId = ev.media_id; loadEvents()"
-                >
-                  {{ ev.media_id }}
-                </button>
-                <span v-else>-</span>
+                <div style="display: flex; flex-direction: column; gap: 2px">
+                  <strong style="font-size: 12.5px">{{ ev.media_name || ev.media_id || '-' }}</strong>
+                  <button
+                    v-if="ev.media_id"
+                    type="button"
+                    class="btn btn-ghost btn-sm mono"
+                    style="padding: 0; height: auto; justify-content: flex-start; font-size: 11px; color: var(--text-muted)"
+                    @click="eventMediaId = ev.media_id; loadEvents()"
+                  >
+                    {{ ev.media_id }}
+                  </button>
+                </div>
               </td>
+              <td><span class="chip">{{ formatClientLabel(ev.client) }}</span></td>
               <td>
                 <StatusBadge
-                  :status="ev.error ? 'failed' : ev.status && ev.status >= 400 ? 'warn' : 'info'"
-                  :label="String(ev.stage || ev.delivery || ev.mode || 'event')"
+                  :status="playbackEventMeta(ev).status"
+                  :label="playbackEventMeta(ev).label"
                 />
               </td>
-              <td class="mono">
-                {{ ev.cdn_host || '-' }}
-                <span v-if="ev.status" class="chip num" style="margin-left: 6px">HTTP {{ ev.status }}</span>
-              </td>
-              <td class="num">{{ ev.elapsed_ms !== undefined ? `${ev.elapsed_ms} ms` : '-' }}</td>
-              <td style="overflow-wrap: anywhere">
+              <td style="overflow-wrap: anywhere; font-size: 12px" class="mono">
                 <span v-if="ev.error" style="color: var(--status-danger)">{{ ev.error }}</span>
-                <span v-else class="field-help">{{ ev.detail || ev.user_agent || '-' }}</span>
+                <span v-else>{{ formatPlaybackDetail(ev) }}</span>
               </td>
             </tr>
           </tbody>
         </table>
-        <div v-if="!events.length && !eventsLoading" class="empty-state">
+        <div v-if="!visibleEvents.length && !eventsLoading" class="empty-state">
           <Activity :size="22" />
           <strong>暂无播放网关事件</strong>
           <span>当 Jellyfin 客户端通过 9096 播放网关播放 115 媒体时，此处会实时记录 302 取链与状态上报。</span>
