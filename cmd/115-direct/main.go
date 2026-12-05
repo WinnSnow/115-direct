@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"github.com/local/115-direct/internal/netproxy"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/pan115"
+	"github.com/local/115-direct/internal/scheduler"
 	"github.com/local/115-direct/internal/secure"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/syncer"
@@ -119,6 +121,7 @@ func main() {
 			slog.Warn("WeCom notify failed", "error", err)
 		}
 	}
+	jobs.Alert = wecomHandler.NotifyAlert
 	cmsConfig := jellyfin.DefaultCMSConfig()
 	if err := st.GetSetting(context.Background(), "cms", &cmsConfig); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		panic(err)
@@ -132,6 +135,7 @@ func main() {
 	syncService := syncer.New(st, pan, secret, organize.DirectoryConfig{STRMPath: cfg.STRMPath(), PendingPath: cfg.PendingDir, GatewayURL: cfg.PublicURL})
 	syncService.Refresh = jellyClient.Refresh
 	syncService.LibraryMu = jobs.LibraryMutex()
+	syncService.ExternalSchedule = true
 	syncService.OnChanged = func(ctx context.Context) error {
 		if err := jobs.QueuePendingLocal(ctx); err != nil {
 			return err
@@ -189,9 +193,185 @@ func main() {
 	gateway := jellyfin.NewGateway(st, pan, secret, jellyLoader)
 	gateway.BackendTransport = netproxy.New(st, "jellyfin")
 	gateway.BackendHTTP = &http.Client{Transport: gateway.BackendTransport, Timeout: 15 * time.Second}
+	gateway.OnAlert = wecomHandler.NotifyAlert
 	cmsRuntime := &jellyfin.CMSRuntime{Store: st}
 	gateway.CMSLoader = cmsRuntime.Bridge
-	api := &httpapi.Server{CMS: cmsRuntime, CMSListen: cfg.CMSLegacyAddr, GatewayListen: cfg.GatewayAddr, MigrationReadOnly: migrationReadOnly, Store: st, Pan: pan, Jobs: jobs, TMDB: tmdbClient, Jellyfin: jellyClient, Gateway: gateway, WeCom: wecomHandler, Auth: auth, Sync: syncService, Upload: uploadService, STRMRoot: cfg.STRMPath(), DataDir: cfg.DataDir}
+
+	wecomHandler.StatusSnapshot = func(ctx context.Context) string {
+		panState := "正常"
+		if err := pan.Check(ctx); err != nil {
+			panState = "异常（" + err.Error() + "）"
+		}
+		mediaCount := 0
+		if items, err := st.ListMedia(ctx); err == nil {
+			mediaCount = len(items)
+		}
+		waiting, failed := 0, 0
+		if list, err := st.ListJobs(ctx, 200); err == nil {
+			for _, j := range list {
+				if j.Status == "waiting_match" {
+					waiting++
+				} else if j.Status == "failed" {
+					failed++
+				}
+			}
+		}
+		subEnabled, subTotal := 0, 0
+		if subs, err := st.ListSubscriptions(ctx); err == nil {
+			subTotal = len(subs)
+			for _, s := range subs {
+				if s.Enabled {
+					subEnabled++
+				}
+			}
+		}
+		redirects := 0
+		for _, ev := range gateway.PlaybackEvents("") {
+			if ev.Mode == "cdn_redirect" {
+				redirects++
+			}
+		}
+		return fmt.Sprintf("【115 Direct 系统状态】\n• 115 凭证：%s\n• 媒体台账：%d 条\n• 整理任务：待匹配 %d / 失败 %d\n• 分享追更：启用 %d / 共 %d 项\n• 近期 302 放行：%d 次",
+			panState, mediaCount, waiting, failed, subEnabled, subTotal, redirects)
+	}
+
+	syncCfg := syncer.Config{Enabled: true, IntervalMinutes: 5}
+	_ = st.GetSetting(context.Background(), "sync", &syncCfg)
+	if syncCfg.IntervalMinutes < 1 {
+		syncCfg.IntervalMinutes = 5
+	}
+	sched := scheduler.New(st)
+	sched.Register(scheduler.JobSpec{
+		ID:              "incremental_sync",
+		Name:            "115 媒体库增量同步",
+		Description:     "定时增量扫描 115 分类目录变动并自动生成/更新本地 STRM 与待整理队列。",
+		Category:        "sync",
+		DefaultEnabled:  syncCfg.Enabled,
+		DefaultInterval: syncCfg.IntervalMinutes,
+		MinInterval:     1,
+		MaxInterval:     1440,
+		Run: func(ctx context.Context) (string, error) {
+			if err := syncService.RunIncremental(ctx); err != nil {
+				return "", err
+			}
+			stInfo := syncService.Status()
+			return fmt.Sprintf("扫描 %d 文件 · 新增 %d · 失效 %d", stInfo.Files, stInfo.Created, stInfo.Unavailable), nil
+		},
+		OnConfigChange: func(ctx context.Context, enabled bool, intervalMinutes int) error {
+			return st.PutSetting(ctx, "sync", syncer.Config{Enabled: enabled, IntervalMinutes: intervalMinutes})
+		},
+	})
+	sched.Register(scheduler.JobSpec{
+		ID:              "full_sync",
+		Name:            "115 媒体库每日全量对账",
+		Description:     "每日全量核对 115 分类目录与本地 STRM 索引，修复缺失与失联条目。",
+		Category:        "sync",
+		DefaultEnabled:  true,
+		DefaultInterval: 1440,
+		MinInterval:     60,
+		MaxInterval:     10080,
+		Run: func(ctx context.Context) (string, error) {
+			if err := syncService.RunFull(ctx); err != nil {
+				return "", err
+			}
+			stInfo := syncService.Status()
+			return fmt.Sprintf("全量核对 %d 文件 · 新增 %d · 失效 %d", stInfo.Files, stInfo.Created, stInfo.Unavailable), nil
+		},
+	})
+	sched.Register(scheduler.JobSpec{
+		ID:              "share_subscriptions",
+		Name:            "115 分享追更订阅巡检",
+		Description:     "按各订阅间隔检查启用中的 115 分享链接，发现新集自动增量转存、刮削并推企微。",
+		Category:        "subscription",
+		DefaultEnabled:  true,
+		DefaultInterval: 30,
+		MinInterval:     15,
+		MaxInterval:     1440,
+		Run: func(ctx context.Context) (string, error) {
+			sum, err := jobs.CheckDueSubscriptions(ctx, false)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("已查 %d 项 · 发现更新 %d · 跳过未到期 %d · 失败 %d", sum.Checked, sum.Updated, sum.Skipped, sum.Failed), nil
+		},
+	})
+	sched.Register(scheduler.JobSpec{
+		ID:              "pan_health_check",
+		Name:            "115 凭证健康巡检",
+		Description:     "定期验证 115 登录凭证有效性，一旦掉线或失效立即推送企业微信告警。",
+		Category:        "health",
+		DefaultEnabled:  true,
+		DefaultInterval: 30,
+		MinInterval:     5,
+		MaxInterval:     1440,
+		Run: func(ctx context.Context) (string, error) {
+			if err := pan.Check(ctx); err != nil {
+				wecomHandler.NotifyAlert(ctx, "pan_auth", "pan:auth_expired", "115 登录凭证异常",
+					"定时健康巡检检测到 115 账号凭证不可用，302 播放与同步将受影响。\n错误信息："+err.Error()+"\n请前往后台「系统设置 → 115 账号与 OAuth」重新扫码或刷新。")
+				return "", err
+			}
+			return "115 登录凭证有效，接口鉴权正常", nil
+		},
+	})
+	sched.Register(scheduler.JobSpec{
+		ID:              "received_organize",
+		Name:            "115 接收目录增量整理",
+		Description:     "扫描 115 接收目录中尚未归类的资源并自动提交刮削整理队列。",
+		Category:        "organize",
+		DefaultEnabled:  false,
+		DefaultInterval: 60,
+		MinInterval:     10,
+		MaxInterval:     1440,
+		Run: func(ctx context.Context) (string, error) {
+			res, err := jobs.QueueReceived(ctx)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("入队 %d · 重试 %d · 跳过 %d · 待确认 %d", res.Queued, res.Requeued, res.Skipped, res.NeedsConfirmation), nil
+		},
+	})
+	sched.Register(scheduler.JobSpec{
+		ID:              "received_cleanup",
+		Name:            "接收目录过期原件清理",
+		Description:     "按整理策略配置的保留天数清理已完成转存的过期接收原件（策略开启时生效）。",
+		Category:        "organize",
+		DefaultEnabled:  true,
+		DefaultInterval: 360,
+		MinInterval:     30,
+		MaxInterval:     10080,
+		Run: func(ctx context.Context) (string, error) {
+			res, err := jobs.CleanupReceived(ctx)
+			if err != nil {
+				return "", err
+			}
+			if !res.Enabled {
+				return "策略未启用过期自动清理，已跳过", nil
+			}
+			return fmt.Sprintf("保留 %d 天 · 已清理 %d · 跳过 %d", res.Days, res.Removed, res.Skipped), nil
+		},
+	})
+	sched.Register(scheduler.JobSpec{
+		ID:              "library_reconcile",
+		Name:            "媒体库台账一致性核对",
+		Description:     "核对成品库 STRM 目录结构与数据库台账一致性，自动补齐与纠正偏差。",
+		Category:        "organize",
+		DefaultEnabled:  false,
+		DefaultInterval: 1440,
+		MinInterval:     60,
+		MaxInterval:     10080,
+		Run: func(ctx context.Context) (string, error) {
+			res, err := jobs.ReconcileLibrary(ctx)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("新建目录 %d · 修正 %d · 跳过 %d", res.Created, res.Moved, res.Skipped), nil
+		},
+	})
+	if !migrationReadOnly {
+		sched.Start(runCtx)
+	}
+
+	api := &httpapi.Server{CMS: cmsRuntime, CMSListen: cfg.CMSLegacyAddr, GatewayListen: cfg.GatewayAddr, MigrationReadOnly: migrationReadOnly, Store: st, Pan: pan, Jobs: jobs, TMDB: tmdbClient, Jellyfin: jellyClient, Gateway: gateway, WeCom: wecomHandler, Auth: auth, Sync: syncService, Upload: uploadService, Scheduler: sched, STRMRoot: cfg.STRMPath(), DataDir: cfg.DataDir}
 	if !migrationReadOnly {
 		if err := api.RecoverUploadSessions(context.Background()); err != nil {
 			slog.Error("upload session recovery", "error", err)

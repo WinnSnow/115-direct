@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  BellRing,
   Check,
   Copy,
   Eye,
@@ -33,9 +34,16 @@ const form = reactive<WeComSettings>({
   menu_full_sync: true,
   menu_incremental_sync: true,
   allow_users: [],
+  alert_users: [],
+  alert_pan_auth: true,
+  alert_playback_fail: true,
+  alert_organize_fail: true,
+  notify_ingest_done: true,
 })
 
 const allowUsersText = ref('')
+const alertUsersText = ref('')
+const testingAlert = ref(false)
 const savedSecrets = reactive({
   secret: false,
   token: false,
@@ -75,6 +83,12 @@ async function load() {
     form.menu_incremental_sync = res.menu_incremental_sync ?? true
     form.allow_users = Array.isArray(res.allow_users) ? res.allow_users : []
     allowUsersText.value = form.allow_users.join('\n')
+    form.alert_users = Array.isArray(res.alert_users) ? res.alert_users : []
+    alertUsersText.value = form.alert_users.join('\n')
+    form.alert_pan_auth = res.alert_pan_auth ?? true
+    form.alert_playback_fail = res.alert_playback_fail ?? true
+    form.alert_organize_fail = res.alert_organize_fail ?? true
+    form.notify_ingest_done = res.notify_ingest_done ?? true
 
     savedSecrets.secret = Boolean(res.secret)
     savedSecrets.token = Boolean(res.token)
@@ -104,6 +118,10 @@ async function save() {
       .split(/[\r\n,\s]+/)
       .map(s => s.trim())
       .filter(Boolean)
+    const alertUsers = alertUsersText.value
+      .split(/[\r\n,\s]+/)
+      .map(s => s.trim())
+      .filter(Boolean)
     await settingsApi.put('wecom', {
       enabled: form.enabled,
       corp_id: form.corp_id.trim(),
@@ -121,6 +139,11 @@ async function save() {
       menu_full_sync: form.menu_full_sync,
       menu_incremental_sync: form.menu_incremental_sync,
       allow_users: allow,
+      alert_users: alertUsers,
+      alert_pan_auth: form.alert_pan_auth,
+      alert_playback_fail: form.alert_playback_fail,
+      alert_organize_fail: form.alert_organize_fail,
+      notify_ingest_done: form.notify_ingest_done,
     })
     pushToast('企业微信配置已保存', 'ok')
     await load()
@@ -161,6 +184,18 @@ async function syncMenu() {
     reportError(err, '同步企业微信应用菜单失败')
   } finally {
     syncingMenu.value = false
+  }
+}
+
+async function sendTestAlert() {
+  testingAlert.value = true
+  try {
+    await settingsApi.sendWeComTestAlert()
+    pushToast('测试告警已发送到企业微信，请留意手机通知', 'ok')
+  } catch (err) {
+    reportError(err, '发送企业微信测试告警失败')
+  } finally {
+    testingAlert.value = false
   }
 }
 
@@ -428,6 +463,60 @@ onMounted(() => {
           <span>全量同步媒体库</span>
         </label>
       </div>
+    </section>
+
+    <!-- Proactive Alerts & Interactive WeCom Commands -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">主动告警推送与企微互动指令</h3>
+          <p class="card-desc">异常事件自动防刷屏冷却推送到企业微信；手机端可直接发指令查状态或回复编号确认 TMDB 歧义匹配。</p>
+        </div>
+        <button type="button" class="btn btn-sm" :disabled="!isAdmin || testingAlert" @click="sendTestAlert">
+          <BellRing :size="14" /> {{ testingAlert ? '发送中…' : '发送测试告警' }}
+        </button>
+      </div>
+
+      <div class="form-grid" style="margin-bottom: 14px">
+        <div class="field full">
+          <label class="field-label" for="wc-alert-users">主动告警接收人 UserID（每行或逗号分隔；留空默认发给上方白名单，全空则发 @all）</label>
+          <textarea
+            id="wc-alert-users"
+            v-model="alertUsersText"
+            class="textarea mono"
+            rows="2"
+            placeholder="例如 ZhangSan"
+            :disabled="!isAdmin"
+          />
+        </div>
+      </div>
+
+      <div class="alert-checks">
+        <label class="check-tile">
+          <input v-model="form.alert_pan_auth" type="checkbox" :disabled="!isAdmin" />
+          <span>115 账号凭证失效 / 掉线告警（30 分钟防刷屏冷却）</span>
+        </label>
+        <label class="check-tile">
+          <input v-model="form.alert_playback_fail" type="checkbox" :disabled="!isAdmin" />
+          <span>302 播放直链连续 3 次签发失败告警</span>
+        </label>
+        <label class="check-tile">
+          <input v-model="form.alert_organize_fail" type="checkbox" :disabled="!isAdmin" />
+          <span>媒体整理失败 &amp; TMDB 歧义待确认推送（带 1~5 候选编号）</span>
+        </label>
+        <label class="check-tile">
+          <input v-model="form.notify_ingest_done" type="checkbox" :disabled="!isAdmin" />
+          <span>追更新集发现与网页端新片入库完成通知</span>
+        </label>
+      </div>
+
+      <div class="cmd-tips">
+        <strong>企微对话框内置指令速查：</strong>
+        <span><code class="mono">/状态</code> 查 115 凭证、媒体库与 302 概览</span>
+        <span><code class="mono">/追更</code> 查分享追更订阅状态</span>
+        <span><code class="mono">1</code>~<code class="mono">5</code> 或 <code class="mono">确认 1</code> 直接确认最新待匹配影片的 TMDB 候选</span>
+        <span><code class="mono">/帮助</code> 查看全部指令</span>
+      </div>
 
       <div class="toolbar" style="margin-top: 16px; justify-content: flex-end">
         <button type="button" class="btn btn-primary" :disabled="!isAdmin || saving" @click="save">
@@ -477,6 +566,29 @@ onMounted(() => {
   gap: 10px;
 }
 
+.alert-checks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.cmd-tips {
+  margin-top: 14px;
+  padding: 11px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.cmd-tips strong {
+  color: var(--text-primary);
+}
+
 .check-tile {
   display: flex;
   align-items: center;
@@ -491,7 +603,8 @@ onMounted(() => {
 }
 
 @media (max-width: 768px) {
-  .menu-checks {
+  .menu-checks,
+  .alert-checks {
     grid-template-columns: 1fr;
   }
 }

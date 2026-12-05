@@ -23,6 +23,7 @@ import (
 	"github.com/local/115-direct/internal/netproxy"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/pan115"
+	"github.com/local/115-direct/internal/scheduler"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/syncer"
 	"github.com/local/115-direct/internal/tmdb"
@@ -44,6 +45,7 @@ type Server struct {
 	Auth              *Auth
 	Sync              *syncer.Service
 	Upload            *uploader.Service
+	Scheduler         *scheduler.Scheduler
 	CMS               *jellyfin.CMSRuntime
 	CMSListen         string
 	GatewayListen     string
@@ -79,6 +81,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	r.Get("/callbacks/wecom", s.WeCom.ServeHTTP)
 	r.Post("/callbacks/wecom", s.WeCom.ServeHTTP)
+	r.Post("/api/v1/ingest/webhook", s.ingestWebhook)
 	r.Post("/api/v1/session/login", s.login)
 	r.Get("/api/v1/session", s.session)
 	r.Group(func(api chi.Router) {
@@ -153,6 +156,14 @@ func (s *Server) Handler() http.Handler {
 		api.Get("/api/v1/sync/status", s.syncStatus)
 		api.Post("/api/v1/sync/full", s.runFullSync)
 		api.Post("/api/v1/sync/incremental", s.runIncrementalSync)
+		api.Get("/api/v1/subscriptions", s.listSubscriptions)
+		api.Post("/api/v1/subscriptions", s.createSubscription)
+		api.Put("/api/v1/subscriptions/{id}", s.updateSubscription)
+		api.Delete("/api/v1/subscriptions/{id}", s.deleteSubscription)
+		api.Post("/api/v1/subscriptions/{id}/check", s.checkSubscription)
+		api.Post("/api/v1/subscriptions/check-all", s.checkAllSubscriptions)
+		api.Get("/api/v1/scheduler/jobs", s.listScheduledJobs)
+		api.Post("/api/v1/scheduler/jobs/{id}/run", s.runScheduledJob)
 
 		api.Group(func(admin chi.Router) {
 			admin.Use(s.Auth.RequireAdmin)
@@ -170,6 +181,8 @@ func (s *Server) Handler() http.Handler {
 			admin.Post("/api/v1/recognition-cache/{id}/delete", s.deleteCache)
 			admin.Post("/api/v1/wecom/callback-url", s.wecomCallbackURL)
 			admin.Post("/api/v1/wecom/menu/sync", s.syncWecomMenu)
+			admin.Post("/api/v1/wecom/test-alert", s.wecomTestAlert)
+			admin.Put("/api/v1/scheduler/jobs/{id}", s.updateScheduledJob)
 			admin.Post("/api/v1/cms/check", s.cmsCheck)
 			admin.Post("/api/v1/cms/parse", s.cmsParse)
 			admin.Post("/api/v1/cms/preview", s.cmsPreview)
@@ -435,7 +448,7 @@ func (s *Server) directories(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"cid": cid, "entries": dirs})
 }
 
-var settingKeys = map[string]bool{"directories": true, "tmdb": true, "wecom": true, "jellyfin": true, "sync": true, "playback": true, "organization": true, "proxy": true, "logging": true, "classification": true, "recognition": true, "cms": true}
+var settingKeys = map[string]bool{"directories": true, "tmdb": true, "wecom": true, "jellyfin": true, "sync": true, "playback": true, "organization": true, "proxy": true, "logging": true, "classification": true, "recognition": true, "cms": true, "ingest_webhook": true}
 
 func (s *Server) getSetting(w http.ResponseWriter, r *http.Request) {
 	key := urlParam(r, "key")
@@ -472,6 +485,8 @@ func (s *Server) getSetting(w http.ResponseWriter, r *http.Request) {
 			_ = json.Unmarshal(raw, &value)
 		case "sync":
 			value = map[string]any{"enabled": true, "interval_minutes": 5}
+		case "ingest_webhook":
+			value = map[string]any{"enabled": false, "token": ""}
 		}
 	}
 	if key == "cms" {
@@ -555,6 +570,12 @@ func (s *Server) putSetting(w http.ResponseWriter, r *http.Request) {
 		validation = decodeSetting(value, &c)
 		if validation == nil {
 			validation = c.Validate()
+		}
+	case "ingest_webhook":
+		var c ingestWebhookConfig
+		validation = decodeSetting(value, &c)
+		if validation == nil && c.Enabled && len(strings.TrimSpace(c.Token)) < 16 {
+			validation = errors.New("启用外部源 Webhook 投递时，Token 长度至少需要 16 位")
 		}
 	case "directories":
 		delete(value, "playback_port")
@@ -656,6 +677,13 @@ func (s *Server) putSetting(w http.ResponseWriter, r *http.Request) {
 	}
 	if key == "proxy" {
 		netproxy.Invalidate()
+	}
+	if key == "sync" && s.Scheduler != nil {
+		var c syncer.Config
+		if decodeSetting(value, &c) == nil {
+			en, iv := c.Enabled, c.IntervalMinutes
+			_, _ = s.Scheduler.Configure(r.Context(), "incremental_sync", &en, &iv)
+		}
 	}
 	s.audit(r, "settings", "已更新设置："+key)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

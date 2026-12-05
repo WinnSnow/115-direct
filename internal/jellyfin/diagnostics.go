@@ -116,7 +116,28 @@ func (g *Gateway) recordDelivery(r *http.Request, id, mode string, status int, r
 	}
 	e := PlaybackEvent{Time: time.Now().UTC(), MediaID: id, Client: client, Entry: mediaRoutePath(r.URL.Path), Mode: mode, Status: status, CDNHost: host, Cache: result.Cache, Attempts: result.Attempts, ProbeStatus: result.ProbeStatus, Stage: result.Stage}
 	g.addEvent(e)
+	g.trackDeliveryAlert(id, mode, client, result.Stage)
 	g.Store.Audit(r.Context(), "playback", fmt.Sprintf("%s media=%s client=%s status=%d cdn=%s stage=%s", mode, id, e.Client, status, host, result.Stage))
+}
+
+func (g *Gateway) trackDeliveryAlert(mediaID, mode, client, stage string) {
+	if g.OnAlert == nil {
+		return
+	}
+	g.mu.Lock()
+	var streak int
+	switch mode {
+	case "cdn_redirect":
+		g.linkFailStreak = 0
+	case "link_failed":
+		g.linkFailStreak++
+		streak = g.linkFailStreak
+	}
+	g.mu.Unlock()
+	if streak >= 3 {
+		go g.OnAlert(context.Background(), "playback_fail", "gateway:link_failed", "302 播放链路连续失败",
+			fmt.Sprintf("已连续 %d 次 302 直链签发失败。\n最近媒体：%s\n客户端：%s\n失败阶段：%s\n请前往「链路诊断中心」检查 115 账号凭证与网络状态。", streak, mediaID, client, stage))
+	}
 }
 
 func (g *Gateway) addEvent(e PlaybackEvent) {

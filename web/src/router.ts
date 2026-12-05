@@ -1,9 +1,9 @@
 import { reactive } from 'vue'
 
 export type RouteSection = 'dashboard' | 'ingest' | 'organize' | 'files' | 'observability' | 'policies' | 'settings' | 'demo'
-export type IngestTab = 'transfers' | 'uploads' | 'sync'
+export type IngestTab = 'transfers' | 'subscriptions' | 'uploads' | 'sync'
 export type OrganizeTab = 'records' | 'reviews' | 'executions'
-export type ObservabilityTab = 'logs' | 'playback' | 'transfers' | 'cache'
+export type ObservabilityTab = 'logs' | 'playback' | 'transfers' | 'cache' | 'scheduler'
 export type PoliciesTab = 'version' | 'templates' | 'classification'
 export type SettingsTab = 'pan' | 'directories' | 'jellyfin' | 'tmdb' | 'wecom' | 'uploads' | 'cms' | 'advanced' | 'users'
 
@@ -15,10 +15,10 @@ export interface RouteState {
 
 const VALID_TABS: Record<RouteSection, string[]> = {
   dashboard: [''],
-  ingest: ['transfers', 'uploads', 'sync'],
+  ingest: ['transfers', 'subscriptions', 'uploads', 'sync'],
   organize: ['records', 'reviews', 'executions'],
   files: ['output', 'pending', 'pan', 'diagnose'],
-  observability: ['logs', 'playback', 'transfers', 'cache'],
+  observability: ['logs', 'playback', 'transfers', 'cache', 'scheduler'],
   policies: ['version', 'templates', 'classification'],
   settings: ['pan', 'directories', 'jellyfin', 'tmdb', 'wecom', 'uploads', 'cms', 'advanced', 'users'],
   demo: ['frost', 'obsidian', 'linear'],

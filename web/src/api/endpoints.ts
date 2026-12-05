@@ -13,6 +13,7 @@ import type {
   DirectorySettings,
   ExecutionStep,
   FilePreviewResponse,
+  IngestWebhookSettings,
   JellyfinSettings,
   JobPreviewResponse,
   LocalFileEntry,
@@ -31,7 +32,9 @@ import type {
   ProxySettings,
   RecognitionCacheEntry,
   RecognitionSettings,
+  ScheduledJob,
   SessionInfo,
+  ShareSubscription,
   SyncRecord,
   SyncStatus,
   TMDBCandidate,
@@ -257,6 +260,8 @@ export const settingsApi = {
   getWeCom: () => apiRequest<Partial<WeComSettings>>('/api/v1/settings/wecom'),
   revealWeComCallbackURL: () => apiRequest<{ url: string }>('/api/v1/wecom/callback-url', { method: 'POST', body: '{}' }),
   syncWeComMenu: () => apiRequest<{ ok: boolean }>('/api/v1/wecom/menu/sync', { method: 'POST', body: '{}' }),
+  sendWeComTestAlert: () => apiRequest<{ ok: boolean }>('/api/v1/wecom/test-alert', { method: 'POST', body: '{}' }),
+  getIngestWebhook: () => apiRequest<Partial<IngestWebhookSettings>>('/api/v1/settings/ingest_webhook'),
   getPlayback: () => apiRequest<Partial<PlaybackSettings>>('/api/v1/settings/playback'),
   getProxy: () => apiRequest<Partial<ProxySettings>>('/api/v1/settings/proxy'),
   testProxy: (service: 'tmdb' | 'images' | 'pan' | 'wecom' | 'jellyfin' | 'pan_direct') =>
@@ -290,4 +295,48 @@ export const cmsApi = {
       body: JSON.stringify({ root, paths }),
     }),
   records: (offset = 0) => apiRequest<{ items: CMSRecord[]; total: number; offset: number }>(`/api/v1/cms/records${qs({ offset })}`),
+}
+
+export const subscriptionsApi = {
+  list: () => apiRequest<{ items: ShareSubscription[] }>('/api/v1/subscriptions'),
+  create: (payload: {
+    name?: string
+    share_url: string
+    share_code?: string
+    tmdb_kind?: string
+    tmdb_id?: number
+    interval_minutes: number
+    enabled?: boolean
+    check_now?: boolean
+  }) => apiRequest<{ item: ShareSubscription; job?: TransferJob }>('/api/v1/subscriptions', { method: 'POST', body: JSON.stringify(payload) }),
+  update: (
+    id: string,
+    payload: {
+      name?: string
+      share_code?: string
+      tmdb_kind?: string
+      tmdb_id?: number
+      interval_minutes?: number
+      enabled?: boolean
+    },
+  ) => apiRequest<{ item: ShareSubscription }>(`/api/v1/subscriptions/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  delete: (id: string) => apiRequest<{ ok: boolean }>(`/api/v1/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE', body: '{}' }),
+  check: (id: string) =>
+    apiRequest<{ item: ShareSubscription; job?: TransferJob; error?: string }>(`/api/v1/subscriptions/${encodeURIComponent(id)}/check`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  checkAll: () =>
+    apiRequest<{ checked: number; updated: number; skipped: number; failed: number }>('/api/v1/subscriptions/check-all', {
+      method: 'POST',
+      body: '{}',
+    }),
+}
+
+export const schedulerApi = {
+  list: () => apiRequest<{ items: ScheduledJob[] }>('/api/v1/scheduler/jobs'),
+  update: (id: string, payload: { enabled?: boolean; interval_minutes?: number }) =>
+    apiRequest<{ item: ScheduledJob }>(`/api/v1/scheduler/jobs/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
+  run: (id: string) =>
+    apiRequest<{ item: ScheduledJob }>(`/api/v1/scheduler/jobs/${encodeURIComponent(id)}/run`, { method: 'POST', body: '{}' }),
 }

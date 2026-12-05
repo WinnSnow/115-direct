@@ -45,6 +45,7 @@ type Service struct {
 	Defaults      DirectoryConfig
 	Refresh       func(context.Context) error
 	Notify        func(context.Context, string, string)
+	Alert         func(ctx context.Context, category, dedupKey, title, body string)
 	queue         chan string
 	queueOverflow atomic.Bool
 	once          sync.Once
@@ -346,6 +347,10 @@ func (s *Service) process(ctx context.Context, id string) error {
 		}
 		_ = s.Store.UpdateJob(context.Background(), job)
 		s.notify(job, "整理失败", err.Error())
+		if s.Alert != nil && (job.Sender == "" || job.Source == "inbox") {
+			title := first(job.Title, job.ShareURL, job.ID)
+			s.Alert(context.Background(), "organize_fail", "fail:"+job.ID, "媒体整理失败", fmt.Sprintf("任务：%s\n原因：%s", title, err.Error()))
+		}
 		return err
 	}
 	var cfg DirectoryConfig
@@ -802,6 +807,7 @@ func (s *Service) resolve(ctx context.Context, job *store.TransferJob, files []s
 			if err := s.Store.UpdateJob(ctx, job); err != nil {
 				return nil, err
 			}
+			s.notifyWaitingMatch(ctx, job, candidates)
 			return nil, nil
 		}
 		job.TMDBKind, job.TMDBID, job.Error, job.Candidates = details.Kind, details.ID, "", nil
@@ -854,7 +860,7 @@ func (s *Service) resolve(ctx context.Context, job *store.TransferJob, files []s
 		job.Status = "waiting_match"
 		job.Error = "TMDB 匹配置信度不足，需要手工指定"
 		_ = s.Store.UpdateJob(ctx, job)
-		s.notify(job, "需要手工整理", job.Error)
+		s.notifyWaitingMatch(ctx, job, candidates)
 		return nil, nil
 	}
 	job.TMDBKind, job.TMDBID = match.Kind, match.ID

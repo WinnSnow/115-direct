@@ -49,6 +49,8 @@ type Gateway struct {
 	events           []PlaybackEvent
 	sources          map[string]string
 	tokenClients     map[string]string
+	linkFailStreak   int
+	OnAlert          func(ctx context.Context, category, dedupKey, title, body string)
 	CMS              *CMSBridge
 	CMSLoader        func(context.Context) *CMSBridge
 	linkLookup       func(context.Context, string, string) (string, map[string]string, error)

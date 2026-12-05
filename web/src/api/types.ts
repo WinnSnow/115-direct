@@ -482,6 +482,51 @@ export interface WeComSettings {
   menu_full_sync: boolean
   menu_incremental_sync: boolean
   allow_users: string[]
+  alert_users?: string[]
+  alert_pan_auth?: boolean
+  alert_playback_fail?: boolean
+  alert_organize_fail?: boolean
+  notify_ingest_done?: boolean
+}
+
+export interface ShareSubscription {
+  id: string
+  name: string
+  share_url: string
+  share_code?: string
+  tmdb_kind?: string
+  tmdb_id?: number
+  interval_minutes: number
+  enabled: boolean
+  last_checked_at?: string
+  last_new_count: number
+  last_status: string
+  last_message?: string
+  last_job_id?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface ScheduledJob {
+  id: string
+  name: string
+  description: string
+  category: string
+  enabled: boolean
+  interval_minutes: number
+  min_interval: number
+  max_interval: number
+  running: boolean
+  last_run_at?: string
+  last_duration_ms: number
+  last_status: string
+  last_message?: string
+  next_run_at?: string
+}
+
+export interface IngestWebhookSettings {
+  enabled: boolean
+  token: string
 }
 
 export interface CMSSettings {

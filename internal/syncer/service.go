@@ -44,8 +44,9 @@ type Service struct {
 	Defaults  organize.DirectoryConfig
 	Refresh   func(context.Context) error
 	OnChanged func(context.Context) error
-	LibraryMu *sync.Mutex
-	mu        sync.Mutex
+	LibraryMu        *sync.Mutex
+	ExternalSchedule bool
+	mu               sync.Mutex
 	status    Status
 }
 
@@ -58,6 +59,9 @@ func (s *Service) Status() Status { s.mu.Lock(); defer s.mu.Unlock(); return s.s
 func (s *Service) Start(ctx context.Context) {
 	if err := s.Store.RecoverSyncRecords(ctx); err != nil {
 		slog.Error("sync record recovery", "error", err)
+	}
+	if s.ExternalSchedule {
+		return
 	}
 	go func() {
 		nextFull := time.Now().Add(24 * time.Hour)

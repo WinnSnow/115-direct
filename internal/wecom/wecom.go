@@ -40,18 +40,25 @@ type Config struct {
 	MenuFullSync        bool     `json:"menu_full_sync,omitempty"`
 	MenuIncrementalSync bool     `json:"menu_incremental_sync,omitempty"`
 	AllowUsers          []string `json:"allow_users"`
+	AlertUsers          []string `json:"alert_users,omitempty"`
+	AlertPanAuth        *bool    `json:"alert_pan_auth,omitempty"`
+	AlertPlaybackFail   *bool    `json:"alert_playback_fail,omitempty"`
+	AlertOrganizeFail   *bool    `json:"alert_organize_fail,omitempty"`
+	NotifyIngestDone    *bool    `json:"notify_ingest_done,omitempty"`
 }
 
 type Handler struct {
-	Store       *store.Store
-	Jobs        *organize.Service
-	Sync        *syncer.Service
-	Config      func(context.Context) (Config, error)
-	HTTP        *http.Client
-	mu          sync.Mutex
-	accessToken string
-	tokenKey    string
-	tokenUntil  time.Time
+	Store          *store.Store
+	Jobs           *organize.Service
+	Sync           *syncer.Service
+	Config         func(context.Context) (Config, error)
+	StatusSnapshot func(context.Context) string
+	HTTP           *http.Client
+	mu             sync.Mutex
+	accessToken    string
+	tokenKey       string
+	tokenUntil     time.Time
+	alertCooldowns map[string]time.Time
 }
 
 func (h *Handler) InvalidateToken() {
@@ -331,6 +338,9 @@ func (h *Handler) handleText(sender, content string) {
 	cfg, err := h.Config(ctx)
 	if err != nil {
 		h.audit(ctx, "企业微信分享消息处理失败：配置读取失败")
+		return
+	}
+	if h.handleCommand(ctx, sender, content) {
 		return
 	}
 	if cfg.ShareEnabled != nil && !*cfg.ShareEnabled {

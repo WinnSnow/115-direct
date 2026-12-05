@@ -13,7 +13,10 @@ import (
 )
 
 func (s *Service) notifyOrganized(ctx context.Context, job *store.TransferJob, details *tmdb.Details, media []store.MediaEntry) {
-	if s.Notify == nil || job.Sender == "" {
+	if s.Notify == nil && s.Alert == nil {
+		return
+	}
+	if job.Sender == "" && (s.Alert == nil || len(media) == 0) {
 		return
 	}
 	body := fmt.Sprintf("《%s》这次整理了 %d 个视频，可以去媒体库看看了。", details.Title, len(media))
@@ -56,7 +59,43 @@ func (s *Service) notifyOrganized(ctx context.Context, job *store.TransferJob, d
 			body += "，可以去媒体库看看了。"
 		}
 	}
-	s.notify(job, "整理好了", body)
+	if job.Sender != "" {
+		s.notify(job, "整理好了", body)
+	} else if s.Alert != nil && len(media) > 0 {
+		s.Alert(context.Background(), "ingest_done", "done:"+job.ID, "新片入库完成", body)
+	}
+}
+
+func (s *Service) notifyWaitingMatch(_ context.Context, job *store.TransferJob, candidates []tmdb.Candidate) {
+	lines := []string{job.Error}
+	if title := strings.TrimSpace(job.Title); title != "" {
+		lines = append(lines, "待识别对象："+title)
+	}
+	if len(candidates) > 0 {
+		lines = append(lines, "可直接回复编号（1~5）确认匹配：")
+		limit := len(candidates)
+		if limit > 5 {
+			limit = 5
+		}
+		for i := 0; i < limit; i++ {
+			c := candidates[i]
+			kind := "电影"
+			if c.Kind == "tv" {
+				kind = "剧集"
+			}
+			yr := ""
+			if c.Year > 0 {
+				yr = fmt.Sprintf(" (%d)", c.Year)
+			}
+			lines = append(lines, fmt.Sprintf("%d. [%s] %s%s · TMDB %d", i+1, kind, c.Title, yr, c.ID))
+		}
+	}
+	body := strings.Join(lines, "\n")
+	if job.Sender != "" && job.Source != "inbox" {
+		s.notify(job, "需要手工整理", body)
+	} else if s.Alert != nil {
+		s.Alert(context.Background(), "organize_fail", "match:"+job.ID, "需要确认 TMDB 匹配", body)
+	}
 }
 
 func organizedEpisodes(seasons map[int]map[int]bool) string {

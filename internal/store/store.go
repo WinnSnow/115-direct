@@ -144,6 +144,15 @@ func (s *Store) migrate() error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_upload_sessions_owner_status ON upload_sessions(owner_username,status,updated_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_upload_sessions_expiry ON upload_sessions(expires_at,status)`,
+		`CREATE TABLE IF NOT EXISTS share_subscriptions (
+			id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', share_url TEXT NOT NULL,
+			share_code TEXT NOT NULL DEFAULT '', tmdb_kind TEXT NOT NULL DEFAULT '', tmdb_id INTEGER NOT NULL DEFAULT 0,
+			interval_minutes INTEGER NOT NULL DEFAULT 360, enabled BOOLEAN NOT NULL DEFAULT 1,
+			last_checked_at DATETIME, last_new_count INTEGER NOT NULL DEFAULT 0,
+			last_status TEXT NOT NULL DEFAULT 'idle', last_message TEXT NOT NULL DEFAULT '',
+			last_job_id TEXT NOT NULL DEFAULT '', created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_share_subscriptions_enabled ON share_subscriptions(enabled, updated_at)`,
 	}
 	for _, statement := range statements {
 		if _, err := s.db.Exec(statement); err != nil {
