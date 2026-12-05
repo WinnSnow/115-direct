@@ -59,6 +59,7 @@ const logs = ref<AuditLog[]>([])
 const recentRecords = ref<OrganizationRecord[]>([])
 const playbackEvents = ref<PlaybackEvent[]>([])
 const mediaBreakdown = reactive({ movie: 0, tv: 0, other: 0 })
+const strmRootPath = ref('')
 
 const submitting = ref(false)
 const actionBusy = ref('')
@@ -154,7 +155,7 @@ function recordDisplayTitle(rec: OrganizationRecord): string {
 }
 
 async function loadData() {
-  const [jobsRes, reviewsRes, execRes, logsRes, recRes, evRes, linksRes] = await Promise.allSettled([
+  const [jobsRes, reviewsRes, execRes, logsRes, recRes, evRes, linksRes, dirRes] = await Promise.allSettled([
     ingestApi.listJobs(),
     organizeApi.reviews(),
     organizeApi.executions(),
@@ -162,6 +163,7 @@ async function loadData() {
     organizeApi.records({ limit: 8, offset: 0 }),
     playbackApi.events(),
     organizeApi.mediaLinks(),
+    settingsApi.getDirectories(),
     refreshGlobalSummary(),
   ])
   if (jobsRes.status === 'fulfilled') jobs.value = jobsRes.value.items || []
@@ -170,6 +172,7 @@ async function loadData() {
   if (logsRes.status === 'fulfilled') logs.value = logsRes.value.items || []
   if (recRes.status === 'fulfilled') recentRecords.value = recRes.value.items || []
   if (evRes.status === 'fulfilled') playbackEvents.value = evRes.value.items || []
+  if (dirRes.status === 'fulfilled' && dirRes.value?.strm_path) strmRootPath.value = dirRes.value.strm_path
   if (linksRes.status === 'fulfilled') {
     const links = linksRes.value.links || []
     let movie = 0
@@ -314,9 +317,14 @@ async function openQuickDiagnose(rec: OrganizationRecord) {
     diagModal.error = '该记录暂无本地 STRM 输出路径'
     return
   }
+  const root = strmRootPath.value.replace(/\/+$/, '')
+  const relPath =
+    root && rec.output_path.startsWith(root + '/')
+      ? rec.output_path.slice(root.length + 1)
+      : rec.output_path.replace(/^\/+/, '')
   diagModal.busy = true
   try {
-    diagModal.result = await playbackApi.diagnose({ path: rec.output_path, check_link: false })
+    diagModal.result = await playbackApi.diagnose({ path: relPath, check_link: true })
   } catch (err) {
     diagModal.error = err instanceof Error ? err.message : String(err)
   } finally {

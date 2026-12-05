@@ -19,15 +19,17 @@ import {
   Search,
   Trash2,
   WandSparkles,
+  Wifi,
 } from 'lucide-vue-next'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { filesApi, organizeApi, playbackApi, settingsApi } from '../api/endpoints'
-import type { DirectorySettings, PlaybackDiagnoseResult } from '../api/types'
+import type { DirectorySettings, OrganizationRecord, PlaybackDiagnoseResult } from '../api/types'
 import FileOpModal, { type FileOpAction, type FileOpRequest } from '../components/FileOpModal.vue'
 import MatchCorrectionModal, { type MatchModalTarget } from '../components/MatchCorrectionModal.vue'
 import PathChain from '../components/PathChain.vue'
 import StatusBadge from '../components/StatusBadge.vue'
-import { canWrite, pushToast, reportError } from '../stores/app'
+import { navigateTo } from '../router'
+import { canWrite, isAdmin, pushToast, reportError } from '../stores/app'
 import { formatBytes, formatDateTime } from '../utils/format'
 
 type StorageView = 'pan' | 'pending' | 'output'
@@ -62,14 +64,18 @@ const checkedPaths = ref<string[]>([])
 const fileOp = ref<FileOpRequest | null>(null)
 const matchTarget = ref<MatchModalTarget | null>(null)
 
-// STRM preview + Playback diagnose state
+// STRM preview + Always-visible Playback Diagnostics state
 const strmContent = ref('')
 const strmLoading = ref(false)
+const diagPath = ref('')
 const diagUA = ref('')
-const diagCheckCDN = ref(false)
+const diagCheckCDN = ref(true)
 const diagBusy = ref(false)
 const diagResult = ref<PlaybackDiagnoseResult | null>(null)
 const diagError = ref('')
+const recentSTRMs = ref<Array<{ label: string; relPath: string }>>([])
+const directProbeBusy = ref(false)
+const directProbeInfo = ref('')
 
 const uaPresets = [
   { label: '当前浏览器', value: '' },
@@ -96,14 +102,31 @@ const canGoUp = computed(() => (view.value === 'pan' ? panCrumbs.value.length > 
 
 const locationLabel = computed(() => {
   if (view.value === 'pan') {
-    const label = panCID.value === '0' ? '115网盘根目录' : panCID.value === dirs.inbox_cid ? '115接收目录' : panCID.value === dirs.library_cid ? '115分类目录' : panCrumbs.value[panCrumbs.value.length - 1]?.name || '115目录'
+    const label =
+      panCID.value === '0'
+        ? '115网盘根目录'
+        : panCID.value === dirs.inbox_cid
+          ? '115接收目录'
+          : panCID.value === dirs.library_cid
+            ? '115分类目录'
+            : panCrumbs.value[panCrumbs.value.length - 1]?.name || '115目录'
     return `${label} · CID: ${panCID.value}`
   }
   const base = view.value === 'pending' ? `本地 · 待整理STRM (${dirs.pending_path})` : `本地 · 刮削成品 (${dirs.strm_path})`
   return localPath.value ? `${base} / ${localPath.value}` : base
 })
 
-const isSelectedSTRM = computed(() => Boolean(selected.value && !selected.value.directory && selected.value.name.toLowerCase().endsWith('.strm') && view.value !== 'pan'))
+const isSelectedSTRM = computed(() =>
+  Boolean(selected.value && !selected.value.directory && selected.value.name.toLowerCase().endsWith('.strm') && view.value !== 'pan'),
+)
+
+function toRelativeSTRMPath(fullPath: string): string {
+  const root = (dirs.strm_path || '').replace(/\/+$/, '')
+  if (root && fullPath.startsWith(root + '/')) {
+    return fullPath.slice(root.length + 1)
+  }
+  return fullPath.replace(/^\/+/, '')
+}
 
 async function loadDirectories() {
   try {
@@ -114,13 +137,28 @@ async function loadDirectories() {
   }
 }
 
+async function loadRecentSTRMs() {
+  try {
+    const res = await organizeApi.records({ limit: 15, offset: 0 })
+    const items = (res.items || []).filter((r: OrganizationRecord) => Boolean(r.output_path && r.output_path.toLowerCase().endsWith('.strm')))
+    recentSTRMs.value = items.map(r => {
+      const rel = toRelativeSTRMPath(r.output_path || '')
+      const base = rel.split('/').pop() || r.name
+      return { label: base, relPath: rel }
+    })
+    if (!diagPath.value && recentSTRMs.value.length > 0) {
+      diagPath.value = recentSTRMs.value[0].relPath
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
 async function loadEntries() {
   loading.value = true
   selected.value = null
   checkedPaths.value = []
   strmContent.value = ''
-  diagResult.value = null
-  diagError.value = ''
   try {
     if (view.value === 'pan') {
       const res = await filesApi.browse115(panCID.value)
@@ -181,6 +219,14 @@ function enterFolder(entry: DisplayEntry) {
   void loadEntries()
 }
 
+function onRowClick(entry: DisplayEntry) {
+  if (entry.directory) {
+    enterFolder(entry)
+  } else {
+    void selectEntry(entry)
+  }
+}
+
 function goUp() {
   if (!canGoUp.value) return
   if (view.value === 'pan') {
@@ -211,6 +257,9 @@ async function selectEntry(entry: DisplayEntry) {
   diagResult.value = null
   diagError.value = ''
   if (!entry.directory && view.value !== 'pan' && entry.name.toLowerCase().endsWith('.strm')) {
+    if (view.value === 'output') {
+      diagPath.value = entry.path
+    }
     strmLoading.value = true
     try {
       const res = await filesApi.readSTRM(view.value, entry.path)
@@ -223,6 +272,13 @@ async function selectEntry(entry: DisplayEntry) {
   }
 }
 
+async function diagnoseEntryNow(entry: DisplayEntry) {
+  await selectEntry(entry)
+  if (view.value === 'output' && !entry.directory && entry.name.toLowerCase().endsWith('.strm')) {
+    await runDiagnose()
+  }
+}
+
 function toggleCheck(path: string) {
   if (checkedPaths.value.includes(path)) {
     checkedPaths.value = checkedPaths.value.filter(p => p !== path)
@@ -231,7 +287,7 @@ function toggleCheck(path: string) {
   }
 }
 
-function startOp(action: FileOpAction) {
+function startOp(action: FileOpAction, entry?: DisplayEntry) {
   const scope: FileOpRequest['scope'] = view.value === 'pan' ? '115' : view.value
   if (action === 'mkdir') {
     fileOp.value = {
@@ -242,9 +298,13 @@ function startOp(action: FileOpAction) {
     }
     return
   }
+  if (entry) {
+    fileOp.value = { scope, action, paths: [entry.path], label: entry.name }
+    return
+  }
   const paths = checkedPaths.value.length ? checkedPaths.value : selected.value ? [selected.value.path] : []
   if (!paths.length) {
-    pushToast('请先选择文件或目录', 'warn')
+    pushToast('请先勾选文件或目录', 'warn')
     return
   }
   const label = paths.length > 1 ? `已选 ${paths.length} 项` : selected.value?.name || paths[0]
@@ -252,13 +312,17 @@ function startOp(action: FileOpAction) {
 }
 
 async function runDiagnose() {
-  if (!selected.value || view.value !== 'output') return
+  const target = diagPath.value.trim()
+  if (!target) {
+    pushToast('请先选择成品 STRM 文件或在下方选择近期 STRM', 'warn')
+    return
+  }
   diagBusy.value = true
   diagResult.value = null
   diagError.value = ''
   try {
     diagResult.value = await playbackApi.diagnose({
-      path: selected.value.path,
+      path: target,
       user_agent: diagUA.value.trim() || undefined,
       check_link: diagCheckCDN.value,
     })
@@ -269,12 +333,27 @@ async function runDiagnose() {
   }
 }
 
-async function triggerOrganizeSelected() {
-  if (!selected.value || view.value === 'pan') return
-  if (selected.value.directory) {
+async function runQuickDirectProbe() {
+  directProbeBusy.value = true
+  directProbeInfo.value = ''
+  try {
+    const res = await settingsApi.testProxy('pan_direct')
+    directProbeInfo.value = `115 直链签名正常（HTTP ${res.status} · ${res.elapsed_ms} ms）`
+    pushToast(directProbeInfo.value, 'ok')
+  } catch (err) {
+    directProbeInfo.value = err instanceof Error ? err.message : String(err)
+    reportError(err, '115 直链快速体检失败')
+  } finally {
+    directProbeBusy.value = false
+  }
+}
+
+async function triggerOrganizeItem(entry: DisplayEntry) {
+  if (view.value === 'pan') return
+  if (entry.directory) {
     try {
-      await organizeApi.submitLocal(selected.value.path)
-      pushToast(`已提交目录手动整理：${selected.value.name}`, 'ok')
+      await organizeApi.submitLocal(entry.path)
+      pushToast(`已提交目录手动整理：${entry.name}`, 'ok')
     } catch (err) {
       reportError(err, '提交目录整理失败')
     }
@@ -284,7 +363,7 @@ async function triggerOrganizeSelected() {
   try {
     const ledger = await organizeApi.mediaLinks()
     const rootPrefix = (view.value === 'pending' ? dirs.pending_path : dirs.strm_path).replace(/\/+$/, '')
-    const full = `${rootPrefix}/${selected.value.path.replace(/^\/+/, '')}`
+    const full = `${rootPrefix}/${entry.path.replace(/^\/+/, '')}`
     const link = (ledger.links || []).find(l => l.source_path === full || l.output_path === full)
     const media = !link ? (ledger.media || []).find(m => m.strm_path === full) : null
     const remoteId = link?.remote_id || media?.remote_id
@@ -294,8 +373,8 @@ async function triggerOrganizeSelected() {
     }
     matchTarget.value = {
       mode: 'manual-single',
-      title: selected.value.name,
-      sourceName: selected.value.name,
+      title: entry.name,
+      sourceName: entry.name,
       remoteIds: [remoteId],
       initialKind: link?.kind === 'tv' ? 'tv' : 'movie',
       initialTmdbId: link?.tmdb_id || 0,
@@ -307,7 +386,7 @@ async function triggerOrganizeSelected() {
 
 onMounted(async () => {
   await loadDirectories()
-  await loadEntries()
+  await Promise.all([loadEntries(), loadRecentSTRMs()])
 })
 </script>
 
@@ -315,9 +394,9 @@ onMounted(async () => {
   <div class="page-stack">
     <div class="page-header">
       <div class="page-header-copy">
-        <span class="page-kicker">STORAGE & PLAYBACK DIAGNOSTICS</span>
+        <span class="page-kicker">STORAGE &amp; PLAYBACK DIAGNOSTICS</span>
         <h1 class="page-title">目录管理与播放诊断</h1>
-        <p class="page-subtitle">在 115 网盘、本地待整理与本地成品三套视图间无缝切换，支持安全文件预览与 STRM 302 单文件直链诊断。</p>
+        <p class="page-subtitle">单击文件夹直接进入，悬停行尾显示整理/重命名/移动/复制/删除操作；右侧随时可执行单文件 302 播放诊断。</p>
       </div>
       <div class="tab-bar" role="tablist">
         <button type="button" role="tab" class="tab-btn" :class="{ active: view === 'pan' }" @click="switchView('pan')">
@@ -370,7 +449,7 @@ onMounted(async () => {
             <HardDrive :size="15" /> 刮削成品根目录
           </button>
           <p class="field-help" style="margin-top: 8px">
-            选中成品目录内的 <code class="mono">.strm</code> 文件即可在右侧读取签名内容并执行单文件播放直链诊断。
+            单击文件夹直接进入；悬停任意行显示操作菜单；点击 <code class="mono">.strm</code> 文件即可在右侧读取内容并执行 302 播放诊断。
           </p>
         </template>
       </aside>
@@ -415,33 +494,23 @@ onMounted(async () => {
           </template>
         </div>
 
-        <!-- Batch/Selection Action Strip -->
-        <div v-if="checkedPaths.length || selected" class="selection-bar">
-          <span>
-            {{ checkedPaths.length ? `已勾选 ${checkedPaths.length} 项` : `已选：${selected?.name}` }}
-          </span>
+        <!-- Batch Action Strip (only when checkboxes are ticked) -->
+        <div v-if="checkedPaths.length > 0" class="selection-bar">
+          <span>已勾选 <strong>{{ checkedPaths.length }}</strong> 项</span>
           <div class="page-actions">
-            <button
-              v-if="view !== 'pan' && selected"
-              type="button"
-              class="btn btn-primary btn-sm"
-              :disabled="!canWrite"
-              @click="triggerOrganizeSelected"
-            >
-              <WandSparkles :size="13" /> 整理 / 纠错
-            </button>
             <button type="button" class="btn btn-sm" :disabled="!canWrite || checkedPaths.length > 1" @click="startOp('rename')">
               <Pencil :size="13" /> 重命名
             </button>
             <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="startOp('move')">
-              <FolderInput :size="13" /> 移动
+              <FolderInput :size="13" /> 批量移动
             </button>
             <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="startOp('copy')">
-              <Copy :size="13" /> 复制
+              <Copy :size="13" /> 批量复制
             </button>
             <button type="button" class="btn btn-danger btn-sm" :disabled="!canWrite" @click="startOp('delete')">
-              <Trash2 :size="13" /> 删除
+              <Trash2 :size="13" /> 批量删除
             </button>
+            <button type="button" class="btn btn-ghost btn-sm" @click="checkedPaths = []">取消勾选</button>
           </div>
         </div>
 
@@ -452,19 +521,18 @@ onMounted(async () => {
               <tr>
                 <th style="width: 34px"></th>
                 <th>名称</th>
-                <th>大小</th>
-                <th>更新时间</th>
-                <th style="width: 68px"></th>
+                <th style="width: 90px">大小</th>
+                <th style="width: 136px">更新时间</th>
+                <th class="actions-col-head">快捷操作</th>
               </tr>
             </thead>
             <tbody>
               <tr
                 v-for="item in filteredEntries"
                 :key="item.path || item.name"
-                :class="{ 'row-active': selected?.path === item.path }"
-                style="cursor: pointer"
-                @click="selectEntry(item)"
-                @dblclick="item.directory && enterFolder(item)"
+                class="entry-row"
+                :class="{ 'row-active': selected?.path === item.path, 'is-dir': item.directory }"
+                @click="onRowClick(item)"
               >
                 <td @click.stop>
                   <input
@@ -485,10 +553,64 @@ onMounted(async () => {
                 </td>
                 <td class="num">{{ item.directory ? '-' : formatBytes(item.size) }}</td>
                 <td class="num">{{ item.updated }}</td>
-                <td @click.stop>
-                  <button v-if="item.directory" type="button" class="btn btn-ghost btn-sm" @click="enterFolder(item)">
-                    打开 <ChevronRight :size="13" />
-                  </button>
+                <td class="row-actions-cell" @click.stop>
+                  <div class="hover-actions">
+                    <button
+                      v-if="view === 'output' && !item.directory && item.name.toLowerCase().endsWith('.strm')"
+                      type="button"
+                      class="row-act primary"
+                      title="执行 302 播放诊断"
+                      @click="diagnoseEntryNow(item)"
+                    >
+                      <Play :size="12" /> 诊断
+                    </button>
+                    <button
+                      v-if="view !== 'pan'"
+                      type="button"
+                      class="row-act accent"
+                      title="整理 / 纠错"
+                      :disabled="!canWrite"
+                      @click="triggerOrganizeItem(item)"
+                    >
+                      <WandSparkles :size="12" /> 整理/纠错
+                    </button>
+                    <button
+                      type="button"
+                      class="row-act"
+                      title="重命名"
+                      :disabled="!canWrite"
+                      @click="startOp('rename', item)"
+                    >
+                      <Pencil :size="12" /> 重命名
+                    </button>
+                    <button
+                      type="button"
+                      class="row-act"
+                      title="移动"
+                      :disabled="!canWrite"
+                      @click="startOp('move', item)"
+                    >
+                      <FolderInput :size="12" /> 移动
+                    </button>
+                    <button
+                      type="button"
+                      class="row-act"
+                      title="复制"
+                      :disabled="!canWrite"
+                      @click="startOp('copy', item)"
+                    >
+                      <Copy :size="12" /> 复制
+                    </button>
+                    <button
+                      type="button"
+                      class="row-act danger"
+                      title="删除"
+                      :disabled="!canWrite"
+                      @click="startOp('delete', item)"
+                    >
+                      <Trash2 :size="12" /> 删除
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -499,89 +621,132 @@ onMounted(async () => {
         </div>
       </section>
 
-      <!-- Right Context Inspector & Playback Diagnostics -->
+      <!-- Right Always-Visible Playback Diagnostics & Inspector -->
       <aside class="card card-compact files-inspector">
-        <span class="page-kicker">INSPECTOR & DIAGNOSTICS</span>
-        <template v-if="selected">
-          <h3 class="card-title" style="margin-top: 6px; overflow-wrap: anywhere">{{ selected.name }}</h3>
+        <!-- Always-Visible 302 Direct Playback Diagnostics Workbench -->
+        <div class="diag-workbench">
+          <div class="diag-head">
+            <div>
+              <span class="page-kicker">302 PLAYBACK DIAGNOSTICS</span>
+              <h2 class="card-title" style="margin-top: 2px; display: flex; align-items: center; gap: 6px">
+                <Activity :size="16" style="color: var(--accent)" />
+                单文件 302 播放诊断
+              </h2>
+            </div>
+            <button
+              v-if="isAdmin"
+              type="button"
+              class="btn btn-sm"
+              title="直接抽检媒体库第一条有效影片的 115 直链签名"
+              :disabled="directProbeBusy"
+              @click="runQuickDirectProbe"
+            >
+              <Wifi :size="12" :class="{ spin: directProbeBusy }" /> 快速体检
+            </button>
+          </div>
+
+          <p class="field-help">
+            点击左侧任意成品 <code class="mono">.strm</code>，或从下方选择近期 STRM 文件，即可一键验证签名、115 取链与 CDN Range 支持。
+          </p>
+
+          <div v-if="directProbeInfo" class="callout ok" style="padding: 9px 11px; font-size: 12px">
+            <span>{{ directProbeInfo }}</span>
+          </div>
+
+          <label v-if="recentSTRMs.length" class="field">
+            <span class="field-label">快速选择近期成品 STRM</span>
+            <select
+              class="select"
+              :value="recentSTRMs.some(r => r.relPath === diagPath) ? diagPath : ''"
+              @change="diagPath = ($event.target as HTMLSelectElement).value"
+            >
+              <option value="" disabled>选择一个近期 STRM 文件…</option>
+              <option v-for="r in recentSTRMs" :key="r.relPath" :value="r.relPath">{{ r.label }}</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span class="field-label">成品 STRM 相对路径</span>
+            <input
+              v-model="diagPath"
+              class="input mono"
+              placeholder="例如 电视剧/国漫/沧元图 (2023)/Season 01/xxx.strm"
+            />
+          </label>
+
+          <div class="pill-row">
+            <button
+              v-for="p in uaPresets"
+              :key="p.label"
+              type="button"
+              class="pill"
+              :class="{ active: diagUA === p.value }"
+              @click="diagUA = p.value"
+            >
+              {{ p.label }}
+            </button>
+          </div>
+
+          <label class="field">
+            <span class="field-label">模拟客户端 User-Agent（可选）</span>
+            <input v-model="diagUA" class="input mono" placeholder="留空默认使用当前浏览器 UA" />
+          </label>
+
+          <label class="check-label">
+            <input v-model="diagCheckCDN" type="checkbox" />
+            同时检查 CDN 连通性（发送 Range: bytes=0-0 轻量探测）
+          </label>
+
+          <div class="page-actions">
+            <button type="button" class="btn btn-primary btn-sm" style="flex: 1" :disabled="diagBusy || !diagPath.trim()" @click="runDiagnose">
+              <RefreshCw v-if="diagBusy" :size="13" class="spin" />
+              <Play v-else :size="13" />
+              {{ diagBusy ? '正在诊断链路…' : '开始 302 播放诊断' }}
+            </button>
+            <button type="button" class="btn btn-sm" @click="navigateTo('observability', 'playback')">
+              播放事件
+            </button>
+          </div>
+
+          <div v-if="diagError" class="callout danger">{{ diagError }}</div>
+
+          <div v-if="diagResult" class="diag-card">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+              <strong>诊断结果</strong>
+              <StatusBadge
+                :status="diagResult.ok ? 'completed' : 'failed'"
+                :label="diagResult.ok ? '302 链路可用' : `失败阶段: ${diagResult.stage || 'unknown'}`"
+              />
+            </div>
+            <div v-if="diagResult.error" class="field-help" style="color: var(--status-danger)">{{ diagResult.error }}</div>
+            <dl class="diag-kv">
+              <div v-if="diagResult.media_id"><dt>媒体 ID</dt><dd class="mono">{{ diagResult.media_id }}</dd></div>
+              <div v-if="diagResult.cache_status"><dt>缓存状态</dt><dd>{{ diagResult.cache_status }}</dd></div>
+              <div v-if="diagResult.attempts !== undefined"><dt>取链次数</dt><dd class="num">{{ diagResult.attempts }}</dd></div>
+              <div v-if="diagResult.cdn_host"><dt>CDN 主机</dt><dd class="mono">{{ diagResult.cdn_host }}</dd></div>
+              <div v-if="diagResult.cdn_status"><dt>CDN HTTP</dt><dd class="num">{{ diagResult.cdn_status }}</dd></div>
+              <div v-if="diagResult.range_supported !== undefined"><dt>Range 拖拽</dt><dd>{{ diagResult.range_supported ? '支持 (206)' : '未确认' }}</dd></div>
+              <div v-if="diagResult.elapsed_ms !== undefined"><dt>总耗时</dt><dd class="num">{{ diagResult.elapsed_ms }} ms</dd></div>
+            </dl>
+            <small class="field-help">注：CDN 探测由服务端出口发起，不能替代真实播放器硬件解码验收。</small>
+          </div>
+        </div>
+
+        <!-- Selected File Metadata & STRM Content Inspector -->
+        <div v-if="selected" class="inspector-file-box">
+          <span class="page-kicker">SELECTED FILE</span>
+          <h3 class="card-title" style="margin-top: 4px; overflow-wrap: anywhere">{{ selected.name }}</h3>
           <div class="inspector-meta">
-            <div><span>类型</span><strong>{{ selected.directory ? '目录' : '文件' }}</strong></div>
-            <div><span>大小</span><strong class="num">{{ selected.directory ? '-' : formatBytes(selected.size) }}</strong></div>
-            <div><span>标识 / 路径</span><strong class="mono">{{ selected.path }}</strong></div>
+            <div><span>大小</span><strong class="num">{{ formatBytes(selected.size) }}</strong></div>
+            <div><span>路径</span><strong class="mono">{{ selected.path }}</strong></div>
             <div><span>更新时间</span><strong class="num">{{ selected.updated }}</strong></div>
           </div>
 
-          <!-- STRM Content Preview -->
           <div v-if="isSelectedSTRM" class="inspector-block">
             <strong>STRM 签名内容</strong>
             <div v-if="strmLoading" class="field-help">正在读取 STRM…</div>
             <PathChain v-else :value="strmContent" placeholder="内容为空" copyable />
           </div>
-
-          <!-- Single-File Direct Playback Diagnostics (for output STRM) -->
-          <div v-if="isSelectedSTRM && view === 'output'" class="inspector-block">
-            <div style="display: flex; align-items: center; gap: 6px">
-              <Activity :size="15" style="color: var(--accent)" />
-              <strong>单文件原片直链播放诊断</strong>
-            </div>
-            <p class="field-help">验证 STRM 签名、媒体台账、115 取链及可选服务器出口 CDN Range 检查。</p>
-
-            <div class="pill-row">
-              <button
-                v-for="p in uaPresets"
-                :key="p.label"
-                type="button"
-                class="pill"
-                :class="{ active: diagUA === p.value }"
-                @click="diagUA = p.value"
-              >
-                {{ p.label }}
-              </button>
-            </div>
-
-            <label class="field">
-              <span class="field-label">模拟客户端 User-Agent（留空使用当前浏览器）</span>
-              <input v-model="diagUA" class="input mono" placeholder="默认使用当前浏览器 UA" />
-            </label>
-
-            <label class="check-label">
-              <input v-model="diagCheckCDN" type="checkbox" />
-              检查 CDN 连通性（发送 Range: bytes=0-0 轻量探测）
-            </label>
-
-            <button type="button" class="btn btn-primary btn-sm" :disabled="diagBusy" @click="runDiagnose">
-              <RefreshCw v-if="diagBusy" :size="13" class="spin" />
-              <Play v-else :size="13" />
-              {{ diagBusy ? '诊断中…' : '开始诊断' }}
-            </button>
-
-            <div v-if="diagError" class="callout danger">{{ diagError }}</div>
-
-            <div v-if="diagResult" class="diag-card">
-              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
-                <strong>诊断结果</strong>
-                <StatusBadge
-                  :status="diagResult.ok ? 'completed' : 'failed'"
-                  :label="diagResult.ok ? '链路可用' : `失败阶段: ${diagResult.stage || 'unknown'}`"
-                />
-              </div>
-              <div v-if="diagResult.error" class="field-help" style="color: var(--status-danger)">{{ diagResult.error }}</div>
-              <dl class="diag-kv">
-                <div v-if="diagResult.media_id"><dt>媒体 ID</dt><dd class="mono">{{ diagResult.media_id }}</dd></div>
-                <div v-if="diagResult.cache_status"><dt>缓存状态</dt><dd>{{ diagResult.cache_status }}</dd></div>
-                <div v-if="diagResult.attempts !== undefined"><dt>取链次数</dt><dd class="num">{{ diagResult.attempts }}</dd></div>
-                <div v-if="diagResult.cdn_host"><dt>CDN 主机</dt><dd class="mono">{{ diagResult.cdn_host }}</dd></div>
-                <div v-if="diagResult.cdn_status"><dt>CDN HTTP</dt><dd class="num">{{ diagResult.cdn_status }}</dd></div>
-                <div v-if="diagResult.elapsed_ms !== undefined"><dt>耗时</dt><dd class="num">{{ diagResult.elapsed_ms }} ms</dd></div>
-              </dl>
-              <small class="field-help">注：CDN 探测由服务端出口发起，不能替代真实外网播放器解码验收。</small>
-            </div>
-          </div>
-        </template>
-        <div v-else class="empty-state">
-          <FileCode :size="22" />
-          <strong>点击左侧文件或目录查看属性</strong>
-          <span>选择成品 STRM 后可直接在此执行 302 直链诊断。</span>
         </div>
       </aside>
     </div>
@@ -594,7 +759,7 @@ onMounted(async () => {
 <style scoped>
 .files-layout {
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr) 330px;
+  grid-template-columns: 210px minmax(0, 1fr) 360px;
   gap: 14px;
   align-items: start;
 }
@@ -603,7 +768,7 @@ onMounted(async () => {
 .files-inspector {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .root-btn {
@@ -611,14 +776,15 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 9px 10px;
-  border: 1px solid transparent;
-  border-radius: 7px;
+  padding: 9px 11px;
+  border: 0;
+  border-radius: 11px;
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
   font-weight: 600;
   text-align: left;
+  transition: background 0.14s ease, color 0.14s ease;
 }
 
 .root-btn:hover:not(:disabled) {
@@ -627,14 +793,14 @@ onMounted(async () => {
 }
 
 .root-btn.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent);
+  background: var(--accent-grad);
+  color: #ffffff;
+  box-shadow: 0 6px 16px rgba(37, 99, 235, 0.22);
 }
 
 .location-pill {
   padding: 5px 10px;
-  border-radius: 6px;
+  border-radius: 8px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-inset);
   font-size: 12px;
@@ -658,8 +824,8 @@ onMounted(async () => {
   color: var(--accent);
   font-size: 12px;
   font-weight: 600;
-  padding: 2px 4px;
-  border-radius: 4px;
+  padding: 2px 5px;
+  border-radius: 6px;
 }
 
 .crumb-btn:hover {
@@ -680,6 +846,10 @@ onMounted(async () => {
   font-size: 13px;
 }
 
+.entry-row {
+  cursor: pointer;
+}
+
 .file-name-cell {
   display: flex;
   align-items: center;
@@ -692,11 +862,109 @@ onMounted(async () => {
   font-weight: 550;
 }
 
+.entry-row.is-dir:hover .file-name-text {
+  color: var(--accent);
+}
+
+.actions-col-head {
+  text-align: right;
+  width: 1%;
+  white-space: nowrap;
+}
+
+.row-actions-cell {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.hover-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+}
+
+.entry-row:hover .hover-actions,
+.entry-row:focus-within .hover-actions,
+.entry-row.row-active .hover-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.row-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.row-act:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.row-act.primary {
+  border-color: transparent;
+  background: var(--accent-grad);
+  color: #ffffff;
+}
+
+.row-act.primary:hover:not(:disabled) {
+  color: #ffffff;
+  filter: brightness(1.06);
+}
+
+.row-act.accent {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.row-act.danger {
+  border-color: rgba(239, 68, 68, 0.32);
+  background: var(--status-danger-bg);
+  color: var(--status-danger);
+}
+
+/* Always-Visible Diagnostics Workbench */
+.diag-workbench {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.diag-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.inspector-file-box {
+  margin-top: 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .inspector-meta {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 0;
+  padding: 8px 0;
   border-top: 1px solid var(--border-subtle);
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -721,8 +989,8 @@ onMounted(async () => {
 .inspector-block {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding-top: 6px;
+  gap: 8px;
+  padding-top: 4px;
 }
 
 .check-label {
@@ -731,6 +999,7 @@ onMounted(async () => {
   gap: 7px;
   font-size: 12px;
   color: var(--text-primary);
+  cursor: pointer;
 }
 
 .diag-card {
@@ -740,7 +1009,7 @@ onMounted(async () => {
   padding: 12px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
-  background: var(--bg-inset);
+  background: var(--bg-elevated);
 }
 
 .diag-kv {
@@ -767,9 +1036,16 @@ onMounted(async () => {
   overflow-wrap: anywhere;
 }
 
-@media (max-width: 1240px) {
+@media (hover: none) {
+  .hover-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+@media (max-width: 1280px) {
   .files-layout {
-    grid-template-columns: 200px minmax(0, 1fr);
+    grid-template-columns: 196px minmax(0, 1fr);
   }
   .files-inspector {
     grid-column: 1 / -1;
@@ -779,6 +1055,11 @@ onMounted(async () => {
 @media (max-width: 820px) {
   .files-layout {
     grid-template-columns: 1fr;
+  }
+  .hover-actions {
+    opacity: 1;
+    pointer-events: auto;
+    flex-wrap: wrap;
   }
 }
 </style>
