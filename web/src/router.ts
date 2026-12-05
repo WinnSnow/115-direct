@@ -17,7 +17,7 @@ const VALID_TABS: Record<RouteSection, string[]> = {
   dashboard: [''],
   ingest: ['transfers', 'uploads', 'sync'],
   organize: ['records', 'reviews', 'executions'],
-  files: [''],
+  files: ['output', 'pending', 'pan', 'diagnose'],
   observability: ['logs', 'playback', 'transfers', 'cache'],
   policies: ['version', 'templates', 'classification'],
   settings: ['pan', 'directories', 'jellyfin', 'tmdb', 'wecom', 'uploads', 'cms', 'advanced', 'users'],

@@ -881,7 +881,7 @@ onBeforeUnmount(() => window.clearInterval(pollTimer))
           </div>
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn" @click="navigateTo('files')">打开完整目录诊断</button>
+          <button type="button" class="btn" @click="diagModal.record = null; navigateTo('files', 'diagnose')">打开链路诊断中心</button>
           <button type="button" class="btn btn-primary" :disabled="diagModal.busy" @click="openQuickDiagnose(diagModal.record)">
             <RefreshCw :size="14" :class="{ spin: diagModal.busy }" /> 重新诊断
           </button>
