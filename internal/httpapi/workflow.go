@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/local/115-direct/internal/netproxy"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/store"
@@ -98,7 +97,7 @@ func (s *Server) organizationDefaults(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, organize.DefaultOptions())
 }
 func (s *Server) deletionPreview(w http.ResponseWriter, r *http.Request) {
-	p, err := s.Jobs.PreviewDelete(r.Context(), chi.URLParam(r, "id"))
+	p, err := s.Jobs.PreviewDelete(r.Context(), urlParam(r, "id"))
 	if err != nil {
 		writeError(w, 400, "delete_preview_failed", err.Error())
 		return
@@ -112,14 +111,14 @@ func (s *Server) deleteMedia(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if err := s.Jobs.Delete(r.Context(), chi.URLParam(r, "id"), req.Digest); err != nil {
+	if err := s.Jobs.Delete(r.Context(), urlParam(r, "id"), req.Digest); err != nil {
 		writeError(w, 400, "delete_failed", err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 func (s *Server) restoreMedia(w http.ResponseWriter, r *http.Request) {
-	if err := s.Jobs.Restore(r.Context(), chi.URLParam(r, "id")); err != nil {
+	if err := s.Jobs.Restore(r.Context(), urlParam(r, "id")); err != nil {
 		writeError(w, 400, "restore_failed", err.Error())
 		return
 	}
@@ -144,7 +143,7 @@ func (s *Server) resolveReview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_status", "明确删除请使用删除预览")
 		return
 	}
-	if err := s.Store.ResolveReviewStrict(r.Context(), chi.URLParam(r, "id"), req.Status); err != nil {
+	if err := s.Store.ResolveReviewStrict(r.Context(), urlParam(r, "id"), req.Status); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "not_found", "待审核记录不存在")
 			return
@@ -425,14 +424,14 @@ func (s *Server) executions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": views})
 }
 func (s *Server) retryExecution(w http.ResponseWriter, r *http.Request) {
-	if err := s.Jobs.RetryExecution(r.Context(), chi.URLParam(r, "id")); err != nil {
+	if err := s.Jobs.RetryExecution(r.Context(), urlParam(r, "id")); err != nil {
 		writeError(w, 400, "retry_failed", err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 func (s *Server) deleteExecution(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
+	id := urlParam(r, "id")
 	if err := s.Store.DeleteExecution(r.Context(), id); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "not_found", "执行步骤记录不存在")

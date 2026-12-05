@@ -18,7 +18,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/uploader"
 )
@@ -75,7 +74,7 @@ func (s *Server) retryUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "请先登录")
 		return
 	}
-	taskID := chi.URLParam(r, "id")
+	taskID := urlParam(r, "id")
 	task, err := s.Store.GetUploadTask(r.Context(), taskID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "upload_not_found", "上传任务不存在")
@@ -609,7 +608,7 @@ func (s *Server) authorizedUploadSession(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusUnauthorized, "unauthorized", "请先登录")
 		return nil, false
 	}
-	session, err := s.Store.GetUploadSession(r.Context(), chi.URLParam(r, "id"))
+	session, err := s.Store.GetUploadSession(r.Context(), urlParam(r, "id"))
 	if err != nil {
 		writeError(w, http.StatusNotFound, "upload_session_not_found", "上传会话不存在")
 		return nil, false

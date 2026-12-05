@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/local/115-direct/internal/store"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -79,7 +78,7 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
-	username := chi.URLParam(r, "username")
+	username := urlParam(r, "username")
 	user, err := s.Store.GetUser(r.Context(), username)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "user_not_found", "用户不存在")
@@ -157,7 +156,7 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
-	username := chi.URLParam(r, "username")
+	username := urlParam(r, "username")
 	identity, _ := s.Auth.CurrentUser(r)
 	if username == identity.Username {
 		writeError(w, http.StatusBadRequest, "self_delete", "不能删除当前登录用户")

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -395,7 +396,7 @@ func (s *Server) startQR(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, session)
 }
 func (s *Server) pollQR(w http.ResponseWriter, r *http.Request) {
-	status, err := s.Pan.PollQR(r.Context(), chi.URLParam(r, "id"))
+	status, err := s.Pan.PollQR(r.Context(), urlParam(r, "id"))
 	if err != nil {
 		writeError(w, 502, "qr_failed", err.Error())
 		return
@@ -437,7 +438,7 @@ func (s *Server) directories(w http.ResponseWriter, r *http.Request) {
 var settingKeys = map[string]bool{"directories": true, "tmdb": true, "wecom": true, "jellyfin": true, "sync": true, "playback": true, "organization": true, "proxy": true, "logging": true, "classification": true, "recognition": true, "cms": true}
 
 func (s *Server) getSetting(w http.ResponseWriter, r *http.Request) {
-	key := chi.URLParam(r, "key")
+	key := urlParam(r, "key")
 	if !settingKeys[key] {
 		writeError(w, 404, "not_found", "设置项不存在")
 		return
@@ -516,7 +517,7 @@ func (s *Server) getSetting(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, value)
 }
 func (s *Server) putSetting(w http.ResponseWriter, r *http.Request) {
-	key := chi.URLParam(r, "key")
+	key := urlParam(r, "key")
 	if !settingKeys[key] {
 		writeError(w, 404, "not_found", "设置项不存在")
 		return
@@ -719,20 +720,20 @@ func (s *Server) confirmJob(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	job, err := s.Jobs.ConfirmMatch(r.Context(), chi.URLParam(r, "id"), req.Kind, req.ID)
+	job, err := s.Jobs.ConfirmMatch(r.Context(), urlParam(r, "id"), req.Kind, req.ID)
 	if err != nil {
 		writeError(w, 400, "confirm_failed", err.Error())
 		return
 	}
-	s.Store.Audit(r.Context(), "transfer", "已确认 TMDB 匹配："+chi.URLParam(r, "id"))
+	s.Store.Audit(r.Context(), "transfer", "已确认 TMDB 匹配："+urlParam(r, "id"))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": job})
 }
 func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
-	if err := s.Jobs.Retry(r.Context(), chi.URLParam(r, "id")); err != nil {
+	if err := s.Jobs.Retry(r.Context(), urlParam(r, "id")); err != nil {
 		writeError(w, 400, "retry_failed", err.Error())
 		return
 	}
-	s.Store.Audit(r.Context(), "transfer", "已重新排队："+chi.URLParam(r, "id"))
+	s.Store.Audit(r.Context(), "transfer", "已重新排队："+urlParam(r, "id"))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 func (s *Server) reconcileLibrary(w http.ResponseWriter, r *http.Request) {
@@ -892,8 +893,15 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message}})
 }
+func urlParam(r *http.Request, key string) string {
+	raw := chi.URLParam(r, key)
+	if unescaped, err := url.PathUnescape(raw); err == nil {
+		return unescaped
+	}
+	return raw
+}
 func writeInternal(w http.ResponseWriter, err error) {
-	if err != nil {
+	if err != nil && !errors.Is(err, context.Canceled) {
 		slog.Error("httpapi internal error", "error", err)
 	}
 	writeError(w, 500, "internal_error", "服务器内部错误")

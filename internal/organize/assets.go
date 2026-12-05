@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/local/115-direct/internal/store"
 )
@@ -60,11 +61,28 @@ func (s *Service) resumeImage(ctx context.Context, e *store.Execution) (result e
 	if err := validateMetadataDir(a.Root, a.Dir); err != nil {
 		return err
 	}
+	targetPath := filepath.Join(a.Dir, a.Name)
+	if existingAsset, err := s.Store.Asset(ctx, targetPath); err == nil && existingAsset != nil {
+		if raw, readErr := os.ReadFile(targetPath); readErr == nil && len(raw) > 0 && store.ContentHash(raw) == existingAsset.Hash {
+			merged := append([]string{}, existingAsset.Owners...)
+			for _, owner := range a.Owners {
+				if !slices.Contains(merged, owner) {
+					merged = append(merged, owner)
+				}
+			}
+			if err := s.Store.PutAsset(ctx, store.Asset{Path: targetPath, Hash: existingAsset.Hash, Owners: merged}); err != nil {
+				return err
+			}
+			e.Status = "completed"
+			e.Error = ""
+			return s.Store.PutExecution(ctx, *e)
+		}
+	}
 	data, err := s.TMDB.Image(ctx, a.Remote)
 	if err != nil {
 		return err
 	}
-	if err := s.writeAsset(ctx, a.Root, filepath.Join(a.Dir, a.Name), data, a.Owners); err != nil {
+	if err := s.writeAsset(ctx, a.Root, targetPath, data, a.Owners); err != nil {
 		return err
 	}
 	e.Status = "completed"

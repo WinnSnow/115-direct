@@ -536,7 +536,7 @@ func (s *Server) cacheEntries(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": items, "total": total, "config": s.Store.CacheOptions(r.Context())})
 }
 func (s *Server) deleteCache(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
+	id := urlParam(r, "id")
 	if id == "all" {
 		var request struct {
 			Confirm bool `json:"confirm"`
