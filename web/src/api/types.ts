@@ -47,6 +47,8 @@ export interface DashboardResponse {
   recent_works?: DashboardWork[]
   playback_7d?: PlaybackStatsReport | null
   rate_limit?: PanRateLimitStatus | null
+  failed_executions?: ExecutionStep[]
+  recent_logs?: AuditLog[]
 }
 
 export interface PanAccountResponse {

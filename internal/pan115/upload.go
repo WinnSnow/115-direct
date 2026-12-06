@@ -28,10 +28,20 @@ type Uploader interface {
 	Upload(context.Context, string, string, string) (*UploadResult, error)
 }
 
+// DigestUploader reuses precomputed SHA1/PreSHA1 digests so large media files
+// are not hashed multiple times across enqueue and upload stages.
+type DigestUploader interface {
+	UploadWithDigest(ctx context.Context, localPath, parentID, filename, sha1Hex, preSHA1Hex string) (*UploadResult, error)
+}
+
 // Upload negotiates rapid upload before sending file data, and records which
 // path actually succeeded. Local hashing and OSS data transfers run outside
 // mutationMu so long uploads do not block unrelated 115 folder mutations.
 func (p *DriverProvider) Upload(ctx context.Context, localPath, parentID, filename string) (*UploadResult, error) {
+	return p.UploadWithDigest(ctx, localPath, parentID, filename, "", "")
+}
+
+func (p *DriverProvider) UploadWithDigest(ctx context.Context, localPath, parentID, filename, sha1Hex, preSHA1Hex string) (*UploadResult, error) {
 	c, _, err := p.current()
 	if err != nil {
 		return nil, err
@@ -48,14 +58,30 @@ func (p *DriverProvider) Upload(ctx context.Context, localPath, parentID, filena
 	if strings.TrimSpace(filename) == "" {
 		filename = info.Name()
 	}
-	h := sha1.New()
-	if _, err := f.Seek(0, 0); err != nil {
-		return nil, err
+	digest := strings.ToUpper(strings.TrimSpace(sha1Hex))
+	if len(digest) != 40 {
+		h := sha1.New()
+		if _, err := f.Seek(0, 0); err != nil {
+			return nil, err
+		}
+		if _, err := io.Copy(h, f); err != nil {
+			return nil, err
+		}
+		digest = strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
 	}
-	if _, err := io.Copy(h, f); err != nil {
-		return nil, err
+	preDigest := strings.ToUpper(strings.TrimSpace(preSHA1Hex))
+	if len(preDigest) != 40 {
+		if _, err := f.Seek(0, 0); err != nil {
+			return nil, err
+		}
+		pre := make([]byte, 128*1024)
+		n, readErr := io.ReadFull(f, pre)
+		if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+			return nil, readErr
+		}
+		sum := sha1.Sum(pre[:n])
+		preDigest = strings.ToUpper(hex.EncodeToString(sum[:]))
 	}
-	digest := strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
 	if _, err := f.Seek(0, 0); err != nil {
 		return nil, err
 	}
@@ -72,7 +98,7 @@ func (p *DriverProvider) Upload(ctx context.Context, localPath, parentID, filena
 	p.mu.RLock()
 	httpClient := p.http
 	p.mu.RUnlock()
-	rapid, err := uploadCookieFile(ctx, c, httpClient, f, parentID, filename, info.Size(), digest)
+	rapid, err := uploadCookieFile(ctx, c, httpClient, f, parentID, filename, info.Size(), digest, preDigest)
 	if err != nil {
 		return nil, fmt.Errorf("115 上传失败: %w", err)
 	}

@@ -364,7 +364,29 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		library = store.DashboardLibrarySummary{}
 		recentWorks = []store.DashboardWork{}
 	}
+	s.warmPostersAsync(recentWorks, 360)
+
 	playback7d, _ := s.Store.PlaybackStats(r.Context(), 7, 20)
+
+	failedExecs := []executionView{}
+	if failedItems, fErr := s.Store.FailedExecutions(r.Context(), 20); fErr == nil {
+		failedExecs = make([]executionView, 0, len(failedItems))
+		for _, item := range failedItems {
+			failedExecs = append(failedExecs, buildExecutionView(item))
+		}
+	}
+
+	recentLogs := []logItemResponse{}
+	if logEvents, lErr := s.Store.RecentLogs(r.Context(), true, 6); lErr == nil {
+		mediaCache := map[string]string{}
+		recentLogs = make([]logItemResponse, 0, len(logEvents))
+		for _, e := range logEvents {
+			recentLogs = append(recentLogs, logItemResponse{
+				AuditEvent: e,
+				MediaName:  s.resolveLogMediaName(r.Context(), e.Message, mediaCache),
+			})
+		}
+	}
 
 	rateLimit := pan115.RateLimitStatus{Config: pan115.DefaultRateLimitConfig()}
 	if dp, ok := s.Pan.(*pan115.DriverProvider); ok && dp != nil {
@@ -372,12 +394,14 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"stats":        stats,
-		"cookie_ok":    cookieOK,
-		"library":      library,
-		"recent_works": recentWorks,
-		"playback_7d":  playback7d,
-		"rate_limit":   rateLimit,
+		"stats":             stats,
+		"cookie_ok":         cookieOK,
+		"library":           library,
+		"recent_works":      recentWorks,
+		"playback_7d":       playback7d,
+		"rate_limit":        rateLimit,
+		"failed_executions": failedExecs,
+		"recent_logs":       recentLogs,
 	})
 }
 
@@ -438,8 +462,26 @@ func (s *Server) check115(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
+type panQRAppStarter interface {
+	StartQRWithApp(ctx context.Context, app string) (*pan115.QRSession, error)
+}
+
 func (s *Server) startQR(w http.ResponseWriter, r *http.Request) {
-	session, err := s.Pan.StartQR(r.Context())
+	var req struct {
+		App string `json:"app"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+	}
+	var (
+		session *pan115.QRSession
+		err     error
+	)
+	if starter, ok := s.Pan.(panQRAppStarter); ok && strings.TrimSpace(req.App) != "" {
+		session, err = starter.StartQRWithApp(r.Context(), req.App)
+	} else {
+		session, err = s.Pan.StartQR(r.Context())
+	}
 	if err != nil {
 		writeError(w, 502, "qr_failed", err.Error())
 		return

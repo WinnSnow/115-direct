@@ -36,16 +36,18 @@ type DriverProvider struct {
 	client        *driver.Pan115Client
 	cookie        string
 	http          *http.Client
-	qrMu          sync.Mutex
-	qr            map[string]*driver.QRCodeSession
-	qrCreated     map[string]time.Time
-	qrDone        map[string]terminalQRStatus
+	qrMu            sync.Mutex
+	qr              map[string]*driver.QRCodeSession
+	qrApp           map[string]driver.LoginApp
+	qrCreated       map[string]time.Time
+	qrDone          map[string]terminalQRStatus
 	accountMu     sync.Mutex
 	account       *AccountInfo
 	accountAt     time.Time
-	checkMu       sync.Mutex
-	checkErr      error
-	checkAt       time.Time
+	checkMu         sync.Mutex
+	checkErr        error
+	checkAt         time.Time
+	checkRefreshing bool
 	mutationMu    sync.Mutex
 	lastMutation  time.Time
 	shareReadMu   sync.Mutex
@@ -149,16 +151,58 @@ func (p *DriverProvider) Check(ctx context.Context) error {
 
 func (p *DriverProvider) CheckCached(ctx context.Context) error {
 	p.checkMu.Lock()
-	if !p.checkAt.IsZero() && time.Since(p.checkAt) < 30*time.Second {
+	if !p.checkAt.IsZero() {
 		err := p.checkErr
+		stale := time.Since(p.checkAt) >= 60*time.Second
+		if stale && !p.checkRefreshing {
+			p.checkRefreshing = true
+			go func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				defer cancel()
+				_ = p.Check(bgCtx)
+				p.checkMu.Lock()
+				p.checkRefreshing = false
+				p.checkMu.Unlock()
+			}()
+		}
 		p.checkMu.Unlock()
 		return err
 	}
 	p.checkMu.Unlock()
-	return p.Check(ctx)
+	checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	return p.Check(checkCtx)
+}
+
+// ParseLoginApp maps a user-selected QR terminal slot to a 115driver LoginApp.
+// Defaults to LoginQAppAndroid for backwards compatibility.
+func ParseLoginApp(raw string) driver.LoginApp {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "tv":
+		return driver.LoginAppTV
+	case "alipaymini":
+		return driver.LoginAppAlipayMini
+	case "wechatmini":
+		return driver.LoginAppWechatMini
+	case "android":
+		return driver.LoginAppAndroid
+	case "ios":
+		return driver.LoginAppIOS
+	case "web":
+		return driver.LoginAppWeb
+	case "qandroid", "":
+		return driver.LoginQAppAndroid
+	default:
+		return driver.LoginQAppAndroid
+	}
 }
 
 func (p *DriverProvider) StartQR(ctx context.Context) (*QRSession, error) {
+	return p.StartQRWithApp(ctx, "")
+}
+
+func (p *DriverProvider) StartQRWithApp(ctx context.Context, app string) (*QRSession, error) {
+	loginApp := ParseLoginApp(app)
 	c := p.newClient()
 	session, err := callContext(ctx, c.QRCodeStart)
 	if err != nil {
@@ -176,10 +220,17 @@ func (p *DriverProvider) StartQR(ctx context.Context) (*QRSession, error) {
 	now := time.Now()
 	p.qrMu.Lock()
 	p.pruneQRLocked(now)
+	if p.qr == nil {
+		p.qr = map[string]*driver.QRCodeSession{}
+	}
+	if p.qrApp == nil {
+		p.qrApp = map[string]driver.LoginApp{}
+	}
 	if p.qrCreated == nil {
 		p.qrCreated = map[string]time.Time{}
 	}
 	p.qr[id] = session
+	p.qrApp[id] = loginApp
 	p.qrCreated[id] = now
 	p.qrMu.Unlock()
 	return &QRSession{ID: id, PNGData: "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)}, nil
@@ -194,9 +245,13 @@ func (p *DriverProvider) PollQR(ctx context.Context, id string) (*QRStatus, erro
 		return &status, nil
 	}
 	session := p.qr[id]
+	loginApp := p.qrApp[id]
 	p.qrMu.Unlock()
 	if session == nil {
 		return nil, fmt.Errorf("QR session not found")
+	}
+	if loginApp == "" {
+		loginApp = driver.LoginQAppAndroid
 	}
 	c := p.newClient()
 	status, err := callContext(ctx, func() (*driver.QRCodeStatus, error) {
@@ -220,14 +275,14 @@ func (p *DriverProvider) PollQR(ctx context.Context, id string) (*QRStatus, erro
 		return p.finishQRLocked(id, QRStatus{State: "canceled"}), nil
 	case status.IsAllowed():
 		credential, err := callContext(ctx, func() (*driver.Credential, error) {
-			return c.QRCodeLoginWithApp(session, driver.LoginQAppAndroid)
+			return c.QRCodeLoginWithApp(session, loginApp)
 		})
 		if err != nil {
 			return nil, err
 		}
 		cookie := credential.Cookie()
 		if _, err = p.listAndroid(ctx, cookie, "0"); err != nil {
-			return nil, fmt.Errorf("qandroid 目录校验失败: %w", err)
+			return nil, fmt.Errorf("%s 扫码后目录校验失败: %w", loginApp, err)
 		}
 		if err = p.SetCookie(cookie); err != nil {
 			return nil, err
@@ -242,6 +297,7 @@ func (p *DriverProvider) PollQR(ctx context.Context, id string) (*QRStatus, erro
 
 func (p *DriverProvider) finishQRLocked(id string, status QRStatus) *QRStatus {
 	delete(p.qr, id)
+	delete(p.qrApp, id)
 	delete(p.qrCreated, id)
 	p.qrDone[id] = terminalQRStatus{status: status, expires: time.Now().Add(5 * time.Minute)}
 	result := status
@@ -257,6 +313,7 @@ func (p *DriverProvider) pruneQRLocked(now time.Time) {
 	for id, created := range p.qrCreated {
 		if now.Sub(created) > 10*time.Minute {
 			delete(p.qr, id)
+			delete(p.qrApp, id)
 			delete(p.qrCreated, id)
 		}
 	}

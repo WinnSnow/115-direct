@@ -47,9 +47,16 @@ function resolveAlias(rawSection: string, rawSub: string, query: Record<string, 
     if (rawSub === 'transfers') return { section: 'ingest', sub: 'transfers', query: q }
   }
   if (rawSection === 'settings') {
-    if (rawSub === 'directories') return { section: 'settings', sub: 'pan', query: q }
+    if (rawSub === 'directories') {
+      q.panel = q.panel || 'directories'
+      return { section: 'settings', sub: 'pan', query: q }
+    }
     if (rawSub === 'uploads') return { section: 'ingest', sub: 'uploads', query: q }
-    if (rawSub === 'advanced' || rawSub === 'cms') return { section: 'settings', sub: 'system', query: q }
+    if (rawSub === 'cms') {
+      q.panel = q.panel || 'cms'
+      return { section: 'settings', sub: 'system', query: q }
+    }
+    if (rawSub === 'advanced') return { section: 'settings', sub: 'system', query: q }
   }
   if (rawSection in VALID_TABS) {
     const section = rawSection as RouteSection

@@ -412,7 +412,17 @@ func buildExecutionView(e store.Execution) executionView {
 }
 
 func (s *Server) executions(w http.ResponseWriter, r *http.Request) {
-	items, err := s.Store.Executions(r.Context())
+	failedOnlyRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("failed_only")))
+	failedOnly := failedOnlyRaw == "1" || failedOnlyRaw == "true"
+	var (
+		items []store.Execution
+		err   error
+	)
+	if failedOnly {
+		items, err = s.Store.FailedExecutions(r.Context(), 100)
+	} else {
+		items, err = s.Store.Executions(r.Context())
+	}
 	if err != nil {
 		writeInternal(w, err)
 		return

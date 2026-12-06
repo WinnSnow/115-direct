@@ -271,27 +271,31 @@ onMounted(() => void loadAll())
 
 <template>
   <div class="page-stack">
-    <div class="page-header">
-      <div class="page-header-copy">
-        <span class="page-kicker">AUTOMATION POLICIES</span>
-        <h1 class="page-title">规则与策略</h1>
-        <p class="page-subtitle">集中管理整理落位与洗版策略、命名模板、TMDB 二级分类优先级及后台定时任务统一调度。</p>
+    <section class="module-hero tone-violet">
+      <div class="module-hero-row">
+        <div class="module-hero-brand">
+          <span class="module-emblem violet" aria-hidden="true"><SlidersHorizontal :size="18" /></span>
+          <div class="module-hero-copy">
+            <h1 class="module-hero-title">规则与策略</h1>
+            <p class="module-hero-sub">集中管理整理落位与洗版策略、命名模板、TMDB 二级分类优先级及后台定时任务统一调度。</p>
+          </div>
+        </div>
+        <div class="tab-bar" role="tablist">
+          <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'version' }" @click="switchTab('version')">
+            <SlidersHorizontal :size="14" /> 版本与清理
+          </button>
+          <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'templates' }" @click="switchTab('templates')">
+            <Code2 :size="14" /> 命名模板
+          </button>
+          <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'classification' }" @click="switchTab('classification')">
+            <FolderKanban :size="14" /> 二级分类
+          </button>
+          <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'scheduler' }" @click="switchTab('scheduler')">
+            <Clock :size="14" /> 定时调度
+          </button>
+        </div>
       </div>
-      <div class="tab-bar" role="tablist">
-        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'version' }" @click="switchTab('version')">
-          <SlidersHorizontal :size="14" /> 版本与清理
-        </button>
-        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'templates' }" @click="switchTab('templates')">
-          <Code2 :size="14" /> 命名模板
-        </button>
-        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'classification' }" @click="switchTab('classification')">
-          <FolderKanban :size="14" /> 二级分类
-        </button>
-        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'scheduler' }" @click="switchTab('scheduler')">
-          <Clock :size="14" /> 定时调度
-        </button>
-      </div>
-    </div>
+    </section>
 
     <!-- Tab 1: Version, Mode & Cleanup -->
     <template v-if="activeTab === 'version'">

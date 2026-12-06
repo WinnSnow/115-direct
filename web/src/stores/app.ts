@@ -1,7 +1,7 @@
 import { computed, reactive } from 'vue'
 import { configureApiClient } from '../api/client'
 import { authApi, cmsApi, ingestApi, organizeApi, panApi } from '../api/endpoints'
-import type { DashboardStats, PanAccountState, SyncStatus, UserRole } from '../api/types'
+import type { DashboardResponse, DashboardStats, PanAccountState, SyncStatus, UserRole } from '../api/types'
 
 export interface ToastItem {
   id: number
@@ -35,6 +35,7 @@ export const appStore = reactive({
   theme: savedTheme as 'dark' | 'light',
   sidebarCollapsed: window.localStorage.getItem('direct-v2-sidebar-collapsed') === '1',
   stats: { media: 0, jobs: 0, pending: 0, failed: 0 } as DashboardStats,
+  dashboard: null as DashboardResponse | null,
   pan: {
     connected: null as boolean | null,
     loading: false,
@@ -182,28 +183,26 @@ export async function refreshPanAccount(force = false) {
 
 export async function refreshGlobalSummary() {
   if (!appStore.session.authenticated) return
-  const [dashRes, syncRes, reviewsRes, execRes, jobsRes, cmsRes] = await Promise.allSettled([
+  const [dashRes, syncRes, reviewsRes, jobsRes, cmsRes] = await Promise.allSettled([
     panApi.dashboard(),
     ingestApi.syncStatus(),
     organizeApi.reviews(),
-    organizeApi.executions(),
     ingestApi.listJobs(),
     cmsApi.status(),
   ])
   if (dashRes.status === 'fulfilled') {
+    appStore.dashboard = dashRes.value
     Object.assign(appStore.stats, dashRes.value.stats || {})
     if (typeof dashRes.value.cookie_ok === 'boolean') appStore.pan.connected = dashRes.value.cookie_ok
+    if (Array.isArray(dashRes.value.failed_executions)) {
+      appStore.badges.failedExecutions = dashRes.value.failed_executions.length
+    }
   }
   if (syncRes.status === 'fulfilled') {
     Object.assign(appStore.sync, syncRes.value)
   }
   if (reviewsRes.status === 'fulfilled') {
     appStore.badges.pendingReviews = (reviewsRes.value.items || []).filter(item => item.status === 'pending').length
-  }
-  if (execRes.status === 'fulfilled') {
-    appStore.badges.failedExecutions = (execRes.value.items || []).filter(
-      item => item.status !== 'completed' && Boolean(item.error),
-    ).length
   }
   if (jobsRes.status === 'fulfilled') {
     const items = jobsRes.value.items || []
@@ -229,7 +228,9 @@ export async function restoreSession() {
     appStore.session.username = info.username || ''
     appStore.session.role = info.role || 'admin'
     if (appStore.session.authenticated) {
-      await Promise.allSettled([refreshGlobalSummary(), refreshPanAccount(false)])
+      // Do not block initial shell/dashboard render on external 115 account fetch.
+      void refreshPanAccount(false)
+      await refreshGlobalSummary()
     }
   } catch {
     appStore.session.authenticated = false
@@ -257,6 +258,7 @@ export async function signOut() {
   appStore.session.csrf = ''
   appStore.session.username = ''
   appStore.session.role = 'viewer'
+  appStore.dashboard = null
   appStore.pan.connected = null
   appStore.pan.account = emptyAccount()
   appStore.pan.error = ''

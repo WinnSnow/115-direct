@@ -30,6 +30,12 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const activeFiles = new Map<string, Promise<void>>()
 let timer = 0
 
+function channelDisplayLabel(ch?: string): string {
+  if (ch === 'open_oauth') return '仅 Open OAuth'
+  if (ch === 'cookie') return '仅主 Cookie 秒传/上传'
+  return '自动（Open OAuth → 主 Cookie 秒传）'
+}
+
 function readResumeList(): Array<{ id: string; name: string; size: number; lastModified: number }> {
   try {
     const parsed = JSON.parse(window.localStorage.getItem(RESUME_KEY) || '[]')
@@ -297,7 +303,6 @@ onBeforeUnmount(() => window.clearInterval(timer))
       <aside class="card service-status-card">
         <div class="card-header">
           <div>
-            <span class="page-kicker">UPLOAD WORKER</span>
             <h2 class="card-title">本地监控服务</h2>
           </div>
           <StatusBadge :status="config.enabled ? 'ready' : 'paused'" :label="config.enabled ? '运行中' : '未启用'" />
@@ -305,7 +310,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <dl class="kv-list">
           <div><dt>本地目录</dt><dd class="mono">{{ config.local_dir || '-' }}</dd></div>
           <div><dt>115 目标 CID</dt><dd class="mono">{{ config.target_cid || '未配置' }}</dd></div>
-          <div><dt>默认通道</dt><dd>{{ config.channel }}</dd></div>
+          <div><dt>秒传 / 上传通道</dt><dd>{{ channelDisplayLabel(config.channel) }}</dd></div>
           <div><dt>扫描 / 稳定等待</dt><dd class="num">{{ config.scan_interval_seconds }}s / {{ config.stable_seconds }}s</dd></div>
         </dl>
         <button type="button" class="btn btn-sm" style="margin-top: auto" @click="showConfigModal = true">
@@ -319,7 +324,6 @@ onBeforeUnmount(() => window.clearInterval(timer))
       <div class="modal-panel wide" role="dialog" aria-modal="true" aria-label="本地上传监控配置">
         <div class="modal-header">
           <div>
-            <span class="page-kicker">UPLOAD MONITOR CONFIG</span>
             <h2 class="card-title">本地目录自动上传与通道配置</h2>
           </div>
           <button type="button" class="btn btn-ghost btn-icon" @click="showConfigModal = false; loadAll()">

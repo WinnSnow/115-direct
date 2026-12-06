@@ -420,10 +420,12 @@ onBeforeUnmount(() => {
   gap: 12px;
   padding: 14px 11px;
   border-radius: var(--radius-lg);
-  border: 1px solid var(--border-glass);
-  background: var(--bg-sidebar);
+  border: 1px solid var(--card-border);
+  border-top-color: var(--card-border-top);
+  border-bottom-color: var(--card-border-bottom);
+  background: linear-gradient(180deg, var(--bg-surface-top) 0%, var(--bg-sidebar) 100%);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-md), var(--surface-bevel);
   transition: width 0.2s ease;
   z-index: 30;
 }
@@ -455,7 +457,7 @@ onBeforeUnmount(() => {
   place-items: center;
   background: var(--accent-grad);
   color: #ffffff;
-  box-shadow: 0 8px 18px rgba(37, 99, 235, 0.25);
+  box-shadow: var(--btn-primary-shadow);
   flex-shrink: 0;
 }
 
@@ -530,7 +532,7 @@ onBeforeUnmount(() => {
 .nav-item.active {
   background: var(--accent-grad);
   color: #ffffff;
-  box-shadow: 0 8px 20px rgba(37, 99, 235, 0.25);
+  box-shadow: var(--btn-primary-shadow);
 }
 
 .nav-label {
@@ -563,7 +565,8 @@ onBeforeUnmount(() => {
   padding: 12px 13px;
   border-radius: 14px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  background: var(--bg-inset);
+  box-shadow: var(--surface-well);
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -632,10 +635,12 @@ onBeforeUnmount(() => {
   gap: 12px;
   padding: 0 14px;
   border-radius: 18px;
-  border: 1px solid var(--border-glass);
-  background: var(--bg-glass);
+  border: 1px solid var(--card-border);
+  border-top-color: var(--card-border-top);
+  border-bottom-color: var(--card-border-bottom);
+  background: linear-gradient(180deg, var(--bg-surface-top) 0%, var(--bg-glass) 100%);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-sm), var(--surface-bevel);
 }
 
 .topbar-left,
@@ -660,7 +665,8 @@ onBeforeUnmount(() => {
   padding: 0 12px;
   border-radius: 11px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  background: var(--bg-inset);
+  box-shadow: var(--surface-well);
   color: var(--text-muted);
   font-size: 13px;
   text-align: left;

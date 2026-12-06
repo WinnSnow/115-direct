@@ -103,6 +103,32 @@ func (s *Store) queryLogsWithCap(ctx context.Context, f LogFilter) ([]AuditEvent
 	return items, total, rows.Err()
 }
 
+// RecentLogs returns the latest N audit events without running a full-table COUNT(*).
+func (s *Store) RecentLogs(ctx context.Context, hideNoise bool, limit int) ([]AuditEvent, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 6
+	}
+	where := ""
+	if hideNoise {
+		where = ` WHERE NOT (category='runtime' AND level IN ('info','debug') AND (message LIKE 'gateway request %' OR message LIKE 'media delivery %'))`
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,category,level,message,created_at FROM audit_events`+where+` ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AuditEvent{}
+	for rows.Next() {
+		var e AuditEvent
+		if err := rows.Scan(&e.ID, &e.Category, &e.Level, &e.Message, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		e.Message = Redact(e.Message)
+		items = append(items, e)
+	}
+	return items, rows.Err()
+}
+
 type LogConfig struct {
 	Days       int    `json:"days"`
 	MaxEntries int    `json:"max_entries"`

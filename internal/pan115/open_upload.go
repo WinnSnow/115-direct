@@ -51,6 +51,10 @@ func (u *OpenUploader) endpoint(path, fallback string) string {
 // are reported explicitly so the task runner can use the Cookie OSS channel
 // without accidentally sending the same file twice.
 func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename string) (*UploadResult, error) {
+	return u.UploadWithDigest(ctx, localPath, parentID, filename, "", "")
+}
+
+func (u *OpenUploader) UploadWithDigest(ctx context.Context, localPath, parentID, filename, sha1Hex, preSHA1Hex string) (*UploadResult, error) {
 	if strings.TrimSpace(u.Creds.AccessToken) == "" {
 		return nil, fmt.Errorf("Open OAuth 未授权")
 	}
@@ -69,21 +73,27 @@ func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename
 	if filename == "" {
 		filename = info.Name()
 	}
-	h := sha1.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return nil, err
+	fileID := strings.ToUpper(strings.TrimSpace(sha1Hex))
+	if len(fileID) != 40 {
+		h := sha1.New()
+		if _, err := io.Copy(h, f); err != nil {
+			return nil, err
+		}
+		fileID = strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
 	}
-	fileID := strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
-	if _, err := f.Seek(0, 0); err != nil {
-		return nil, err
+	preID := strings.ToUpper(strings.TrimSpace(preSHA1Hex))
+	if len(preID) != 40 {
+		if _, err := f.Seek(0, 0); err != nil {
+			return nil, err
+		}
+		pre := make([]byte, 128*1024)
+		n, readErr := io.ReadFull(f, pre)
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return nil, readErr
+		}
+		preIDBytes := sha1.Sum(pre[:n])
+		preID = strings.ToUpper(hex.EncodeToString(preIDBytes[:]))
 	}
-	pre := make([]byte, 128*1024)
-	n, readErr := io.ReadFull(f, pre)
-	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return nil, readErr
-	}
-	preIDBytes := sha1.Sum(pre[:n])
-	preID := strings.ToUpper(hex.EncodeToString(preIDBytes[:]))
 	form := url.Values{
 		"file_name": {filename},
 		"fileid":    {fileID},
@@ -126,7 +136,7 @@ func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename
 		}
 		return nil, fmt.Errorf("Open API 上传初始化失败: %s", body.Error)
 	}
-	if (body.Data.Status == 6 || body.Data.Status == 7 || body.Data.Status == 8) && body.Data.SignKey != "" && body.Data.SignCheck != "" {
+	for attempt := 0; attempt < 3 && (body.Data.Status == 6 || body.Data.Status == 7 || body.Data.Status == 8) && body.Data.SignKey != "" && body.Data.SignCheck != ""; attempt++ {
 		parts := strings.SplitN(body.Data.SignCheck, "-", 2)
 		if len(parts) != 2 {
 			return nil, fmt.Errorf("Open API 二次校验范围无效")
@@ -156,7 +166,6 @@ func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename
 		if err != nil {
 			return nil, err
 		}
-		defer resp2.Body.Close()
 		body = struct {
 			State bool   `json:"state"`
 			Error string `json:"error"`
@@ -172,8 +181,10 @@ func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename
 				SignCheck   string `json:"sign_check"`
 			} `json:"data"`
 		}{}
-		if err := json.NewDecoder(io.LimitReader(resp2.Body, 4<<20)).Decode(&body); err != nil {
-			return nil, err
+		decErr := json.NewDecoder(io.LimitReader(resp2.Body, 4<<20)).Decode(&body)
+		_ = resp2.Body.Close()
+		if decErr != nil {
+			return nil, decErr
 		}
 		if resp2.StatusCode < 200 || resp2.StatusCode >= 300 || !body.State {
 			return nil, fmt.Errorf("Open API 二次校验失败: %s", body.Error)
@@ -231,7 +242,7 @@ func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename
 		if body.Data.CallbackVar != "" {
 			opts = append(opts, oss.CallbackVar(body.Data.CallbackVar))
 		}
-		if info.Size() <= 4<<30 {
+		if info.Size() <= 64<<20 {
 			if err := bucket.PutObject(body.Data.Object, f, opts...); err != nil {
 				return nil, err
 			}
@@ -258,9 +269,24 @@ func (u *OpenUploader) Upload(ctx context.Context, localPath, parentID, filename
 					return nil, err
 				}
 				n := min(partSize, info.Size()-offset)
-				part, err := bucket.UploadPart(imur, io.NewSectionReader(f, offset, n), n, len(parts)+1, oss.WithContext(ctx), oss.SetHeader("x-oss-security-token", tokenBody.Data.SecurityToken))
+				partNum := len(parts) + 1
+				var (
+					part oss.UploadPart
+					err  error
+				)
+				for attempt := 0; attempt < 3; attempt++ {
+					part, err = bucket.UploadPart(imur, io.NewSectionReader(f, offset, n), n, partNum, oss.WithContext(ctx), oss.SetHeader("x-oss-security-token", tokenBody.Data.SecurityToken))
+					if err == nil || ctx.Err() != nil {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(time.Duration(attempt+1) * time.Second):
+					}
+				}
 				if err != nil {
-					return nil, err
+					return nil, fmt.Errorf("Open OSS 分片 %d 上传失败: %w", partNum, err)
 				}
 				parts = append(parts, part)
 				offset += n

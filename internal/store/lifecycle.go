@@ -113,6 +113,12 @@ func (s *Store) Execution(ctx context.Context, id string) (*Execution, error) {
 func (s *Store) Executions(ctx context.Context) ([]Execution, error) {
 	return s.listExecutions(ctx, `SELECT id,kind,status,body,error,updated_at FROM execution_steps ORDER BY CASE WHEN status='completed' THEN 1 ELSE 0 END, updated_at DESC LIMIT 500`)
 }
+func (s *Store) FailedExecutions(ctx context.Context, limit int) ([]Execution, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	return s.listExecutions(ctx, `SELECT id,kind,status,body,error,updated_at FROM execution_steps WHERE status!='completed' AND error!='' ORDER BY updated_at DESC LIMIT ?`, limit)
+}
 func (s *Store) DeleteExecution(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM execution_steps WHERE id=?`, id)
 	if err != nil {
@@ -127,8 +133,8 @@ func (s *Store) DeleteExecution(ctx context.Context, id string) error {
 func (s *Store) RecoverableExecutions(ctx context.Context) ([]Execution, error) {
 	return s.listExecutions(ctx, `SELECT id,kind,status,body,error,updated_at FROM execution_steps WHERE status!='completed' AND error='' ORDER BY updated_at`)
 }
-func (s *Store) listExecutions(ctx context.Context, query string) ([]Execution, error) {
-	rows, err := s.db.QueryContext(ctx, query)
+func (s *Store) listExecutions(ctx context.Context, query string, args ...any) ([]Execution, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -83,7 +83,11 @@ export const panApi = {
   account: (refresh = false) => apiRequest<PanAccountResponse>(`/api/v1/115/account${refresh ? '?refresh=1' : ''}`),
   check: () => apiRequest<{ ok: boolean }>('/api/v1/115/check', { method: 'POST', body: '{}' }),
   saveCookie: (cookie: string) => apiRequest<{ ok: boolean }>('/api/v1/115/cookie', { method: 'POST', body: JSON.stringify({ cookie }) }),
-  startQR: () => apiRequest<{ id: string; png_data: string }>('/api/v1/115/qr', { method: 'POST', body: '{}' }),
+  startQR: (app = '') =>
+    apiRequest<{ id: string; png_data: string }>('/api/v1/115/qr', {
+      method: 'POST',
+      body: JSON.stringify(app ? { app } : {}),
+    }),
   pollQR: (id: string) => apiRequest<{ state: string; cookie?: string }>(`/api/v1/115/qr/${encodeURIComponent(id)}`),
   openOAuthStatus: () => apiRequest<OpenOAuthStatus>('/api/v1/115/open/oauth'),
   saveOpenOAuth: (payload: { client_id: string; access_token: string; refresh_token?: string; expires_at?: number }) =>
@@ -201,7 +205,8 @@ export const organizeApi = {
   reviews: () => apiRequest<{ items: DeletionReview[] }>('/api/v1/deletion-reviews'),
   resolveReview: (id: string, status: 'moved' | 'ignored') =>
     apiRequest<{ ok: boolean }>(`/api/v1/deletion-reviews/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ status }) }),
-  executions: () => apiRequest<{ items: ExecutionStep[] }>('/api/v1/executions'),
+  executions: (failedOnly = false) =>
+    apiRequest<{ items: ExecutionStep[] }>(`/api/v1/executions${failedOnly ? '?failed_only=1' : ''}`),
   retryExecution: (id: string) =>
     apiRequest<{ ok: boolean }>(`/api/v1/executions/${encodeURIComponent(id)}/retry`, { method: 'POST', body: '{}' }),
   deleteExecution: (id: string) =>
@@ -219,8 +224,8 @@ export const organizeApi = {
   tmdbSeason: (id: number, season: number) =>
     apiRequest<TMDBSeasonDetails>(`/api/v1/tmdb/seasons${qs({ id, season })}`),
   tmdbImageURL: (path: string) => `/api/v1/tmdb/image${qs({ path })}`,
-  mediaPosterURL: (params: { output_path?: string; kind?: string; tmdb_id?: number }) =>
-    `/api/v1/media/poster${qs({ output_path: params.output_path, kind: params.kind, tmdb_id: params.tmdb_id || undefined })}`,
+  mediaPosterURL: (params: { output_path?: string; kind?: string; tmdb_id?: number; w?: number }) =>
+    `/api/v1/media/poster${qs({ output_path: params.output_path, kind: params.kind, tmdb_id: params.tmdb_id || undefined, w: params.w || undefined })}`,
 }
 
 export const filesApi = {

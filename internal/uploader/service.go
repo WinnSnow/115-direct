@@ -459,12 +459,19 @@ func (s *Service) upload(ctx context.Context, task *store.UploadTask) (*pan115.U
 		}
 		s.oauthMu.Unlock()
 	}
+	// Reuse precomputed SHA1/PreSHA1 if file size hasn't changed since enqueue.
+	reuseSHA1, reusePreSHA1 := "", ""
+	if info, statErr := os.Stat(task.LocalPath); statErr == nil && info.Size() == task.Size {
+		reuseSHA1 = task.SHA1
+		reusePreSHA1 = task.PreSHA1
+	}
+
 	if (channel == "auto" || channel == "open_oauth") && openUsable {
 		u := &pan115.OpenUploader{Creds: open, HTTP: s.OpenHTTP}
 		if s.Pan != nil {
 			u.List = s.Pan.List
 		}
-		result, err := u.Upload(ctx, task.LocalPath, task.TargetCID, task.Filename)
+		result, err := u.UploadWithDigest(ctx, task.LocalPath, task.TargetCID, task.Filename, reuseSHA1, reusePreSHA1)
 		if err == nil {
 			return result, "open_oauth", nil
 		}
@@ -472,6 +479,10 @@ func (s *Service) upload(ctx context.Context, task *store.UploadTask) (*pan115.U
 			return nil, "open_oauth", err
 		}
 		slog.Warn("Open OAuth upload failed in auto mode; falling back to Cookie channel", "task", task.ID, "error", err)
+	}
+	if du, ok := s.Pan.(pan115.DigestUploader); ok {
+		result, err := du.UploadWithDigest(ctx, task.LocalPath, task.TargetCID, task.Filename, reuseSHA1, reusePreSHA1)
+		return result, "cookie", err
 	}
 	u, ok := s.Pan.(pan115.Uploader)
 	if !ok {

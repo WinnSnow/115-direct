@@ -118,6 +118,7 @@ func (s *Store) migrate() error {
 		`CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL, message TEXT NOT NULL, created_at DATETIME NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS media_links (remote_id TEXT PRIMARY KEY, body BLOB NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS execution_steps (id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, body BLOB NOT NULL, error TEXT NOT NULL DEFAULT '', updated_at DATETIME NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS idx_execution_steps_failed ON execution_steps(updated_at DESC) WHERE status != 'completed' AND error != ''`,
 		`CREATE TABLE IF NOT EXISTS deletion_reviews (id TEXT PRIMARY KEY, remote_id TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', updated_at DATETIME NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS generated_assets (path TEXT PRIMARY KEY, hash TEXT NOT NULL, owners BLOB NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS share_receipts (share_key TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES transfer_jobs(id))`,

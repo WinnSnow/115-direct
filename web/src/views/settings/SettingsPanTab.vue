@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import {
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cloud,
   Copy,
   ExternalLink,
@@ -76,6 +78,16 @@ async function clearCooldown() {
 }
 
 // QR Login
+const qrApp = ref<'tv' | 'alipaymini' | 'wechatmini' | 'qandroid' | 'android' | 'ios' | 'web'>('tv')
+const qrAppOptions = [
+  { value: 'tv', label: '115 电视端（推荐 · 不易与手机互踢）' },
+  { value: 'alipaymini', label: '支付宝小程序端（独立槽位）' },
+  { value: 'wechatmini', label: '微信小程序端（独立槽位）' },
+  { value: 'qandroid', label: '115 安卓管理端（默认兼容）' },
+  { value: 'android', label: 'Android 手机端' },
+  { value: 'ios', label: 'iOS 手机端' },
+  { value: 'web', label: '网页端' },
+] as const
 const qrSession = reactive({
   id: '',
   pngData: '',
@@ -84,7 +96,8 @@ const qrSession = reactive({
 })
 let qrTimer: number | null = null
 
-// Open OAuth
+// Open OAuth (optional advanced upload channel, collapsed by default unless authorized)
+const oauthExpanded = ref(false)
 const oauth = reactive<OpenOAuthStatus>({
   authorized: false,
   client_id: '',
@@ -174,7 +187,7 @@ async function startQR() {
   qrSession.loading = true
   qrSession.state = 'loading'
   try {
-    const res = await panApi.startQR()
+    const res = await panApi.startQR(qrApp.value)
     qrSession.id = res.id
     qrSession.pngData = res.png_data
     qrSession.state = 'waiting'
@@ -213,6 +226,7 @@ async function loadOpenOAuth() {
   try {
     const res = await panApi.openOAuthStatus()
     oauth.authorized = Boolean(res.authorized)
+    if (oauth.authorized) oauthExpanded.value = true
     oauth.client_id = res.client_id || ''
     oauth.expires_at = res.expires_at || 0
     if (oauth.client_id && !oauthForm.client_id) oauthForm.client_id = oauth.client_id
@@ -237,6 +251,7 @@ async function saveManualOAuth() {
       refresh_token: oauthForm.refresh_token.trim() || undefined,
     })
     oauth.authorized = Boolean(res.authorized)
+    if (oauth.authorized) oauthExpanded.value = true
     oauth.client_id = res.client_id || ''
     oauth.expires_at = res.expires_at || 0
     oauthForm.access_token = ''
@@ -290,6 +305,7 @@ async function exchangeDeviceToken() {
   try {
     const res = await panApi.exchangeOpenOAuthDevice(deviceFlow.clientId.trim(), deviceFlow.data.device_code)
     oauth.authorized = Boolean(res.authorized)
+    if (oauth.authorized) oauthExpanded.value = true
     oauth.client_id = res.client_id || ''
     oauth.expires_at = res.expires_at || 0
     deviceFlow.data = null
@@ -318,12 +334,12 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="settings-stack">
-    <!-- 115 Account Status Card -->
+    <!-- 115 Primary Account Status Card -->
     <section class="card">
       <div class="card-header">
         <div>
-          <h2 class="card-title">115 网盘账号状态</h2>
-          <p class="card-desc">用于分享转存、文件目录读取、媒体同步与 302 直链签名。</p>
+          <h2 class="card-title">主 115 账号与 Cookie 状态</h2>
+          <p class="card-desc">全站核心凭据：同时用于 302 播放直链、分享转存、目录同步、离线下载，以及默认的本地文件秒传上传。</p>
         </div>
         <div class="page-actions">
           <StatusBadge
@@ -337,6 +353,15 @@ onBeforeUnmount(() => {
             <Wifi :size="14" /> {{ testingPan ? '测试中…' : '测试连接' }}
           </button>
         </div>
+      </div>
+
+      <div class="cap-row">
+        <span class="chip accent">302 直链播放</span>
+        <span class="chip accent">分享转存 / 离线</span>
+        <span class="chip accent">目录同步与整理</span>
+        <span class="chip" :class="{ accent: !oauth.authorized }">
+          {{ oauth.authorized ? '秒传上传（Open OAuth 优先，Cookie 兜底）' : '本地秒传上传（当前直接走主 Cookie）' }}
+        </span>
       </div>
 
       <div v-if="appStore.pan.account.ready" class="account-overview">
@@ -373,13 +398,13 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- Cookie Import & QR Login -->
+    <!-- Primary 115 Cookie: Manual Import OR QR Login (two ways to obtain the SAME primary Cookie) -->
     <div class="pan-auth-grid">
       <section class="card">
         <div class="card-header">
           <div>
-            <h3 class="card-title">导入 115 Cookie</h3>
-            <p class="card-desc">保存前会自动执行轻量校验；无效 Cookie 不会覆盖当前正在运行的会话。</p>
+            <h3 class="card-title">方式一：手动导入主 115 Cookie</h3>
+            <p class="card-desc">与右侧扫码写入的是同一份主 Cookie；保存前自动校验，无效值不会覆盖当前会话。</p>
           </div>
         </div>
         <div class="field">
@@ -409,17 +434,31 @@ onBeforeUnmount(() => {
       <section class="card">
         <div class="card-header">
           <div>
-            <h3 class="card-title">115 手机端扫码登录</h3>
-            <p class="card-desc">使用 115 App 扫描二维码授权，完成后自动落盘并刷新状态。</p>
+            <h3 class="card-title">方式二：115 手机扫码获取主 Cookie（推荐）</h3>
+            <p class="card-desc">免 F12 抠取，扫码自动写入主 Cookie；建议选择平时不用的终端槽位，避免与日常 App 互踢。</p>
           </div>
           <button
             type="button"
-            class="btn btn-sm"
+            class="btn btn-sm btn-primary"
             :disabled="!isAdmin || appStore.badges.migrationReadOnly || qrSession.loading"
             @click="startQR"
           >
             <QrCode :size="14" /> {{ qrSession.pngData ? '刷新二维码' : '获取二维码' }}
           </button>
+        </div>
+
+        <div class="field" style="margin-bottom: 12px">
+          <label class="field-label" for="pan-qr-app">登录终端槽位</label>
+          <select
+            id="pan-qr-app"
+            v-model="qrApp"
+            class="select"
+            :disabled="!isAdmin || appStore.badges.migrationReadOnly || qrSession.loading"
+          >
+            <option v-for="opt in qrAppOptions" :key="opt.value" :value="opt.value">
+              {{ opt.label }}
+            </option>
+          </select>
         </div>
 
         <div class="qr-box">
@@ -455,17 +494,22 @@ onBeforeUnmount(() => {
       </section>
     </div>
 
-    <!-- 115 Open OAuth Section -->
+    <!-- Optional Advanced: 115 Open OAuth Section (Collapsed by default when unauthorized) -->
     <section class="card">
-      <div class="card-header">
+      <div class="card-header" :style="{ marginBottom: oauthExpanded ? '14px' : '0' }">
         <div>
-          <h3 class="card-title">115 开放平台 Open OAuth（大文件分片上传通道）</h3>
-          <p class="card-desc">用于网页上传与本地目录监控的高稳定开放接口上传通道，支持设备码向导或手动填入令牌。</p>
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <h3 class="card-title">115 开放平台 Open OAuth</h3>
+            <span class="chip">可选 · 进阶上传通道</span>
+          </div>
+          <p class="card-desc">
+            仅用于本地上传与秒传的官方接口优先通道（不参与 302 播放与转存）；未配置时自动使用上方主 Cookie 完成秒传与上传，可不填。
+          </p>
         </div>
         <div class="page-actions">
           <StatusBadge
             :tone="!isAdmin ? 'neutral' : oauth.authorized ? 'ok' : 'neutral'"
-            :label="!isAdmin ? '仅管理员可见' : oauthLoading ? '读取中' : oauth.authorized ? '已授权' : '未授权'"
+            :label="!isAdmin ? '仅管理员可见' : oauthLoading ? '读取中' : oauth.authorized ? '已授权（优先）' : '未配置（用主 Cookie）'"
           />
           <button
             v-if="oauth.authorized"
@@ -476,10 +520,16 @@ onBeforeUnmount(() => {
           >
             <Trash2 :size="14" /> {{ oauthDeleting ? '清除中…' : '清除授权' }}
           </button>
+          <button type="button" class="btn btn-sm" @click="oauthExpanded = !oauthExpanded">
+            <ChevronUp v-if="oauthExpanded" :size="14" />
+            <ChevronDown v-else :size="14" />
+            {{ oauthExpanded ? '收起' : '展开配置' }}
+          </button>
         </div>
       </div>
 
-      <div v-if="oauth.authorized" class="callout ok" style="margin-bottom: 14px">
+      <template v-if="oauthExpanded">
+        <div v-if="oauth.authorized" class="callout ok" style="margin-bottom: 14px">
         <KeyRound :size="16" />
         <span>
           当前已绑定开放平台应用 <strong class="mono">{{ oauth.client_id }}</strong>（令牌过期时间：{{ oauthExpireText }}）。
@@ -597,10 +647,11 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="!isAdmin" class="callout warn" style="margin-top: 14px">
-        <ShieldAlert :size="16" />
-        <span>仅管理员可修改 115 Cookie、扫码登录或 Open OAuth 凭据。</span>
-      </div>
+        <div v-if="!isAdmin" class="callout warn" style="margin-top: 14px">
+          <ShieldAlert :size="16" />
+          <span>仅管理员可修改 115 Cookie、扫码登录或 Open OAuth 凭据。</span>
+        </div>
+      </template>
     </section>
 
     <!-- 115 Anti-Risk-Control Rate Limit Gate -->
@@ -663,6 +714,14 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+.cap-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
 }
 
 .account-overview {

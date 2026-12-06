@@ -136,27 +136,31 @@ onMounted(loadActive)
 
 <template>
   <div class="page-stack">
-    <div class="page-header">
-      <div class="page-header-copy">
-        <span class="page-kicker">DIAGNOSTICS &amp; OBSERVABILITY</span>
-        <h1 class="page-title">诊断与观测</h1>
-        <p class="page-subtitle">一站式全链路体检与单文件 302 播放诊断、实时播放事件流与审计日志检索导出。</p>
+    <section class="module-hero tone-emerald">
+      <div class="module-hero-row">
+        <div class="module-hero-brand">
+          <span class="module-emblem emerald" aria-hidden="true"><Activity :size="18" /></span>
+          <div class="module-hero-copy">
+            <h1 class="module-hero-title">诊断与观测</h1>
+            <p class="module-hero-sub">全链路体检与单文件 302 播放诊断、实时播放事件分析与人类可读运行日志检索导出。</p>
+          </div>
+        </div>
+        <div class="tab-bar" role="tablist">
+          <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'diagnose' }" @click="switchTab('diagnose')">
+            <Activity :size="14" /> 链路诊断
+          </button>
+          <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'health' }" @click="switchTab('health')">
+            <Stethoscope :size="14" /> 媒体库体检
+          </button>
+          <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'playback' }" @click="switchTab('playback')">
+            <Radio :size="14" /> 播放事件
+          </button>
+          <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'logs' }" @click="switchTab('logs')">
+            <FileText :size="14" /> 运行日志
+          </button>
+        </div>
       </div>
-      <div class="tab-bar" role="tablist">
-        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'diagnose' }" @click="switchTab('diagnose')">
-          <Activity :size="14" /> 链路诊断
-        </button>
-        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'health' }" @click="switchTab('health')">
-          <Stethoscope :size="14" /> 媒体库体检
-        </button>
-        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'playback' }" @click="switchTab('playback')">
-          <Radio :size="14" /> 播放事件
-        </button>
-        <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'logs' }" @click="switchTab('logs')">
-          <FileText :size="14" /> 运行日志
-        </button>
-      </div>
-    </div>
+    </section>
 
     <!-- Tab 1: Full-Width Diagnostics Center -->
     <FilesView v-if="activeTab === 'diagnose'" mode="diagnose" />

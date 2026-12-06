@@ -13,6 +13,8 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	ec115 "github.com/SheltonZhu/115driver/pkg/crypto/ec115"
@@ -20,9 +22,33 @@ import (
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 )
 
-const cookieUploadVersion = "36.0.1"
+const (
+	cookieUploadVersion    = "36.0.1"
+	uploadVersionCacheTTL  = 6 * time.Hour
+)
 
-var uploadVersionPattern = regexp.MustCompile(`^\d+(\.\d+){1,3}$`)
+var (
+	uploadVersionPattern  = regexp.MustCompile(`^\d+(\.\d+){1,3}$`)
+	uploadVersionMu       sync.Mutex
+	cachedUploadVersion   string
+	cachedUploadVersionAt time.Time
+)
+
+func cachedCurrentUploadVersion(ctx context.Context, client *http.Client) string {
+	uploadVersionMu.Lock()
+	if cachedUploadVersion != "" && time.Since(cachedUploadVersionAt) < uploadVersionCacheTTL {
+		v := cachedUploadVersion
+		uploadVersionMu.Unlock()
+		return v
+	}
+	uploadVersionMu.Unlock()
+	v := currentUploadVersion(ctx, client)
+	uploadVersionMu.Lock()
+	cachedUploadVersion = v
+	cachedUploadVersionAt = time.Now()
+	uploadVersionMu.Unlock()
+	return v
+}
 
 // Keep appversion, its token digest and User-Agent consistent. The upstream
 // driver hardcodes 27.0.5.7 in both the form and token, which 115 now rejects.
@@ -66,9 +92,16 @@ func cookieUploadToken(userID, fileID, fileSize, timestamp, signKey, signVal, ve
 }
 
 func initCookieUpload(ctx context.Context, c *driver.Pan115Client, f io.ReadSeeker, parent, name string, size int64, digest, version string, cipher uploadCipher) (*driver.UploadInitResp, error) {
+	return initCookieUploadWithPre(ctx, c, f, parent, name, size, digest, "", version, cipher)
+}
+
+func initCookieUploadWithPre(ctx context.Context, c *driver.Pan115Client, f io.ReadSeeker, parent, name string, size int64, digest, preDigest, version string, cipher uploadCipher) (*driver.UploadInitResp, error) {
 	userID, fileSize := strconv.FormatInt(c.UserID, 10), strconv.FormatInt(size, 10)
 	target := "U_1_" + parent
 	form := url.Values{"appid": {"0"}, "appversion": {version}, "userid": {userID}, "filename": {name}, "filesize": {fileSize}, "fileid": {digest}, "target": {target}, "sig": {c.GenerateSignature(digest, target)}, "topupload": {"true"}}
+	if pre := strings.ToUpper(strings.TrimSpace(preDigest)); pre != "" {
+		form.Set("preid", pre)
+	}
 	signKey, signVal := "", ""
 	for attempt := 0; attempt < 3; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -131,7 +164,7 @@ func initCookieUpload(ctx context.Context, c *driver.Pan115Client, f io.ReadSeek
 	return nil, fmt.Errorf("115 上传校验次数超过限制")
 }
 
-func uploadCookieFile(ctx context.Context, c *driver.Pan115Client, client *http.Client, f *os.File, parent, name string, size int64, digest string) (bool, error) {
+func uploadCookieFile(ctx context.Context, c *driver.Pan115Client, client *http.Client, f *os.File, parent, name string, size int64, digest, preDigest string) (bool, error) {
 	if ok, err := c.UploadAvailable(); err != nil {
 		return false, err
 	} else if !ok {
@@ -140,13 +173,13 @@ func uploadCookieFile(ctx context.Context, c *driver.Pan115Client, client *http.
 	if c.UploadMetaInfo == nil || size > c.UploadMetaInfo.SizeLimit {
 		return false, driver.ErrUploadTooLarge
 	}
-	version := currentUploadVersion(ctx, client)
+	version := cachedCurrentUploadVersion(ctx, client)
 	slog.Info("upload negotiating rapid transfer", "filename", name, "app_version", version, "total_bytes", size)
 	cipher, err := ec115.NewEcdhCipher()
 	if err != nil {
 		return false, err
 	}
-	result, err := initCookieUpload(ctx, c, f, parent, name, size, digest, version, cipher)
+	result, err := initCookieUploadWithPre(ctx, c, f, parent, name, size, digest, preDigest, version, cipher)
 	if err != nil {
 		return false, err
 	}
@@ -209,9 +242,24 @@ func uploadCookieMultipart(ctx context.Context, c *driver.Pan115Client, client *
 			return err
 		}
 		n := min(partSize, size-offset)
-		part, err := bucket.UploadPart(init, io.NewSectionReader(f, offset, n), n, len(parts)+1, oss.WithContext(ctx))
+		partNum := len(parts) + 1
+		var (
+			part oss.UploadPart
+			err  error
+		)
+		for attempt := 0; attempt < 3; attempt++ {
+			part, err = bucket.UploadPart(init, io.NewSectionReader(f, offset, n), n, partNum, oss.WithContext(ctx))
+			if err == nil || ctx.Err() != nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt+1) * time.Second):
+			}
+		}
 		if err != nil {
-			return fmt.Errorf("OSS 分片 %d 上传失败: %w", len(parts)+1, err)
+			return fmt.Errorf("OSS 分片 %d 上传失败: %w", partNum, err)
 		}
 		parts = append(parts, part)
 		offset += n

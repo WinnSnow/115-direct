@@ -29,7 +29,6 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import {
   backupApi,
   ingestApi,
-  observabilityApi,
   offlineApi,
   organizeApi,
   panApi,
@@ -39,6 +38,7 @@ import {
 import type {
   AuditLog,
   DashboardLibrarySummary,
+  DashboardResponse,
   DashboardWork,
   DeletionReview,
   ExecutionStep,
@@ -70,7 +70,7 @@ const quickForm = reactive({
 
 const jobs = ref<TransferJob[]>([])
 const reviews = ref<DeletionReview[]>([])
-const executions = ref<ExecutionStep[]>([])
+const failedExecutions = ref<ExecutionStep[]>([])
 const logs = ref<AuditLog[]>([])
 const recentWorks = ref<DashboardWork[]>([])
 const playback7d = ref<PlaybackStatsReport | null>(null)
@@ -86,6 +86,7 @@ const librarySummary = reactive<DashboardLibrarySummary>({
 })
 const strmRootPath = ref('')
 const wallFilter = ref<'all' | 'tv' | 'movie'>('all')
+const initialLoading = ref(appStore.dashboard === null)
 
 const submitting = ref(false)
 const actionBusy = ref('')
@@ -119,7 +120,6 @@ const runningJobs = computed(() => jobs.value.filter(j => activeStatuses.has(j.s
 const waitingJobs = computed(() => jobs.value.filter(j => waitStatuses.has(j.status)))
 const completedJobs = computed(() => jobs.value.filter(j => ['completed', 'cleaned', 'success'].includes(j.status)))
 const pendingReviews = computed(() => reviews.value.filter(r => r.status === 'pending'))
-const failedExecutions = computed(() => executions.value.filter(e => e.status !== 'completed' && Boolean(e.error)))
 const attentionTotal = computed(() => waitingJobs.value.length + pendingReviews.value.length + failedExecutions.value.length)
 
 const isOfflineInput = computed(() => /(?:^|\s)(magnet:\?|ed2k:\/\/)/i.test(quickForm.url.trim()))
@@ -135,7 +135,6 @@ const cooldownHint = computed(() => {
   return min > 0 ? `剩余约 ${min} 分 ${sec} 秒` : `剩余约 ${sec} 秒`
 })
 
-// Hero subtle ambient backdrop from the latest work's poster
 const heroBackdropURL = computed(() => {
   const first = recentWorks.value.find(w => !brokenPosters[w.key] && (w.output_path || w.tmdb_id))
   return first ? posterURLFor(first) : ''
@@ -265,6 +264,7 @@ function posterURLFor(work: DashboardWork): string {
     output_path: work.output_path,
     kind: work.kind,
     tmdb_id: work.tmdb_id,
+    w: 360,
   })
 }
 
@@ -305,43 +305,64 @@ function workCategoryBadge(work: DashboardWork): string {
   return '媒体'
 }
 
-async function loadData() {
-  const [dashRes, jobsRes, reviewsRes, execRes, logsRes] = await Promise.allSettled([
-    panApi.dashboard(),
-    ingestApi.listJobs(),
-    organizeApi.reviews(),
-    organizeApi.executions(),
-    observabilityApi.logs({ hide_noise: true, limit: 6, offset: 0 }),
-  ])
+function applyDashboard(d: DashboardResponse | null) {
+  if (!d) return
+  appStore.dashboard = d
+  Object.assign(appStore.stats, d.stats || {})
+  if (typeof d.cookie_ok === 'boolean') appStore.pan.connected = d.cookie_ok
+  if (d.library) Object.assign(librarySummary, d.library)
+  recentWorks.value = d.recent_works || []
+  playback7d.value = d.playback_7d ?? null
+  rateLimit.value = d.rate_limit ?? null
+  if (Array.isArray(d.failed_executions)) {
+    failedExecutions.value = d.failed_executions
+    appStore.badges.failedExecutions = d.failed_executions.length
+  }
+  if (Array.isArray(d.recent_logs)) {
+    logs.value = d.recent_logs
+  }
+  initialLoading.value = false
+}
 
-  if (dashRes.status === 'fulfilled') {
-    const d = dashRes.value
-    Object.assign(appStore.stats, d.stats || {})
-    if (typeof d.cookie_ok === 'boolean') appStore.pan.connected = d.cookie_ok
-    if (d.library) Object.assign(librarySummary, d.library)
-    recentWorks.value = d.recent_works || []
-    playback7d.value = d.playback_7d ?? null
-    rateLimit.value = d.rate_limit ?? null
-  }
-  if (jobsRes.status === 'fulfilled') {
-    const items = jobsRes.value.items || []
-    jobs.value = items
-    appStore.badges.activeIngest = items.filter(j => activeStatuses.has(j.status)).length
-    appStore.badges.waitingMatch = items.filter(j => waitStatuses.has(j.status)).length
-  }
-  if (reviewsRes.status === 'fulfilled') {
-    const items = reviewsRes.value.items || []
-    reviews.value = items
-    appStore.badges.pendingReviews = items.filter(r => r.status === 'pending').length
-  }
-  if (execRes.status === 'fulfilled') {
-    const items = execRes.value.items || []
-    executions.value = items
-    appStore.badges.failedExecutions = items.filter(e => e.status !== 'completed' && Boolean(e.error)).length
-  }
-  if (logsRes.status === 'fulfilled') {
-    logs.value = logsRes.value.items || []
-  }
+// Hydrate immediately on frame 0 from appStore cache (populated during session bootstrap)
+if (appStore.dashboard) {
+  applyDashboard(appStore.dashboard)
+}
+
+async function loadData() {
+  // Decoupled progressive loading: dashboard payload updates KPIs, posters & logs immediately
+  // without waiting for secondary endpoints (jobs / reviews).
+  const dashTask = panApi
+    .dashboard()
+    .then(d => {
+      if (!unmounted) applyDashboard(d)
+    })
+    .catch(() => {
+      if (!unmounted) initialLoading.value = false
+    })
+
+  const jobsTask = ingestApi
+    .listJobs()
+    .then(res => {
+      if (unmounted) return
+      const items = res.items || []
+      jobs.value = items
+      appStore.badges.activeIngest = items.filter(j => activeStatuses.has(j.status)).length
+      appStore.badges.waitingMatch = items.filter(j => waitStatuses.has(j.status)).length
+    })
+    .catch(() => {})
+
+  const reviewsTask = organizeApi
+    .reviews()
+    .then(res => {
+      if (unmounted) return
+      const items = res.items || []
+      reviews.value = items
+      appStore.badges.pendingReviews = items.filter(r => r.status === 'pending').length
+    })
+    .catch(() => {})
+
+  await Promise.allSettled([dashTask, jobsTask, reviewsTask])
 }
 
 function scheduleNextPoll() {
@@ -531,7 +552,6 @@ async function openQuickDiagnose(work: DashboardWork) {
 }
 
 onMounted(async () => {
-  // Load directories once (static config) instead of polling every refresh
   settingsApi
     .getDirectories()
     .then(dir => {
@@ -563,9 +583,12 @@ onBeforeUnmount(() => {
       ></div>
       <div class="hero-inner">
         <div class="hero-top">
-          <div class="hero-copy">
-            <h1 class="hero-title">媒体控制中心</h1>
-            <p class="hero-subtitle">{{ heroSummaryLine }}</p>
+          <div class="hero-brand-wrap">
+            <span class="hero-emblem" aria-hidden="true"><Sparkles :size="18" /></span>
+            <div class="hero-copy">
+              <h1 class="hero-title">媒体控制中心</h1>
+              <p class="hero-subtitle">{{ heroSummaryLine }}</p>
+            </div>
           </div>
 
           <div class="hero-status-row">
@@ -677,10 +700,10 @@ onBeforeUnmount(() => {
       </button>
     </section>
 
-    <!-- Row 1: 4 Unified Bento Light-Glass KPI Cards -->
+    <!-- Row 1: 4 Sculpted Bento 3D Light-Glass KPI Cards -->
     <section class="bento-grid">
       <!-- KPI 1: 115 Cloud Storage (the single refined ring) -->
-      <article class="bento-card">
+      <article class="bento-card tint-blue">
         <div class="bento-head">
           <div class="bento-label">
             <span class="bento-icon blue"><Cloud :size="15" /></span>
@@ -709,7 +732,7 @@ onBeforeUnmount(() => {
               <template v-if="appStore.pan.account.ready">
                 已用 {{ appStore.pan.account.usedTB.toFixed(2) }} / {{ appStore.pan.account.totalTB.toFixed(1) }} TB
               </template>
-              <template v-else>{{ appStore.pan.error || '前往设置登录 115' }}</template>
+              <template v-else>{{ appStore.pan.error || '正在读取 115 容量…' }}</template>
             </div>
           </div>
 
@@ -743,7 +766,7 @@ onBeforeUnmount(() => {
       </article>
 
       <!-- KPI 2: 302 Direct Playback Response (Persistent 7-day SQLite + Live Probe) -->
-      <article class="bento-card clickable" @click="navigateTo('observability', 'playback')">
+      <article class="bento-card tint-cyan clickable" @click="navigateTo('observability', 'playback')">
         <div class="bento-head">
           <div class="bento-label">
             <span class="bento-icon cyan"><Zap :size="15" /></span>
@@ -776,17 +799,17 @@ onBeforeUnmount(() => {
           <svg v-if="sparklinePath.line" viewBox="0 0 160 30" preserveAspectRatio="none" class="spark-svg">
             <defs>
               <linearGradient id="sparkFillGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-                <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.34" />
+                <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.38" />
                 <stop offset="100%" stop-color="#06b6d4" stop-opacity="0" />
               </linearGradient>
             </defs>
             <path :d="sparklinePath.area" fill="url(#sparkFillGrad)" />
-            <path :d="sparklinePath.line" fill="none" stroke="#06b6d4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+            <path :d="sparklinePath.line" fill="none" stroke="#06b6d4" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
             <circle
               v-if="sparklinePath.dots.length"
               :cx="sparklinePath.dots[sparklinePath.dots.length - 1].x"
               :cy="sparklinePath.dots[sparklinePath.dots.length - 1].y"
-              r="2.8"
+              r="3"
               fill="#06b6d4"
             />
           </svg>
@@ -808,7 +831,7 @@ onBeforeUnmount(() => {
       </article>
 
       <!-- KPI 3: Accurate Published Media Library -->
-      <article class="bento-card clickable" @click="navigateTo('library', 'records')">
+      <article class="bento-card tint-violet clickable" @click="navigateTo('library', 'records')">
         <div class="bento-head">
           <div class="bento-label">
             <span class="bento-icon violet"><Film :size="15" /></span>
@@ -860,6 +883,7 @@ onBeforeUnmount(() => {
       <!-- KPI 4: Pipeline Health & Queue -->
       <article
         class="bento-card clickable"
+        :class="attentionTotal > 0 ? 'tint-warn' : 'tint-ok'"
         @click="navigateTo(attentionTotal > 0 ? 'library' : 'ingest', attentionTotal > 0 ? 'attention' : 'transfers')"
       >
         <div class="bento-head">
@@ -959,7 +983,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <!-- Compact Live Progress Strip (only shown while tasks or sync are active) -->
+      <!-- Compact Live Progress Strip -->
       <div v-if="runningJobs.length > 0 || appStore.sync.running" class="live-drawer">
         <div class="live-drawer-items">
           <span v-if="appStore.sync.running" class="live-chip">
@@ -982,9 +1006,9 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- Main Showcase: Centerpiece Immersive Media Wall + Smart Sidebar -->
+    <!-- Main Showcase: Centerpiece 3D Cinema Media Wall + Smart Sidebar -->
     <section class="showcase-grid">
-      <!-- Left: Apple TV / Infuse Style Media Wall -->
+      <!-- Left: Apple TV / Infuse Style 3D Media Wall -->
       <article class="wall-card">
         <div class="wall-header">
           <div>
@@ -1026,7 +1050,12 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div v-if="filteredWorks.length" class="poster-grid">
+        <!-- Skeletons on cold initial load -->
+        <div v-if="initialLoading && !filteredWorks.length" class="poster-grid" aria-hidden="true">
+          <div v-for="n in 8" :key="n" class="poster-skeleton shimmer-box"></div>
+        </div>
+
+        <div v-else-if="filteredWorks.length" class="poster-grid">
           <button
             v-for="(work, idx) in filteredWorks"
             :key="work.key"
@@ -1040,7 +1069,9 @@ onBeforeUnmount(() => {
                 :src="posterURLFor(work)"
                 :alt="work.title"
                 class="poster-img"
-                loading="lazy"
+                loading="eager"
+                decoding="async"
+                :fetchpriority="idx < 4 ? 'high' : 'auto'"
                 @error="brokenPosters[work.key] = true"
               />
               <div v-else class="poster-fallback">
@@ -1074,7 +1105,7 @@ onBeforeUnmount(() => {
         </div>
       </article>
 
-      <!-- Right: Smart Collapsible Health + Refined Quick Ops + Human-Readable Feed -->
+      <!-- Right: Smart Collapsible Health + Tactile Quick Ops + Human-Readable Feed -->
       <aside class="side-stack">
         <!-- Smart Collapsible Attention Card -->
         <article v-if="attentionTotal === 0" class="health-pill-card">
@@ -1178,7 +1209,7 @@ onBeforeUnmount(() => {
           </div>
         </article>
 
-        <!-- Refined Quick Operations -->
+        <!-- Tactile Quick Operations -->
         <article class="side-card">
           <div class="side-head">
             <h2>快捷运维</h2>
@@ -1245,7 +1276,12 @@ onBeforeUnmount(() => {
               <Terminal :size="12" /> 实时日志
             </button>
           </div>
-          <div v-if="logs.length" class="feed-list">
+
+          <div v-if="initialLoading && !logs.length" class="feed-list" aria-hidden="true">
+            <div v-for="n in 5" :key="n" class="log-skeleton shimmer-box"></div>
+          </div>
+
+          <div v-else-if="logs.length" class="feed-list">
             <div v-for="log in logs" :key="log.id" class="feed-row">
               <StatusBadge :status="log.level" :label="logCategoryLabel(log.category)" />
               <span class="feed-msg" :title="formatLogMessage(log).summary">{{ formatLogMessage(log).summary }}</span>
@@ -1339,51 +1375,79 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-/* ─── Hero Ambient Spotlight ─── */
+/* ─── Hero Ambient Spotlight (Sculpted Floating Acrylic Slab) ─── */
 .hero-card {
   position: relative;
   overflow: hidden;
   border-radius: 22px;
-  border: 1px solid var(--border-glass);
-  background: var(--bg-surface);
+  border: 1px solid var(--card-border);
+  border-top-color: var(--card-border-top);
+  border-bottom-color: var(--card-border-bottom);
+  background: var(--hero-grad);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  box-shadow: var(--shadow-md), var(--surface-bevel);
 }
 
-:global([data-theme='dark']) .hero-card {
-  box-shadow: var(--shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+.hero-card::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, #3b82f6 0%, #06b6d4 52%, #8b5cf6 100%);
+  opacity: 0.9;
+  z-index: 2;
 }
 
 .hero-ambient {
   position: absolute;
-  inset: -40px;
+  inset: -44px;
   background-size: cover;
   background-position: center;
-  filter: blur(48px) saturate(1.45);
-  opacity: 0.14;
+  filter: blur(50px) saturate(1.55);
+  opacity: var(--hero-ambient-opacity);
   pointer-events: none;
-  transform: scale(1.1);
-}
-
-:global([data-theme='dark']) .hero-ambient {
-  opacity: 0.22;
+  transform: scale(1.12);
 }
 
 .hero-inner {
   position: relative;
   z-index: 1;
-  padding: 20px 22px 18px;
+  padding: 21px 22px 19px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 15px;
 }
 
 .hero-top {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 14px;
   flex-wrap: wrap;
+}
+
+.hero-brand-wrap {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  min-width: 0;
+}
+
+.hero-emblem {
+  width: 42px;
+  height: 42px;
+  border-radius: 13px;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(145deg, #60a5fa 0%, #2563eb 52%, #0891b2 100%);
+  color: #ffffff;
+  flex-shrink: 0;
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.5),
+    inset 0 -2px 0 rgba(15, 23, 42, 0.25),
+    0 6px 16px -3px rgba(37, 99, 235, 0.48);
 }
 
 .hero-copy {
@@ -1395,7 +1459,7 @@ onBeforeUnmount(() => {
 
 .hero-title {
   font-size: 20px;
-  font-weight: 750;
+  font-weight: 780;
   letter-spacing: -0.025em;
   color: var(--text-primary);
 }
@@ -1416,38 +1480,43 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
-  padding: 0 11px;
+  height: 31px;
+  padding: 0 12px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  background: linear-gradient(180deg, var(--bg-elevated) 0%, var(--bg-surface) 100%);
+  box-shadow: var(--btn-bevel);
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
-  transition: border-color 0.15s ease, transform 0.12s ease;
+  transition: border-color 0.15s ease, transform 0.14s ease, box-shadow 0.15s ease;
 }
 
 .status-pill:hover {
   border-color: var(--accent-border);
-  transform: translateY(-1px);
+  transform: translateY(-1.5px);
+}
+
+.status-pill:active {
+  transform: translateY(1px) scale(0.985);
 }
 
 .status-pill.ok {
   color: var(--status-ok);
   background: var(--status-ok-bg);
-  border-color: transparent;
+  border-color: rgba(16, 185, 129, 0.28);
 }
 
 .status-pill.info {
   color: var(--status-info);
   background: var(--status-info-bg);
-  border-color: transparent;
+  border-color: rgba(59, 130, 246, 0.28);
 }
 
 .status-pill.danger {
   color: var(--status-danger);
   background: var(--status-danger-bg);
-  border-color: transparent;
+  border-color: rgba(239, 68, 68, 0.28);
 }
 
 .pulse-dot {
@@ -1474,7 +1543,7 @@ onBeforeUnmount(() => {
   }
 }
 
-/* Spotlight Unified Input */
+/* Spotlight Recessed Physical Input Trough */
 .spotlight-form {
   display: flex;
   flex-direction: column;
@@ -1485,32 +1554,39 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 5px 5px 8px;
-  border-radius: 15px;
+  padding: 5px 6px 5px 7px;
+  border-radius: 16px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.04);
-  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  background: var(--bg-inset);
+  box-shadow: var(--surface-well);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
 }
 
 .spotlight-bar:focus-within {
+  background: var(--bg-elevated);
   border-color: var(--border-focus);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow:
+    inset 0 1px 2px rgba(15, 23, 42, 0.05),
+    0 0 0 3px var(--accent-soft);
 }
 
 .spotlight-bar.offline:focus-within {
   border-color: #7c3aed;
-  box-shadow: 0 0 0 3px rgba(124, 58, 237, 0.16);
+  box-shadow:
+    inset 0 1px 2px rgba(15, 23, 42, 0.05),
+    0 0 0 3px rgba(124, 58, 237, 0.18);
 }
 
 .spotlight-mode {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 10px;
-  background: var(--accent-soft);
+  height: 31px;
+  padding: 0 11px;
+  border-radius: 11px;
+  background: linear-gradient(180deg, rgba(59, 130, 246, 0.2) 0%, rgba(59, 130, 246, 0.12) 100%);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  box-shadow: var(--spotlight-mode-shadow);
   color: var(--accent);
   font-size: 12px;
   font-weight: 700;
@@ -1519,13 +1595,9 @@ onBeforeUnmount(() => {
 }
 
 .spotlight-mode.offline {
-  background: rgba(124, 58, 237, 0.14);
-  color: #7c3aed;
-}
-
-:global([data-theme='dark']) .spotlight-mode.offline {
-  color: #c4b5fd;
-  background: rgba(139, 92, 246, 0.22);
+  background: linear-gradient(180deg, rgba(139, 92, 246, 0.24) 0%, rgba(124, 58, 237, 0.14) 100%);
+  border-color: rgba(139, 92, 246, 0.34);
+  color: var(--offline-accent);
 }
 
 .spotlight-input {
@@ -1550,7 +1622,8 @@ onBeforeUnmount(() => {
   padding: 0 9px;
   border-radius: 9px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-inset);
+  background: var(--bg-elevated);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.05);
   color: var(--text-primary);
   font-size: 12.5px;
   text-align: center;
@@ -1575,14 +1648,15 @@ onBeforeUnmount(() => {
 
 .spotlight-opt-btn:hover,
 .spotlight-opt-btn.active {
-  background: var(--accent-soft);
+  background: var(--bg-elevated);
   color: var(--accent);
   border-color: var(--accent-border);
+  box-shadow: var(--btn-bevel);
 }
 
 .spotlight-submit {
   min-height: 34px;
-  padding: 0 15px;
+  padding: 0 16px;
   border-radius: 11px;
   flex-shrink: 0;
 }
@@ -1611,11 +1685,12 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 14px;
   flex-wrap: wrap;
-  padding: 12px 16px;
+  padding: 13px 16px;
   border-radius: 16px;
-  border: 1px solid rgba(245, 158, 11, 0.38);
+  border: 1px solid rgba(245, 158, 11, 0.42);
   background: var(--status-warn-bg);
   backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow-sm), var(--surface-bevel);
 }
 
 .cooldown-left {
@@ -1631,8 +1706,9 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   display: grid;
   place-items: center;
-  background: rgba(245, 158, 11, 0.18);
-  color: var(--status-warn);
+  background: linear-gradient(145deg, #f59e0b, #d97706);
+  color: #ffffff;
+  box-shadow: 0 6px 14px -3px rgba(217, 119, 6, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.35);
   flex-shrink: 0;
 }
 
@@ -1648,30 +1724,73 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
 }
 
-/* ─── 4 Bento KPI Cards ─── */
+/* ─── 4 Sculpted Bento 3D KPI Cards ─── */
 .bento-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
+  gap: 15px;
 }
 
 .bento-card {
+  position: relative;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   gap: 11px;
-  padding: 16px 18px;
+  padding: 17px 18px 16px;
   border-radius: 20px;
-  border: 1px solid var(--border-glass);
-  background: var(--bg-surface);
+  border: 1px solid var(--card-border);
+  border-top-color: var(--card-border-top);
+  border-bottom-color: var(--card-border-bottom);
+  background: linear-gradient(180deg, var(--bg-surface-top) 0%, var(--bg-surface) 100%);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  box-shadow: var(--shadow-sm), var(--surface-bevel);
   min-width: 0;
-  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s ease, box-shadow 0.22s ease;
 }
 
-:global([data-theme='dark']) .bento-card {
-  box-shadow: var(--shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+.bento-card::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 18px;
+  right: 18px;
+  height: 2.5px;
+  border-radius: 0 0 4px 4px;
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.bento-card.tint-blue::after { background: linear-gradient(90deg, #3b82f6, #06b6d4); }
+.bento-card.tint-cyan::after { background: linear-gradient(90deg, #06b6d4, #34d399); }
+.bento-card.tint-violet::after { background: linear-gradient(90deg, #8b5cf6, #3b82f6); }
+.bento-card.tint-ok::after { background: linear-gradient(90deg, #10b981, #22d3ee); }
+.bento-card.tint-warn::after { background: linear-gradient(90deg, #f59e0b, #ef4444); }
+
+.bento-card::before {
+  content: '';
+  position: absolute;
+  top: -36px;
+  right: -36px;
+  width: 120px;
+  height: 120px;
+  border-radius: 50%;
+  filter: blur(26px);
+  opacity: 0.18;
+  pointer-events: none;
+  transition: opacity 0.22s ease;
+}
+
+.bento-card.tint-blue::before { background: #3b82f6; }
+.bento-card.tint-cyan::before { background: #06b6d4; }
+.bento-card.tint-violet::before { background: #8b5cf6; }
+.bento-card.tint-ok::before { background: #10b981; }
+.bento-card.tint-warn::before { background: #f59e0b; }
+
+.bento-card > * {
+  position: relative;
+  z-index: 1;
 }
 
 .bento-card.clickable {
@@ -1679,9 +1798,17 @@ onBeforeUnmount(() => {
 }
 
 .bento-card.clickable:hover {
-  transform: translateY(-2px);
+  transform: translateY(-4px);
   border-color: var(--accent-border);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-md), var(--surface-bevel);
+}
+
+.bento-card.clickable:hover::before {
+  opacity: 0.28;
+}
+
+.bento-card.clickable:active {
+  transform: translateY(-1px) scale(0.99);
 }
 
 .bento-head {
@@ -1700,68 +1827,64 @@ onBeforeUnmount(() => {
 
 .bento-label h2 {
   font-size: 13.5px;
-  font-weight: 650;
+  font-weight: 680;
   color: var(--text-secondary);
   white-space: nowrap;
 }
 
+/* 3D Glossy App-Style Icon Badges */
 .bento-icon {
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
   display: grid;
   place-items: center;
   flex-shrink: 0;
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42);
 }
 
 .bento-icon.blue {
-  background: rgba(59, 130, 246, 0.14);
-  color: #3b82f6;
+  background: linear-gradient(145deg, #60a5fa 0%, #2563eb 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 6px 14px -3px rgba(37, 99, 235, 0.46);
 }
 
 .bento-icon.cyan {
-  background: rgba(6, 182, 212, 0.15);
-  color: #0891b2;
-}
-
-:global([data-theme='dark']) .bento-icon.cyan {
-  color: #22d3ee;
+  background: linear-gradient(145deg, #22d3ee 0%, #0891b2 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 6px 14px -3px rgba(8, 145, 178, 0.46);
 }
 
 .bento-icon.violet {
-  background: rgba(139, 92, 246, 0.15);
-  color: #7c3aed;
-}
-
-:global([data-theme='dark']) .bento-icon.violet {
-  color: #a78bfa;
+  background: linear-gradient(145deg, #a78bfa 0%, #7c3aed 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 6px 14px -3px rgba(124, 58, 237, 0.46);
 }
 
 .bento-icon.ok {
-  background: var(--status-ok-bg);
-  color: var(--status-ok);
+  background: linear-gradient(145deg, #34d399 0%, #059669 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 6px 14px -3px rgba(5, 150, 105, 0.46);
 }
 
 .bento-icon.warn {
-  background: var(--status-warn-bg);
-  color: var(--status-warn);
+  background: linear-gradient(145deg, #fbbf24 0%, #d97706 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 6px 14px -3px rgba(217, 119, 6, 0.46);
 }
 
 .icon-ghost-btn {
   width: 28px;
   height: 28px;
-  border-radius: 8px;
+  border-radius: 9px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted);
   display: grid;
   place-items: center;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .icon-ghost-btn:hover:not(:disabled) {
   background: var(--bg-elevated);
   border-color: var(--border-subtle);
+  box-shadow: var(--btn-bevel);
   color: var(--accent);
 }
 
@@ -1770,19 +1893,21 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 4px;
   height: 26px;
-  padding: 0 9px;
+  padding: 0 10px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  background: linear-gradient(180deg, var(--bg-elevated) 0%, var(--bg-surface) 100%);
+  box-shadow: var(--btn-bevel);
   color: var(--text-secondary);
   font-size: 11.5px;
   font-weight: 600;
-  transition: border-color 0.15s ease, color 0.15s ease;
+  transition: border-color 0.15s ease, color 0.15s ease, transform 0.14s ease;
 }
 
 .mini-pill-btn:hover:not(:disabled) {
-  border-color: var(--accent);
+  border-color: var(--accent-border);
   color: var(--accent);
+  transform: translateY(-1px);
 }
 
 .muted-arrow {
@@ -1791,7 +1916,7 @@ onBeforeUnmount(() => {
 
 .hero-metric {
   font-size: 26px;
-  font-weight: 780;
+  font-weight: 800;
   letter-spacing: -0.03em;
   line-height: 1.15;
   color: var(--text-primary);
@@ -1830,40 +1955,27 @@ onBeforeUnmount(() => {
 }
 
 .grade-pill {
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: var(--radius-pill);
   font-size: 11px;
   font-weight: 700;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
 }
 
-.grade-pill.ok {
-  color: var(--status-ok);
-  background: var(--status-ok-bg);
-}
-
-.grade-pill.info {
-  color: var(--status-info);
-  background: var(--status-info-bg);
-}
-
-.grade-pill.warn {
-  color: var(--status-warn);
-  background: var(--status-warn-bg);
-}
-
-.grade-pill.neutral {
-  color: var(--status-neutral);
-  background: var(--status-neutral-bg);
-}
+.grade-pill.ok { color: var(--status-ok); background: var(--status-ok-bg); }
+.grade-pill.info { color: var(--status-info); background: var(--status-info-bg); }
+.grade-pill.warn { color: var(--status-warn); background: var(--status-warn-bg); }
+.grade-pill.neutral { color: var(--status-neutral); background: var(--status-neutral-bg); }
 
 .soft-chip {
   padding: 2px 8px;
-  border-radius: 7px;
+  border-radius: 8px;
   font-size: 11px;
   font-weight: 650;
   background: var(--bg-inset);
   color: var(--text-secondary);
   border: 1px solid var(--border-subtle);
+  box-shadow: var(--surface-well);
 }
 
 /* KPI 1 Storage Ring */
@@ -1880,11 +1992,14 @@ onBeforeUnmount(() => {
 
 .ring-box {
   position: relative;
-  width: 64px;
-  height: 64px;
+  width: 66px;
+  height: 66px;
   flex-shrink: 0;
   display: grid;
   place-items: center;
+  border-radius: 50%;
+  background: var(--bg-inset);
+  box-shadow: var(--surface-well);
 }
 
 .ring-svg {
@@ -1903,13 +2018,14 @@ onBeforeUnmount(() => {
   stroke: url(#bentoStorageGrad);
   stroke-width: 6;
   stroke-linecap: round;
+  filter: drop-shadow(0 2px 4px rgba(37, 99, 235, 0.35));
   transition: stroke-dashoffset 0.55s ease;
 }
 
 .ring-pct {
   position: absolute;
   font-size: 12.5px;
-  font-weight: 750;
+  font-weight: 800;
   color: var(--text-primary);
 }
 
@@ -1924,13 +2040,15 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 30px;
   overflow: visible;
+  filter: drop-shadow(0 2px 4px rgba(6, 182, 212, 0.25));
 }
 
 .slim-track {
   width: 100%;
-  height: 6px;
+  height: 7px;
   border-radius: var(--radius-pill);
   background: var(--bg-inset);
+  box-shadow: var(--surface-well);
   overflow: hidden;
 }
 
@@ -1966,61 +2084,53 @@ onBeforeUnmount(() => {
   height: 7px;
   border-radius: 50%;
   display: inline-block;
+  box-shadow: 0 0 6px currentColor;
 }
 
-.dot.blue {
-  background: #3b82f6;
-}
-
-.dot.cyan {
-  background: #06b6d4;
-}
+.dot.blue { background: #3b82f6; color: rgba(59, 130, 246, 0.6); }
+.dot.cyan { background: #06b6d4; color: rgba(6, 182, 212, 0.6); }
 
 .comp-track {
-  height: 6px;
+  height: 7px;
   border-radius: var(--radius-pill);
   background: var(--bg-inset);
+  box-shadow: var(--surface-well);
   overflow: hidden;
   display: flex;
   gap: 2px;
+  padding: 1px;
 }
 
 .comp-seg {
   height: 100%;
+  border-radius: var(--radius-pill);
   transition: width 0.4s ease;
 }
 
-.comp-seg.blue {
-  background: #3b82f6;
-}
+.comp-seg.blue { background: linear-gradient(90deg, #2563eb, #60a5fa); }
+.comp-seg.cyan { background: linear-gradient(90deg, #0891b2, #22d3ee); }
+.comp-seg.violet { background: linear-gradient(90deg, #7c3aed, #a78bfa); }
 
-.comp-seg.cyan {
-  background: #06b6d4;
-}
-
-.comp-seg.violet {
-  background: #8b5cf6;
-}
-
-/* KPI 4 Health Mini Pills */
+/* KPI 4 Health Mini Pills (Recessed Wells) */
 .health-pills {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   flex-wrap: wrap;
 }
 
 .mini-stat {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--text-muted);
-  padding: 3px 8px;
-  border-radius: 8px;
+  padding: 4px 9px;
+  border-radius: 9px;
   background: var(--bg-inset);
+  box-shadow: var(--surface-well);
 }
 
 .mini-stat strong {
   color: var(--text-primary);
-  font-weight: 700;
+  font-weight: 750;
   margin-left: 3px;
 }
 
@@ -2038,10 +2148,12 @@ onBeforeUnmount(() => {
 /* ─── Slim Single-Row Glowing Pipeline Bar ─── */
 .pipeline-strip {
   border-radius: 18px;
-  border: 1px solid var(--border-glass);
-  background: var(--bg-surface);
+  border: 1px solid var(--card-border);
+  border-top-color: var(--card-border-top);
+  border-bottom-color: var(--card-border-bottom);
+  background: linear-gradient(180deg, var(--bg-surface-top) 0%, var(--bg-surface) 100%);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-sm), var(--surface-bevel);
   overflow: hidden;
 }
 
@@ -2057,26 +2169,30 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 12px;
+  padding: 9px 12px;
   border-radius: 12px;
   border: 1px solid transparent;
   background: transparent;
   text-align: left;
   min-width: 0;
-  transition: background 0.15s ease, border-color 0.15s ease;
+  transition: background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease, transform 0.15s ease;
 }
 
 .pipe-step:hover {
-  background: var(--bg-elevated);
+  background: linear-gradient(180deg, var(--bg-elevated) 0%, var(--bg-surface) 100%);
   border-color: var(--border-subtle);
+  box-shadow: var(--btn-bevel);
+  transform: translateY(-1px);
 }
 
 .pipe-step.live {
   background: var(--status-info-bg);
+  border-color: rgba(59, 130, 246, 0.25);
 }
 
 .pipe-step.warn {
   background: var(--status-warn-bg);
+  border-color: rgba(245, 158, 11, 0.28);
 }
 
 .pipe-dot {
@@ -2088,14 +2204,17 @@ onBeforeUnmount(() => {
 
 .pipe-dot.ok {
   background: var(--status-ok);
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.6);
 }
 
 .pipe-dot.info {
   background: var(--status-info);
+  box-shadow: 0 0 8px rgba(59, 130, 246, 0.65);
 }
 
 .pipe-dot.warn {
   background: var(--status-warn);
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.65);
 }
 
 .pipe-dot.pulse {
@@ -2104,10 +2223,10 @@ onBeforeUnmount(() => {
 
 @keyframes pipe-glow {
   0% {
-    box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.55);
+    box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.6);
   }
   70% {
-    box-shadow: 0 0 0 7px rgba(59, 130, 246, 0);
+    box-shadow: 0 0 0 8px rgba(59, 130, 246, 0);
   }
   100% {
     box-shadow: 0 0 0 0 rgba(59, 130, 246, 0);
@@ -2125,7 +2244,7 @@ onBeforeUnmount(() => {
 
 .pipe-copy strong {
   font-size: 13px;
-  font-weight: 650;
+  font-weight: 680;
   color: var(--text-primary);
   white-space: nowrap;
 }
@@ -2140,7 +2259,7 @@ onBeforeUnmount(() => {
 
 .pipe-sep {
   color: var(--text-muted);
-  opacity: 0.55;
+  opacity: 0.5;
   flex-shrink: 0;
 }
 
@@ -2148,6 +2267,7 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--border-subtle);
   padding: 9px 16px 10px;
   background: var(--bg-inset);
+  box-shadow: inset 0 2px 5px rgba(15, 23, 42, 0.05);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2164,10 +2284,11 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
+  padding: 4px 11px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--accent-border);
   background: var(--bg-elevated);
+  box-shadow: var(--btn-bevel);
   font-size: 12px;
   color: var(--text-primary);
 }
@@ -2179,7 +2300,7 @@ onBeforeUnmount(() => {
 }
 
 .live-shimmer {
-  height: 3px;
+  height: 3.5px;
   border-radius: var(--radius-pill);
   background: var(--border-subtle);
   overflow: hidden;
@@ -2211,19 +2332,17 @@ onBeforeUnmount(() => {
   align-items: start;
 }
 
-/* ─── Immersive Apple TV / Infuse Media Wall ─── */
+/* ─── Immersive Apple TV / Infuse 3D Media Wall ─── */
 .wall-card {
-  padding: 20px 22px 22px;
+  padding: 20px 22px 24px;
   border-radius: 22px;
-  border: 1px solid var(--border-glass);
-  background: var(--bg-surface);
+  border: 1px solid var(--card-border);
+  border-top-color: var(--card-border-top);
+  border-bottom-color: var(--card-border-bottom);
+  background: linear-gradient(180deg, var(--bg-surface-top) 0%, var(--bg-surface) 100%);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  box-shadow: var(--shadow-md), var(--surface-bevel);
   min-width: 0;
-}
-
-:global([data-theme='dark']) .wall-card {
-  box-shadow: var(--shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 .wall-header {
@@ -2237,7 +2356,7 @@ onBeforeUnmount(() => {
 
 .section-title {
   font-size: 16.5px;
-  font-weight: 750;
+  font-weight: 780;
   letter-spacing: -0.015em;
   color: var(--text-primary);
 }
@@ -2255,12 +2374,14 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
+/* Recessed Segmented Filter with Elevated Active Pill */
 .seg-filter {
   display: inline-flex;
   padding: 3px;
-  border-radius: 11px;
+  border-radius: 12px;
   background: var(--bg-inset);
   border: 1px solid var(--border-subtle);
+  box-shadow: var(--surface-well);
 }
 
 .seg-btn {
@@ -2269,9 +2390,9 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 600;
-  padding: 4px 11px;
-  border-radius: 8px;
-  transition: all 0.15s ease;
+  padding: 4px 12px;
+  border-radius: 9px;
+  transition: all 0.16s ease;
 }
 
 .seg-btn:hover {
@@ -2279,46 +2400,113 @@ onBeforeUnmount(() => {
 }
 
 .seg-btn.active {
-  background: var(--bg-elevated);
+  background: linear-gradient(180deg, var(--bg-elevated) 0%, var(--bg-surface) 100%);
   color: var(--accent);
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+  box-shadow: var(--btn-bevel);
 }
 
 .poster-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
+  gap: 16px;
 }
 
+/* Shimmer Skeletons */
+.shimmer-box {
+  background: linear-gradient(
+    110deg,
+    var(--bg-inset) 25%,
+    var(--bg-elevated) 45%,
+    var(--bg-inset) 65%
+  );
+  background-size: 220% 100%;
+  animation: skeleton-sweep 1.4s ease-in-out infinite;
+}
+
+@keyframes skeleton-sweep {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
+}
+
+.poster-skeleton {
+  aspect-ratio: 2 / 3;
+  border-radius: 16px;
+  border: 1px solid var(--border-subtle);
+}
+
+.log-skeleton {
+  height: 26px;
+  border-radius: 8px;
+}
+
+/* 3D Perspective Poster Card */
 .poster-card {
   display: block;
   padding: 0;
   border: 0;
   background: transparent;
   text-align: left;
-  border-radius: 16px;
-  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.24s ease;
+  border-radius: 17px;
+  transform: perspective(900px) translateY(0) rotateX(0deg) scale(1);
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
 }
 
 .poster-card:hover {
-  transform: translateY(-5px);
+  transform: perspective(900px) translateY(-7px) rotateX(2.5deg) scale(1.018);
+}
+
+.poster-card:active {
+  transform: perspective(900px) translateY(-2px) scale(0.99);
 }
 
 .poster-frame {
   position: relative;
   aspect-ratio: 2 / 3;
-  border-radius: 16px;
+  border-radius: 17px;
   overflow: hidden;
   box-shadow:
-    0 10px 26px rgba(15, 23, 42, 0.14),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.18);
-  transition: box-shadow 0.24s ease;
+    0 2px 6px rgba(15, 23, 42, 0.16),
+    0 12px 26px -8px rgba(15, 23, 42, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+  transition: box-shadow 0.28s ease;
+}
+
+/* Specular diagonal glass glare sweep */
+.poster-frame::after {
+  content: '';
+  position: absolute;
+  inset: -40%;
+  z-index: 3;
+  pointer-events: none;
+  background: linear-gradient(
+    118deg,
+    transparent 38%,
+    rgba(255, 255, 255, 0.22) 48%,
+    rgba(255, 255, 255, 0.05) 54%,
+    transparent 62%
+  );
+  transform: translateX(-65%) translateY(-20%);
+  opacity: 0;
+  transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.3s ease;
 }
 
 .poster-card:hover .poster-frame {
   box-shadow:
-    0 20px 42px rgba(15, 23, 42, 0.26),
-    0 0 0 2px var(--accent-border);
+    0 6px 14px rgba(15, 23, 42, 0.22),
+    0 24px 48px -10px rgba(15, 23, 42, 0.44),
+    0 0 0 2px rgba(59, 130, 246, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.42);
+}
+
+.poster-card:hover .poster-frame::after {
+  opacity: 1;
+  transform: translateX(48%) translateY(15%);
 }
 
 .poster-img {
@@ -2328,11 +2516,11 @@ onBeforeUnmount(() => {
   height: 100%;
   object-fit: cover;
   display: block;
-  transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 0.46s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .poster-card:hover .poster-img {
-  transform: scale(1.055);
+  transform: scale(1.06);
 }
 
 .poster-fallback {
@@ -2365,15 +2553,16 @@ onBeforeUnmount(() => {
   font-weight: 700;
   letter-spacing: 0.01em;
   color: rgba(255, 255, 255, 0.96);
-  background: rgba(8, 15, 30, 0.56);
-  backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(8, 15, 30, 0.58);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.22);
   white-space: nowrap;
 }
 
 .poster-pill.quality {
-  background: rgba(37, 99, 235, 0.72);
-  border-color: rgba(147, 197, 253, 0.35);
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.84), rgba(6, 182, 212, 0.78));
+  border-color: rgba(191, 219, 254, 0.42);
 }
 
 .poster-hover-play {
@@ -2383,7 +2572,7 @@ onBeforeUnmount(() => {
   display: grid;
   place-items: center;
   opacity: 0;
-  transition: opacity 0.2s ease;
+  transition: opacity 0.22s ease;
   pointer-events: none;
 }
 
@@ -2392,17 +2581,20 @@ onBeforeUnmount(() => {
 }
 
 .play-orb {
-  width: 44px;
-  height: 44px;
+  width: 46px;
+  height: 46px;
   border-radius: 50%;
   display: grid;
   place-items: center;
   padding-left: 2px;
-  background: rgba(255, 255, 255, 0.9);
+  background: rgba(255, 255, 255, 0.92);
   color: #0f172a;
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
-  transform: scale(0.84);
-  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  box-shadow:
+    0 14px 32px rgba(0, 0, 0, 0.42),
+    0 0 0 6px rgba(255, 255, 255, 0.2),
+    inset 0 1px 0 #ffffff;
+  transform: scale(0.8);
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .poster-card:hover .play-orb {
@@ -2415,10 +2607,10 @@ onBeforeUnmount(() => {
   right: 0;
   bottom: 0;
   z-index: 2;
-  padding: 44px 11px 11px;
+  padding: 46px 11px 11px;
   background: linear-gradient(
     to top,
-    rgba(6, 10, 22, 0.92) 0%,
+    rgba(6, 10, 22, 0.94) 0%,
     rgba(6, 10, 22, 0.68) 54%,
     rgba(6, 10, 22, 0) 100%
   );
@@ -2441,19 +2633,19 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
 }
 
 .poster-year {
   font-size: 11px;
   font-weight: 600;
-  color: rgba(255, 255, 255, 0.66);
+  color: rgba(255, 255, 255, 0.68);
   flex-shrink: 0;
 }
 
 .poster-meta {
   font-size: 11px;
-  color: rgba(255, 255, 255, 0.8);
+  color: rgba(255, 255, 255, 0.82);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2483,7 +2675,7 @@ onBeforeUnmount(() => {
 .side-stack {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 15px;
   min-width: 0;
 }
 
@@ -2494,10 +2686,12 @@ onBeforeUnmount(() => {
   gap: 10px;
   padding: 13px 16px;
   border-radius: 18px;
-  border: 1px solid rgba(16, 185, 129, 0.24);
-  background: var(--bg-surface);
+  border: 1px solid rgba(16, 185, 129, 0.34);
+  border-top-color: var(--card-border-top);
+  border-bottom-color: rgba(5, 150, 105, 0.32);
+  background: linear-gradient(180deg, var(--bg-surface-top) 0%, var(--bg-surface) 100%);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-sm), var(--surface-bevel);
 }
 
 .health-pill-left {
@@ -2513,8 +2707,9 @@ onBeforeUnmount(() => {
   border-radius: 11px;
   display: grid;
   place-items: center;
-  background: var(--status-ok-bg);
-  color: var(--status-ok);
+  background: linear-gradient(145deg, #34d399 0%, #059669 100%);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 6px 14px -3px rgba(5, 150, 105, 0.46);
   flex-shrink: 0;
 }
 
@@ -2534,15 +2729,17 @@ onBeforeUnmount(() => {
 .side-card {
   padding: 16px 18px;
   border-radius: 20px;
-  border: 1px solid var(--border-glass);
-  background: var(--bg-surface);
+  border: 1px solid var(--card-border);
+  border-top-color: var(--card-border-top);
+  border-bottom-color: var(--card-border-bottom);
+  background: linear-gradient(180deg, var(--bg-surface-top) 0%, var(--bg-surface) 100%);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-sm), var(--surface-bevel);
   min-width: 0;
 }
 
 .side-card.attention-expanded {
-  border-color: rgba(245, 158, 11, 0.34);
+  border-color: rgba(245, 158, 11, 0.4);
 }
 
 .side-head {
@@ -2555,7 +2752,7 @@ onBeforeUnmount(() => {
 
 .side-head h2 {
   font-size: 14.5px;
-  font-weight: 700;
+  font-weight: 720;
   color: var(--text-primary);
 }
 
@@ -2575,8 +2772,9 @@ onBeforeUnmount(() => {
 .fail-box {
   padding: 11px 12px;
   border-radius: 12px;
-  border: 1px solid rgba(239, 68, 68, 0.25);
+  border: 1px solid rgba(239, 68, 68, 0.28);
   background: var(--bg-elevated);
+  box-shadow: var(--btn-bevel);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -2625,13 +2823,15 @@ onBeforeUnmount(() => {
   border-radius: 12px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
+  box-shadow: var(--btn-bevel);
   color: var(--status-warn);
   text-align: left;
-  transition: border-color 0.15s ease;
+  transition: border-color 0.15s ease, transform 0.14s ease;
 }
 
 .warn-item:hover {
   border-color: var(--status-warn);
+  transform: translateY(-1px);
 }
 
 .warn-item > div {
@@ -2661,11 +2861,11 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-/* Quick Ops 2x3 Tiles */
+/* Tactile Sculpted Quick-Ops Keycaps */
 .ops-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  gap: 9px;
 }
 
 .op-tile {
@@ -2673,67 +2873,65 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 9px;
   padding: 10px 11px;
-  border-radius: 12px;
+  border-radius: 13px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  background: linear-gradient(180deg, var(--bg-elevated) 0%, var(--bg-surface) 100%);
+  box-shadow: var(--btn-bevel);
   color: var(--text-primary);
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 620;
   text-align: left;
-  transition: border-color 0.15s ease, transform 0.14s ease, box-shadow 0.15s ease;
+  transition: border-color 0.16s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.16s ease;
 }
 
 .op-tile:hover:not(:disabled) {
   border-color: var(--accent-border);
-  transform: translateY(-1px);
-  box-shadow: 0 6px 16px rgba(37, 99, 235, 0.08);
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-sm), var(--surface-bevel);
+}
+
+.op-tile:active:not(:disabled) {
+  transform: translateY(1px) scale(0.98);
 }
 
 .op-icon {
   width: 28px;
   height: 28px;
-  border-radius: 8px;
+  border-radius: 9px;
   display: grid;
   place-items: center;
   flex-shrink: 0;
+  color: #ffffff;
 }
 
 .op-icon.blue {
-  background: rgba(59, 130, 246, 0.14);
-  color: #3b82f6;
+  background: linear-gradient(145deg, #60a5fa, #2563eb);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 4px 10px -2px rgba(37, 99, 235, 0.45);
 }
 
 .op-icon.cyan {
-  background: rgba(6, 182, 212, 0.15);
-  color: #0891b2;
-}
-
-:global([data-theme='dark']) .op-icon.cyan {
-  color: #22d3ee;
+  background: linear-gradient(145deg, #22d3ee, #0891b2);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 4px 10px -2px rgba(8, 145, 178, 0.45);
 }
 
 .op-icon.amber {
-  background: var(--status-warn-bg);
-  color: var(--status-warn);
+  background: linear-gradient(145deg, #fbbf24, #d97706);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 4px 10px -2px rgba(217, 119, 6, 0.45);
 }
 
 .op-icon.ok {
-  background: var(--status-ok-bg);
-  color: var(--status-ok);
+  background: linear-gradient(145deg, #34d399, #059669);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 4px 10px -2px rgba(5, 150, 105, 0.45);
 }
 
 .op-icon.violet {
-  background: rgba(139, 92, 246, 0.15);
-  color: #7c3aed;
-}
-
-:global([data-theme='dark']) .op-icon.violet {
-  color: #a78bfa;
+  background: linear-gradient(145deg, #a78bfa, #7c3aed);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4), 0 4px 10px -2px rgba(124, 58, 237, 0.45);
 }
 
 .op-icon.neutral {
-  background: var(--status-neutral-bg);
-  color: var(--status-neutral);
+  background: linear-gradient(145deg, #94a3b8, #475569);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.38), 0 4px 10px -2px rgba(71, 85, 105, 0.42);
 }
 
 /* Human-Readable Activity Feed */
@@ -2777,6 +2975,7 @@ onBeforeUnmount(() => {
   border-radius: 10px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-inset);
+  box-shadow: var(--surface-well);
   font-size: 12px;
   color: var(--text-secondary);
   word-break: break-all;
@@ -2793,6 +2992,7 @@ onBeforeUnmount(() => {
   border-radius: 12px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-inset);
+  box-shadow: var(--surface-well);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -2860,7 +3060,7 @@ onBeforeUnmount(() => {
 
   .poster-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 11px;
+    gap: 12px;
   }
 
   .diag-grid {
