@@ -23,10 +23,64 @@ import { formatDateTime, sourceLabel } from '../../utils/format'
 interface CloudCacheEntry {
   loading: boolean
   loaded: boolean
+  failed?: boolean
+  signature: string
+  requestSeq: number
   sourcePath: string
   targetPath: string
   items: OrganizationRecord[]
   projection?: CloudProjection
+}
+
+const ACTIVE_JOB_STATUSES = new Set([
+  'queued',
+  'transferring',
+  'received',
+  'matching',
+  'organizing',
+  'verifying',
+  'retry',
+])
+
+const WAITING_MATCH_STATUSES = new Set([
+  'waiting_match',
+  'needs_confirmation',
+  'unrecognized',
+])
+
+let cloudRequestSeq = 0
+
+function jobProjectionSignature(job: TransferJob): string {
+  return [
+    job.status || '',
+    job.updated_at || '',
+    job.stage_cid || '',
+    job.tmdb_kind || '',
+    job.tmdb_id || 0,
+    job.title || '',
+  ].join('|')
+}
+
+function isActiveJobStatus(status: string): boolean {
+  return ACTIVE_JOB_STATUSES.has(status)
+}
+
+function isWaitingMatchStatus(status: string): boolean {
+  return WAITING_MATCH_STATUSES.has(status)
+}
+
+function sourcePlaceholder(job: TransferJob): string {
+  if (cloudCache[job.id]?.loading) return '读取中…'
+  if (isActiveJobStatus(job.status)) return '处理中，完成后自动读取'
+  if (isWaitingMatchStatus(job.status)) return '待确认 TMDB 后生成'
+  return '暂无 115 源路径'
+}
+
+function targetPlaceholder(job: TransferJob): string {
+  if (cloudCache[job.id]?.loading) return '读取中…'
+  if (isActiveJobStatus(job.status)) return '处理中，完成后自动读取'
+  if (isWaitingMatchStatus(job.status)) return '待确认 TMDB 后生成'
+  return '暂无 115 目标路径'
 }
 
 const form = reactive({
@@ -104,11 +158,29 @@ function filterCount(key: typeof statusFilter.value) {
   }).length
 }
 
-async function loadJobs() {
+async function loadJobs(refreshExpanded = false) {
   loading.value = true
   try {
     const res = await ingestApi.listJobs()
-    jobs.value = res.items || []
+    const nextJobs = res.items || []
+    const nextById = new Map(nextJobs.map(job => [job.id, job]))
+    for (const id of Object.keys(cloudCache)) {
+      const next = nextById.get(id)
+      if (!next || cloudCache[id].signature !== jobProjectionSignature(next)) {
+        delete cloudCache[id]
+      }
+    }
+    jobs.value = nextJobs
+    if (expandedId.value) {
+      const expanded = nextById.get(expandedId.value)
+      if (expanded && !isActiveJobStatus(expanded.status) && !isWaitingMatchStatus(expanded.status)) {
+        const cur = cloudCache[expanded.id]
+        const sig = jobProjectionSignature(expanded)
+        if (refreshExpanded || !cur || cur.signature !== sig) {
+          void loadCloudProjection(expanded, refreshExpanded)
+        }
+      }
+    }
     void refreshGlobalSummary()
   } catch (err) {
     reportError(err, '读取转存列表失败')
@@ -118,30 +190,49 @@ async function loadJobs() {
 }
 
 async function loadCloudProjection(job: TransferJob, force = false) {
+  const sig = jobProjectionSignature(job)
+  if (!force && (isActiveJobStatus(job.status) || isWaitingMatchStatus(job.status))) {
+    return
+  }
   const cur = cloudCache[job.id]
-  if (!force && cur?.loaded) return
+  if (!force && cur && cur.signature === sig) {
+    if (cur.loading || (cur.loaded && !cur.failed)) return
+  }
+  const seq = ++cloudRequestSeq
   cloudCache[job.id] = {
     loading: true,
     loaded: false,
-    sourcePath: '',
-    targetPath: '',
-    items: [],
+    failed: false,
+    signature: sig,
+    requestSeq: seq,
+    sourcePath: cur?.sourcePath || '',
+    targetPath: cur?.targetPath || '',
+    items: cur?.items || [],
+    projection: cur?.projection,
   }
   try {
     const res = await ingestApi.jobPreview(job.id)
+    if (cloudCache[job.id]?.requestSeq !== seq) return
     const items = res.items || []
     cloudCache[job.id] = {
       loading: false,
       loaded: true,
+      failed: false,
+      signature: sig,
+      requestSeq: seq,
       sourcePath: items.find(i => i.cloud_source_path)?.cloud_source_path || '',
       targetPath: items.find(i => i.cloud_target_path)?.cloud_target_path || '',
       items,
       projection: res.projection,
     }
   } catch {
+    if (cloudCache[job.id]?.requestSeq !== seq) return
     cloudCache[job.id] = {
       loading: false,
       loaded: true,
+      failed: true,
+      signature: sig,
+      requestSeq: seq,
       sourcePath: '',
       targetPath: '',
       items: [],
@@ -165,6 +256,13 @@ function toggleExpand(job: TransferJob) {
   }
   expandedId.value = job.id
   void loadCloudProjection(job, false)
+}
+
+function onMatchDone() {
+  if (matchTarget.value?.jobId) {
+    delete cloudCache[matchTarget.value.jobId]
+  }
+  void loadJobs(true)
 }
 
 async function submitShare() {
@@ -366,7 +464,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <button type="button" class="btn btn-sm" :class="{ 'btn-primary': showArchive }" @click="toggleArchive">
           <History :size="13" /> {{ showArchive ? '返回实时队列' : '分页历史归档' }}
         </button>
-        <button type="button" class="btn btn-sm" :disabled="loading" @click="showArchive ? loadArchive() : loadJobs()">
+        <button type="button" class="btn btn-sm" :disabled="loading" @click="showArchive ? loadArchive() : loadJobs(true)">
           <RefreshCw :size="13" :class="{ spin: loading || archiveLoading }" /> 刷新
         </button>
       </div>
@@ -487,7 +585,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
               <span class="field-label">115 接收源</span>
               <PathChain
                 :value="cloudCache[job.id]?.sourcePath"
-                :placeholder="cloudCache[job.id]?.loading ? '读取中…' : '暂无 115 源路径'"
+                :placeholder="sourcePlaceholder(job)"
                 copyable
               />
             </div>
@@ -496,7 +594,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
               <span class="field-label">115 分类归档库</span>
               <PathChain
                 :value="cloudCache[job.id]?.targetPath"
-                :placeholder="cloudCache[job.id]?.loading ? '读取中…' : '暂无 115 目标路径'"
+                :placeholder="targetPlaceholder(job)"
                 copyable
               />
             </div>
@@ -532,7 +630,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
       </div>
     </div>
 
-    <MatchCorrectionModal :target="matchTarget" @close="matchTarget = null" @done="loadJobs" />
+    <MatchCorrectionModal :target="matchTarget" @close="matchTarget = null" @done="onMatchDone" />
   </div>
 </template>
 

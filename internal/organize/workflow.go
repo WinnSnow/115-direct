@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -372,6 +373,50 @@ func (s *Service) buildPlan(ctx context.Context, c DirectoryConfig, r OrganizeRe
 	plan.Digest = store.ContentHash(raw)
 	return plan, nil
 }
+func parseQualityFPS(fps string) int {
+	n, _ := strconv.Atoi(strings.TrimSpace(fps))
+	return n
+}
+
+func hdrQualityRank(hdr string) int {
+	switch strings.ToUpper(strings.TrimSpace(hdr)) {
+	case "DV", "DOVI":
+		return 4
+	case "HDR10+":
+		return 3
+	case "HDR10":
+		return 2
+	case "HDR":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func compareQuality(a, b store.Quality) int {
+	if a.Resolution != b.Resolution {
+		if a.Resolution > b.Resolution {
+			return 1
+		}
+		return -1
+	}
+	af, bf := parseQualityFPS(a.FPS), parseQualityFPS(b.FPS)
+	if af != bf {
+		if af > bf {
+			return 1
+		}
+		return -1
+	}
+	ah, bh := hdrQualityRank(a.HDR), hdrQualityRank(b.HDR)
+	if ah != bh {
+		if ah > bh {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
 func preferVersion(policy string, incoming, existing store.MediaLink) bool {
 	switch policy {
 	case "overwrite":
@@ -379,8 +424,10 @@ func preferVersion(policy string, incoming, existing store.MediaLink) bool {
 	case "newest":
 		return incoming.IngestedAt.After(existing.IngestedAt)
 	case "quality":
-		return incoming.Quality.Resolution > existing.Quality.Resolution ||
-			(incoming.Quality.Resolution == existing.Quality.Resolution && incoming.IngestedAt.After(existing.IngestedAt))
+		if cmp := compareQuality(incoming.Quality, existing.Quality); cmp != 0 {
+			return cmp > 0
+		}
+		return incoming.IngestedAt.After(existing.IngestedAt)
 	default:
 		return false
 	}

@@ -2,12 +2,18 @@ package organize
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/local/115-direct/internal/pan115"
+	"github.com/local/115-direct/internal/secure"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/tmdb"
+	_ "modernc.org/sqlite"
 )
 
 type copyingPan struct {
@@ -152,5 +158,245 @@ func TestPlacementWaitsForDirectoryContentsAndDoesNotRecopy(t *testing.T) {
 	}
 	if pan.copies != 1 {
 		t.Fatalf("copies=%d", pan.copies)
+	}
+}
+
+func TestTVFollowUpCopiesOnlyNewEpisodeIntoExistingShowDir(t *testing.T) {
+	ctx := context.Background()
+	st := reconcileStore(t)
+	o := DefaultOptions()
+	o.TVVersionPolicy = "keep"
+	o.ReceiveCleanupMode = "after_days"
+	o.ReceiveCleanupDays = 3
+	if err := st.PutSetting(ctx, "organization", o); err != nil {
+		t.Fatal(err)
+	}
+	// Existing library has E01 and E02 published under canonical Season 01.
+	for _, ep := range []struct {
+		id, name, sha string
+		num           int
+	}{
+		{"lib-e01", "沧元图.2023.S01E01.2160p.HEVC.mp4", "SHA-OLD-1", 1},
+		{"lib-e02", "沧元图.2023.S01E02.2160p.HEVC.mp4", "SHA-OLD-2", 2},
+	} {
+		if err := st.PutMedia(ctx, store.MediaEntry{
+			ID:         "m-" + ep.id,
+			RemoteID:   ep.id,
+			Name:       ep.name,
+			SHA1:       ep.sha,
+			RemotePath: "电视剧/国漫/沧元图 (2023) {tmdbid=229192}/Season 01/" + ep.name,
+			STRMPath:   fmt.Sprintf("/strm/电视剧/国漫/沧元图 (2023)/Season 01/沧元图 - S01E%02d.strm", ep.num),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutLink(ctx, store.MediaLink{
+			RemoteID:     ep.id,
+			OutputPath:   fmt.Sprintf("/strm/电视剧/国漫/沧元图 (2023)/Season 01/沧元图 - S01E%02d.strm", ep.num),
+			Kind:         "tv",
+			TMDBID:       229192,
+			Season:       1,
+			Episode:      ep.num,
+			EpisodeEnd:   ep.num,
+			VersionGroup: fmt.Sprintf("tv:229192:1:%d-%d:", ep.num, ep.num),
+			Quality:      store.Quality{Resolution: 2160},
+			IngestedAt:   time.Now().Add(-24 * time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pan := &copyingPan{reconcilePan: &reconcilePan{children: map[string][]pan115.Entry{
+		"inbox":     {{ID: "stage-2", Name: "沧元图 (2023) {tmdbid=229192} [接收中-job2]", Directory: true}},
+		"stage-2":   {{ID: "src-root", Name: "沧元图 (2023) {tmdbid=229192}", Directory: true}},
+		"src-root":  {{ID: "src-s01", Name: "S01", Directory: true}},
+		"src-s01":   {
+			{ID: "in-e01", Name: "沧元图.2023.S01E01.2160p.60fps.mp4", Size: 100, SHA1: "SHA-NEW-1"},
+			{ID: "in-e02", Name: "沧元图.2023.S01E02.2160p.60fps.mp4", Size: 200, SHA1: "SHA-OLD-2"},
+			{ID: "in-e03", Name: "沧元图.2023.S01E03.2160p.60fps.mp4", Size: 300, SHA1: "SHA-NEW-3"},
+		},
+		"library":   {{ID: "tv", Name: "电视剧", Directory: true}},
+		"tv":        {{ID: "guoman", Name: "国漫", Directory: true}},
+		"guoman":    {{ID: "show-dir", Name: "沧元图 (2023) {tmdbid=229192}", Directory: true}},
+		"show-dir":  {{ID: "season-01", Name: "Season 01", Directory: true}},
+		"season-01": {
+			{ID: "lib-e01", Name: "沧元图.2023.S01E01.2160p.HEVC.mp4", Size: 90, SHA1: "SHA-OLD-1"},
+			{ID: "lib-e02", Name: "沧元图.2023.S01E02.2160p.HEVC.mp4", Size: 95, SHA1: "SHA-OLD-2"},
+		},
+	}}}
+
+	s := NewService(st, pan, nil, nil, DirectoryConfig{InboxCID: "inbox", LibraryCID: "library"})
+	cfg := DirectoryConfig{InboxCID: "inbox", LibraryCID: "library"}
+	job := &store.TransferJob{ID: "job2", Source: "wecom", Status: "completed", StageCID: "stage-2"}
+	if err := st.CreateJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	details := &tmdb.Details{Kind: "tv", ID: 229192, Title: "沧元图", OriginalLanguage: "zh", GenreIDs: []int{16}}
+
+	files, err := s.placeReceived(ctx, cfg, job, details)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].Entry.Name != "沧元图.2023.S01E03.2160p.60fps.mp4" {
+		t.Fatalf("expected only E03 placed, got %+v", files)
+	}
+	if got := filepath.ToSlash(files[0].Relative); got != "电视剧/国漫/沧元图 (2023) {tmdbid=229192}/Season 01/沧元图.2023.S01E03.2160p.60fps.mp4" {
+		t.Fatalf("unexpected merged path: %s", got)
+	}
+	// Verify no [v-...] folder created under 国漫 and Inbox still has all 3 original files.
+	for _, e := range pan.children["guoman"] {
+		if strings.Contains(e.Name, "[v-") {
+			t.Fatalf("unexpected [v-] wrapper created: %s", e.Name)
+		}
+	}
+	if len(pan.children["src-s01"]) != 3 {
+		t.Fatalf("inbox files modified: %+v", pan.children["src-s01"])
+	}
+	if len(pan.children["season-01"]) != 3 {
+		t.Fatalf("expected 3 files in library Season 01 (E01, E02, E03), got %+v", pan.children["season-01"])
+	}
+	// Idempotent retry must not copy again.
+	files2, err := s.placeReceived(ctx, cfg, job, details)
+	if err != nil || len(files2) != 1 || pan.copies != 1 {
+		t.Fatalf("retry recopied: copies=%d files=%+v err=%v", pan.copies, files2, err)
+	}
+}
+
+func TestTVFollowUpAllAlreadyInLibrarySkipsCopyAndAllowsInboxCleanup(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vault, err := secure.LoadOrCreate(filepath.Join(dir, "key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, "db")
+	st, err := store.Open(dbPath, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	o := DefaultOptions()
+	o.TVVersionPolicy = "keep"
+	o.ReceiveCleanupMode = "after_days"
+	o.ReceiveCleanupDays = 3
+	if err := st.PutSetting(ctx, "organization", o); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutMedia(ctx, store.MediaEntry{
+		ID: "m1", RemoteID: "lib-e01", Name: "Show.S01E01.mp4", SHA1: "SHA1",
+		RemotePath: "电视剧/国漫/Show {tmdbid=229192}/Season 01/Show.S01E01.mp4",
+		STRMPath:   "/strm/电视剧/国漫/Show/Season 01/Show - S01E01.strm",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutLink(ctx, store.MediaLink{
+		RemoteID: "lib-e01", OutputPath: "/strm/电视剧/国漫/Show/Season 01/Show - S01E01.strm",
+		Kind: "tv", TMDBID: 229192, Season: 1, Episode: 1, EpisodeEnd: 1,
+		VersionGroup: "tv:229192:1:1-1:", IngestedAt: time.Now().Add(-48 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pan := &copyingPan{reconcilePan: &reconcilePan{children: map[string][]pan115.Entry{
+		"inbox":     {{ID: "stage-dup", Name: "Show [接收中-jobdup]", Directory: true}},
+		"stage-dup": {{ID: "src", Name: "Show", Directory: true}},
+		"src":       {{ID: "in-e01", Name: "Show.S01E01.mp4", Size: 100, SHA1: "SHA1"}},
+		"library":   {{ID: "tv", Name: "电视剧", Directory: true}},
+		"tv":        {{ID: "guoman", Name: "国漫", Directory: true}},
+		"guoman":    {{ID: "show-dir", Name: "Show {tmdbid=229192}", Directory: true}},
+		"show-dir":  {{ID: "season-01", Name: "Season 01", Directory: true}},
+		"season-01": {{ID: "lib-e01", Name: "Show.S01E01.mp4", Size: 100, SHA1: "SHA1"}},
+	}}}
+	s := NewService(st, pan, nil, nil, DirectoryConfig{InboxCID: "inbox", LibraryCID: "library"})
+	cfg := DirectoryConfig{InboxCID: "inbox", LibraryCID: "library"}
+	job := &store.TransferJob{ID: "jobdup", Source: "wecom", Status: "completed", StageCID: "stage-dup"}
+	if err := st.CreateJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	details := &tmdb.Details{Kind: "tv", ID: 229192, Title: "Show", OriginalLanguage: "zh", GenreIDs: []int{16}}
+	files, err := s.placeReceived(ctx, cfg, job, details)
+	if err != nil || len(files) != 0 || pan.copies != 0 {
+		t.Fatalf("expected 0 copies, got files=%+v copies=%d err=%v", files, pan.copies, err)
+	}
+	// Backdate job creation and verify CleanupReceived removes the expired inbox folder.
+	if err := st.PutSetting(ctx, "directories", cfg); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-5 * 24 * time.Hour)
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.ExecContext(ctx, `UPDATE transfer_jobs SET created_at=?, status='completed' WHERE id=?`, oldTime, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.CleanupReceived(ctx)
+	if err != nil || res.Removed != 1 || len(pan.deletes) != 1 || pan.deletes[0] != "stage-dup" {
+		t.Fatalf("expected expired inbox cleaned, got res=%+v deletes=%v err=%v", res, pan.deletes, err)
+	}
+}
+
+func TestQualityComparisonPrefersHigherFPSAndHDRAndPreservesMovieMultiVersion(t *testing.T) {
+	ctx := context.Background()
+	oldTime := time.Now().Add(-24 * time.Hour)
+	now := time.Now()
+	base2160 := store.MediaLink{Quality: ParseQuality("Show.2160p.HEVC.mp4"), IngestedAt: oldTime}
+	fps60 := store.MediaLink{Quality: ParseQuality("Show.2160p.60fps.H.265.mp4"), IngestedAt: now}
+	dv := store.MediaLink{Quality: ParseQuality("Film.2160p.DV.mkv"), IngestedAt: now}
+	hdr10 := store.MediaLink{Quality: ParseQuality("Film.2160p.HDR10.mkv"), IngestedAt: oldTime}
+
+	if !preferVersion("quality", fps60, base2160) {
+		t.Fatal("60fps should upgrade non-60fps at same resolution")
+	}
+	if preferVersion("quality", store.MediaLink{Quality: base2160.Quality, IngestedAt: now.Add(time.Hour)}, fps60) {
+		t.Fatal("non-60fps must not downgrade 60fps")
+	}
+	if !preferVersion("quality", dv, hdr10) {
+		t.Fatal("DV should upgrade HDR10 at same resolution and FPS")
+	}
+	if preferVersion("quality", store.MediaLink{Quality: hdr10.Quality, IngestedAt: now.Add(time.Hour)}, dv) {
+		t.Fatal("HDR10 must not downgrade DV")
+	}
+
+	// Verify movies keep full multi-version & wash support before library placement.
+	for _, moviePolicy := range []string{"coexist", "quality"} {
+		t.Run("movie-"+moviePolicy, func(t *testing.T) {
+			st := reconcileStore(t)
+			o := DefaultOptions()
+			o.MovieVersionPolicy = moviePolicy
+			if err := st.PutSetting(ctx, "organization", o); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.PutMedia(ctx, store.MediaEntry{
+				ID: "m-old", RemoteID: "lib-m1", Name: "Matrix.1999.2160p.HDR10.mkv", SHA1: "SHA-HDR10",
+				RemotePath: "电影/欧美电影/Matrix/Matrix.1999.2160p.HDR10.mkv",
+				STRMPath:   "/strm/电影/欧美电影/Matrix/Matrix.strm",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.PutLink(ctx, store.MediaLink{
+				RemoteID: "lib-m1", OutputPath: "/strm/电影/欧美电影/Matrix/Matrix.strm",
+				Kind: "movie", TMDBID: 603, VersionGroup: "movie:603:0:0-0:",
+				Quality: ParseQuality("Matrix.1999.2160p.HDR10.mkv"), IngestedAt: oldTime,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			s := NewService(st, nil, nil, nil, DirectoryConfig{})
+			details := &tmdb.Details{Kind: "movie", ID: 603, Title: "Matrix"}
+			incoming := []sourceFile{
+				{Entry: pan115.Entry{ID: "f-dv", Name: "Matrix.1999.2160p.DV.mkv", SHA1: "SHA-DV"}, Relative: "Matrix.1999.2160p.DV.mkv"},
+				{Entry: pan115.Entry{ID: "f-60", Name: "Matrix.1999.2160p.60fps.mkv", SHA1: "SHA-60"}, Relative: "Matrix.1999.2160p.60fps.mkv"},
+				{Entry: pan115.Entry{ID: "f-dup", Name: "Matrix.1999.2160p.HDR10.mkv", SHA1: "SHA-HDR10"}, Relative: "Matrix.1999.2160p.HDR10.mkv"},
+			}
+			selected, skipped, err := s.filterReceivedForPlacement(ctx, details, incoming)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(selected) != 2 || len(skipped) != 1 || skipped[0].Entry.ID != "f-dup" {
+				t.Fatalf("movie multi-version broken for policy=%s: selected=%+v skipped=%+v", moviePolicy, selected, skipped)
+			}
+		})
 	}
 }

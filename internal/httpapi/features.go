@@ -126,6 +126,16 @@ func (s *Server) addCloudOrganizationPaths(ctx context.Context, job *store.Trans
 		return projection
 	}
 	if len(items) == 0 {
+		var savedPlacement struct {
+			AlreadyInLibrary bool `json:"already_in_library"`
+			SkippedCount     int  `json:"skipped_count"`
+		}
+		if s.Store != nil && s.Store.GetSetting(ctx, "placement:"+job.ID, &savedPlacement) == nil && savedPlacement.AlreadyInLibrary {
+			projection.SourceReason = "该分享的全部视频均已存在于 115 整理目录，本次未重复归档；接收目录原件将按清理策略自动清理"
+			projection.TargetReason = projection.SourceReason
+			projection.Retryable = false
+			return projection
+		}
 		projection.SourceReason = "任务已完成，但没有找到对应的 115 组织记录"
 		projection.TargetReason = projection.SourceReason
 		projection.Retryable = job.Status != "failed"

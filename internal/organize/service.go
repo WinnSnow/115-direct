@@ -550,6 +550,16 @@ func (s *Service) process(ctx context.Context, id string) error {
 	if err != nil {
 		return fail(err)
 	}
+	if len(entries) == 0 {
+		job.Status, job.Error, job.CleanupAt = "completed", "", nil
+		if err := s.Store.UpdateJob(ctx, job); err != nil {
+			return err
+		}
+		if job.Source == "wecom" || job.Source == "web" {
+			s.notifyOrganized(ctx, job, details, nil)
+		}
+		return nil
+	}
 	if c := s.Directories(ctx); c.PendingPath != "" {
 		ids, err := s.registerSources(ctx, c, entries, job.StageCID)
 		if err != nil {

@@ -190,14 +190,16 @@ func (s *Service) CleanupReceived(ctx context.Context) (*ReceivedCleanupResult, 
 			continue
 		}
 		var saved placement
-		if err := s.Store.GetSetting(ctx, "placement:"+job.ID, &saved); err != nil || saved.CID == "" {
+		if err := s.Store.GetSetting(ctx, "placement:"+job.ID, &saved); err != nil || (saved.CID == "" && !saved.AlreadyInLibrary) {
 			result.Skipped++
 			continue
 		}
-		copied, err := s.walk(ctx, saved.CID, "")
-		if err != nil || len(placementInventory(copied)) == 0 {
-			result.Skipped++
-			continue
+		if saved.CID != "" {
+			copied, err := s.walk(ctx, saved.CID, "")
+			if err != nil || len(placementInventory(copied)) == 0 {
+				result.Skipped++
+				continue
+			}
 		}
 		if err := s.Pan.Delete(ctx, entry.ID); err != nil {
 			return nil, err
