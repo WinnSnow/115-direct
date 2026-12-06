@@ -14,9 +14,39 @@ export interface DashboardStats {
   failed: number
 }
 
+export interface DashboardLibrarySummary {
+  active_total: number
+  movie_titles: number
+  movie_files: number
+  tv_shows: number
+  tv_episodes: number
+  other_files: number
+  unavailable: number
+}
+
+export interface DashboardWork {
+  key: string
+  kind: 'movie' | 'tv' | 'other' | string
+  tmdb_id?: number
+  title: string
+  year?: string
+  category?: string
+  output_path: string
+  title_path?: string
+  item_count: number
+  latest_season?: number
+  latest_episode?: number
+  quality?: MediaQuality
+  updated_at: string
+}
+
 export interface DashboardResponse {
   stats: DashboardStats
   cookie_ok: boolean
+  library?: DashboardLibrarySummary
+  recent_works?: DashboardWork[]
+  playback_7d?: PlaybackStatsReport | null
+  rate_limit?: PanRateLimitStatus | null
 }
 
 export interface PanAccountResponse {
@@ -404,6 +434,7 @@ export interface AuditLog {
   category: string
   level: string
   message: string
+  media_name?: string
   created_at: string
 }
 

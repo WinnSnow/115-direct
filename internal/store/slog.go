@@ -31,7 +31,12 @@ func (h *LogHandler) Handle(ctx context.Context, r slog.Record) error {
 	} else if r.Level < slog.LevelInfo {
 		level = "debug"
 	}
-	h.Store.Log(ctx, "runtime", level, b.String())
+	// Keep routine per-request gateway telemetry in container stderr logs
+	// without flooding SQLite audit_events and evicting operational history.
+	skipAudit := level == "info" && (r.Message == "gateway request" || r.Message == "media delivery")
+	if !skipAudit {
+		h.Store.Log(ctx, "runtime", level, b.String())
+	}
 	if h.Next != nil && h.Next.Enabled(ctx, r.Level) {
 		clean := slog.NewRecord(r.Time, r.Level, Redact(b.String()), r.PC)
 		return h.Next.Handle(ctx, clean)

@@ -9,13 +9,14 @@ import {
   Stethoscope,
   Terminal,
 } from 'lucide-vue-next'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { observabilityApi, playbackApi } from '../api/endpoints'
 import type { AuditLog, PlaybackEvent, PlaybackStatsReport } from '../api/types'
 import StatusBadge from '../components/StatusBadge.vue'
 import { navigateTo, route, type ObservabilityTab } from '../router'
 import { appStore, reportError } from '../stores/app'
 import { formatDateTime } from '../utils/format'
+import { formatLogMessage, logCategoryLabel, logLevelLabel } from '../utils/logFormat'
 import { formatClientLabel, formatPlaybackDetail, playbackEventMeta } from '../utils/playback'
 import FilesView from './FilesView.vue'
 import LibraryHealthTab from './observability/LibraryHealthTab.vue'
@@ -53,12 +54,15 @@ async function loadStats() {
 const logQuery = ref(route.query.q || '')
 const logLevel = ref('')
 const logCategory = ref(route.query.category || '')
+const logHideNoise = ref(true)
+const logShowRaw = reactive<Record<number, boolean>>({})
 const logPage = ref(1)
 const logPageSize = 50
 const logs = ref<AuditLog[]>([])
 const logsTotal = ref(0)
 const logsLoading = ref(false)
 const logTotalPages = computed(() => Math.max(1, Math.ceil(logsTotal.value / logPageSize)))
+const formattedLogs = computed(() => logs.value.map(item => ({ item, view: formatLogMessage(item) })))
 
 function switchTab(tab: ObservabilityTab) {
   navigateTo('observability', tab)
@@ -83,6 +87,7 @@ async function loadLogs() {
       q: logQuery.value.trim() || undefined,
       level: logLevel.value || undefined,
       category: logCategory.value || undefined,
+      hide_noise: logHideNoise.value && logCategory.value !== 'runtime',
       limit: logPageSize,
       offset: (logPage.value - 1) * logPageSize,
     })
@@ -100,6 +105,7 @@ function exportLogsCSV() {
     q: logQuery.value.trim() || undefined,
     level: logLevel.value || undefined,
     category: logCategory.value || undefined,
+    hide_noise: logHideNoise.value && logCategory.value !== 'runtime',
   })
   window.open(url, '_blank', 'noopener')
 }
@@ -343,29 +349,31 @@ onMounted(loadActive)
           </label>
           <select v-model="logLevel" class="select" @change="logPage = 1; loadLogs()">
             <option value="">全部级别</option>
-            <option value="error">Error</option>
-            <option value="warning">Warning</option>
-            <option value="info">Info</option>
-            <option value="debug">Debug</option>
+            <option value="error">错误</option>
+            <option value="warning">警告</option>
+            <option value="info">正常</option>
+            <option value="debug">调试</option>
           </select>
           <select v-model="logCategory" class="select" @change="logPage = 1; loadLogs()">
             <option value="">全部分类</option>
-            <option value="transfer">transfer</option>
-            <option value="subscription">subscription</option>
-            <option value="scheduler">scheduler</option>
-            <option value="receive">receive</option>
-            <option value="organize">organize</option>
-            <option value="recognition">recognition</option>
-            <option value="playback">playback</option>
-            <option value="sync">sync</option>
-            <option value="upload">upload</option>
-            <option value="file">file</option>
-            <option value="jellyfin">jellyfin</option>
-            <option value="wecom">wecom</option>
-            <option value="cms">cms</option>
-            <option value="auth">auth</option>
-            <option value="settings">settings</option>
-            <option value="runtime">runtime</option>
+            <option value="transfer">转存</option>
+            <option value="subscription">追更订阅</option>
+            <option value="scheduler">定时调度</option>
+            <option value="receive">接收</option>
+            <option value="organize">整理</option>
+            <option value="library">归档</option>
+            <option value="recognition">识别</option>
+            <option value="scrape">刮削</option>
+            <option value="playback">播放</option>
+            <option value="sync">同步</option>
+            <option value="upload">上传</option>
+            <option value="file">文件</option>
+            <option value="jellyfin">Jellyfin</option>
+            <option value="wecom">企业微信</option>
+            <option value="cms">CMS 兼容</option>
+            <option value="auth">登录鉴权</option>
+            <option value="settings">系统设置</option>
+            <option value="runtime">底层系统</option>
           </select>
           <div class="page-actions">
             <button type="button" class="btn btn-primary btn-sm" :disabled="logsLoading" @click="logPage = 1; loadLogs()">
@@ -378,6 +386,10 @@ onMounted(loadActive)
               <Terminal :size="13" /> 实时窗
             </button>
           </div>
+          <label class="log-noise-toggle">
+            <input v-model="logHideNoise" type="checkbox" :disabled="logCategory === 'runtime'" @change="logPage = 1; loadLogs()" />
+            <span>隐藏底层网关心跳请求（仅看关键业务与报错）</span>
+          </label>
         </div>
       </section>
 
@@ -387,20 +399,34 @@ onMounted(loadActive)
             <tr>
               <th style="width: 155px">时间</th>
               <th style="width: 82px">级别</th>
-              <th style="width: 110px">分类</th>
+              <th style="width: 96px">分类</th>
               <th>消息内容</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="item in logs" :key="item.id">
+            <tr v-for="{ item, view } in formattedLogs" :key="item.id">
               <td class="mono num">{{ formatDateTime(item.created_at) }}</td>
-              <td><StatusBadge :status="item.level || 'info'" :label="(item.level || 'info').toUpperCase()" /></td>
-              <td><span class="chip">{{ item.category }}</span></td>
-              <td style="overflow-wrap: anywhere">{{ item.message }}</td>
+              <td><StatusBadge :status="item.level || 'info'" :label="logLevelLabel(item.level)" /></td>
+              <td><span class="chip">{{ logCategoryLabel(item.category) }}</span></td>
+              <td style="overflow-wrap: anywhere">
+                <div class="log-msg-cell">
+                  <span>{{ view.summary }}</span>
+                  <button
+                    v-if="view.translated"
+                    type="button"
+                    class="log-raw-btn"
+                    @click="logShowRaw[item.id] = !logShowRaw[item.id]"
+                  >
+                    {{ logShowRaw[item.id] ? '收起原文' : '原文' }}
+                  </button>
+                </div>
+                <div v-if="view.detail" class="field-help">{{ view.detail }}</div>
+                <pre v-if="logShowRaw[item.id]" class="log-raw-pre mono">{{ view.raw }}</pre>
+              </td>
             </tr>
           </tbody>
         </table>
-        <div v-if="!logs.length && !logsLoading" class="empty-state"><strong>暂无符合条件的日志</strong></div>
+        <div v-if="!formattedLogs.length && !logsLoading" class="empty-state"><strong>暂无符合条件的日志</strong></div>
       </div>
 
       <div v-if="logsTotal > logPageSize" class="pagination">
@@ -459,6 +485,52 @@ onMounted(loadActive)
   grid-template-columns: minmax(220px, 1.5fr) 130px 150px auto;
   gap: 10px;
   align-items: center;
+}
+
+.log-noise-toggle {
+  grid-column: 1 / -1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.log-msg-cell {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.log-raw-btn {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.log-raw-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.log-raw-pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-inset);
+  border: 1px dashed var(--border-subtle);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 960px) {

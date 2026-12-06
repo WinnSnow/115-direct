@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -160,10 +161,50 @@ func (s *Server) readSTRM(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"path": filepath.ToSlash(clean), "content": strings.TrimSpace(string(content)), "size": info.Size(), "modified": info.ModTime()})
 }
 
+var logMediaIDRE = regexp.MustCompile(`(?:\bmedia=|/direct/)([A-Za-z0-9_-]{8,64})`)
+
+type logItemResponse struct {
+	store.AuditEvent
+	MediaName string `json:"media_name,omitempty"`
+}
+
+func (s *Server) resolveLogMediaName(ctx context.Context, message string, cache map[string]string) string {
+	m := logMediaIDRE.FindStringSubmatch(message)
+	if len(m) != 2 {
+		return ""
+	}
+	id := m[1]
+	if name, ok := cache[id]; ok {
+		return name
+	}
+	name := ""
+	if s.Store != nil {
+		if entry, err := s.Store.GetMedia(ctx, id); err == nil && entry != nil {
+			if base := strings.TrimSpace(filepath.Base(entry.STRMPath)); base != "" && base != "." && base != "/" {
+				name = strings.TrimSuffix(base, filepath.Ext(base))
+			}
+			if name == "" && strings.TrimSpace(entry.Name) != "" {
+				name = strings.TrimSuffix(strings.TrimSpace(entry.Name), filepath.Ext(strings.TrimSpace(entry.Name)))
+			}
+		}
+	}
+	cache[id] = name
+	return name
+}
+
 func (s *Server) listLogs(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-	filter := store.LogFilter{Category: strings.TrimSpace(r.URL.Query().Get("category")), Level: r.URL.Query().Get("level"), Search: r.URL.Query().Get("q"), Limit: limit, Offset: offset}
+	hideNoiseRaw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("hide_noise")))
+	hideNoise := hideNoiseRaw == "1" || hideNoiseRaw == "true"
+	filter := store.LogFilter{
+		Category:  strings.TrimSpace(r.URL.Query().Get("category")),
+		Level:     r.URL.Query().Get("level"),
+		Search:    r.URL.Query().Get("q"),
+		HideNoise: hideNoise,
+		Limit:     limit,
+		Offset:    offset,
+	}
 	if r.URL.Query().Get("export") == "csv" {
 		events, _, err := s.Store.ExportLogs(r.Context(), filter)
 		if err != nil {
@@ -189,7 +230,15 @@ func (s *Server) listLogs(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": events, "total": total, "offset": offset})
+	mediaCache := map[string]string{}
+	items := make([]logItemResponse, 0, len(events))
+	for _, e := range events {
+		items = append(items, logItemResponse{
+			AuditEvent: e,
+			MediaName:  s.resolveLogMediaName(r.Context(), e.Message, mediaCache),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "offset": offset})
 }
 
 func (s *Server) strmRoot(ctx context.Context) string {

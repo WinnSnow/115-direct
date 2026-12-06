@@ -42,6 +42,14 @@ func TestLogRedactionPaginationAndRetention(t *testing.T) {
 	if err != nil || total != 0 || len(items) != 0 {
 		t.Fatal("log level ignored")
 	}
+	st.Log(ctx, "runtime", "info", "gateway request request_id=abc method=POST path=/Sessions/Playing/Progress status=204")
+	st.Log(ctx, "runtime", "info", "media delivery request_id=abc media=m1 mode=cdn_redirect status=302")
+	st.Log(ctx, "runtime", "error", "Jellyfin proxy error=connection refused")
+	st.Log(ctx, "runtime", "info", "115 Direct started admin=:9527 gateway=:9096")
+	items, total, err = st.QueryLogs(ctx, LogFilter{Category: "runtime", HideNoise: true})
+	if err != nil || total != 2 || len(items) != 2 {
+		t.Fatalf("HideNoise expected 2 runtime entries (error + started), got total=%d items=%+v err=%v", total, items, err)
+	}
 }
 
 func TestRecoveredReviewReopensButIgnoredMissingDoesNot(t *testing.T) {

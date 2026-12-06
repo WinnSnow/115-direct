@@ -358,7 +358,27 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		checkErr = s.Pan.Check(r.Context())
 	}
 	cookieOK := checkErr == nil
-	writeJSON(w, http.StatusOK, map[string]any{"stats": stats, "cookie_ok": cookieOK})
+
+	library, recentWorks, libErr := s.Store.DashboardLibrary(r.Context(), 8)
+	if libErr != nil {
+		library = store.DashboardLibrarySummary{}
+		recentWorks = []store.DashboardWork{}
+	}
+	playback7d, _ := s.Store.PlaybackStats(r.Context(), 7, 20)
+
+	rateLimit := pan115.RateLimitStatus{Config: pan115.DefaultRateLimitConfig()}
+	if dp, ok := s.Pan.(*pan115.DriverProvider); ok && dp != nil {
+		rateLimit = dp.RateLimitStatus()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stats":        stats,
+		"cookie_ok":    cookieOK,
+		"library":      library,
+		"recent_works": recentWorks,
+		"playback_7d":  playback7d,
+		"rate_limit":   rateLimit,
+	})
 }
 
 func (s *Server) saveCookie(w http.ResponseWriter, r *http.Request) {

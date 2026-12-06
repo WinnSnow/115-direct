@@ -243,10 +243,10 @@ export const playbackApi = {
 }
 
 export const observabilityApi = {
-  logs: (params: { q?: string; level?: string; category?: string; limit?: number; offset?: number }) =>
-    apiRequest<{ items: AuditLog[]; total: number; offset: number }>(`/api/v1/logs${qs(params)}`),
-  logsExportURL: (params: { q?: string; level?: string; category?: string }) =>
-    `/api/v1/logs${qs({ ...params, export: 'csv', limit: 5000 })}`,
+  logs: (params: { q?: string; level?: string; category?: string; hide_noise?: boolean; limit?: number; offset?: number }) =>
+    apiRequest<{ items: AuditLog[]; total: number; offset: number }>(`/api/v1/logs${qs({ ...params, hide_noise: params.hide_noise ? '1' : undefined })}`),
+  logsExportURL: (params: { q?: string; level?: string; category?: string; hide_noise?: boolean }) =>
+    `/api/v1/logs${qs({ ...params, hide_noise: params.hide_noise ? '1' : undefined, export: 'csv', limit: 5000 })}`,
   transferRecords: (params: { q?: string; status?: string; limit?: number; offset?: number }) =>
     apiRequest<{ items: TransferJob[]; total: number }>(`/api/v1/records/transfers${qs(params)}`),
   cacheEntries: (params: { q?: string; limit?: number; offset?: number }) =>

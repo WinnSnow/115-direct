@@ -34,11 +34,12 @@ func escapeLike(value string) string {
 }
 
 type LogFilter struct {
-	Category string
-	Level    string
-	Search   string
-	Limit    int
-	Offset   int
+	Category  string
+	Level     string
+	Search    string
+	HideNoise bool
+	Limit     int
+	Offset    int
 }
 
 func (s *Store) QueryLogs(ctx context.Context, f LogFilter) ([]AuditEvent, int, error) {
@@ -76,6 +77,9 @@ func (s *Store) queryLogsWithCap(ctx context.Context, f LogFilter) ([]AuditEvent
 	if f.Search != "" {
 		where += ` AND message LIKE ? ESCAPE '\'`
 		args = append(args, "%"+escapeLike(f.Search)+"%")
+	}
+	if f.HideNoise {
+		where += ` AND NOT (category='runtime' AND level IN ('info','debug') AND (message LIKE 'gateway request %' OR message LIKE 'media delivery %'))`
 	}
 	var total int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_events`+where, args...).Scan(&total); err != nil {
