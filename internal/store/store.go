@@ -161,6 +161,36 @@ func (s *Store) migrate() error {
 			stage TEXT NOT NULL DEFAULT '', created_at DATETIME NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_playback_history_created ON playback_history(created_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS rss_subscriptions (
+			id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', query TEXT NOT NULL DEFAULT '',
+			sources TEXT NOT NULL DEFAULT '[]', custom_url TEXT NOT NULL DEFAULT '',
+			include_keywords TEXT NOT NULL DEFAULT '[]', exclude_keywords TEXT NOT NULL DEFAULT '[]',
+			groups TEXT NOT NULL DEFAULT '[]', min_resolution INTEGER NOT NULL DEFAULT 0,
+			exclude_batch BOOLEAN NOT NULL DEFAULT 1, include_regex TEXT NOT NULL DEFAULT '',
+			exclude_regex TEXT NOT NULL DEFAULT '', tmdb_kind TEXT NOT NULL DEFAULT '',
+			tmdb_id INTEGER NOT NULL DEFAULT 0, tmdb_title TEXT NOT NULL DEFAULT '',
+			source_season INTEGER NOT NULL DEFAULT 0,
+			season INTEGER NOT NULL DEFAULT 0, episode_offset INTEGER NOT NULL DEFAULT 0,
+			skip_in_library BOOLEAN NOT NULL DEFAULT 1, allow_upgrade BOOLEAN NOT NULL DEFAULT 0,
+			auto_organize BOOLEAN NOT NULL DEFAULT 1, target_cid TEXT NOT NULL DEFAULT '',
+			delivery_target TEXT NOT NULL DEFAULT '115',
+			interval_minutes INTEGER NOT NULL DEFAULT 60, enabled BOOLEAN NOT NULL DEFAULT 1,
+			last_checked_at DATETIME, last_new_count INTEGER NOT NULL DEFAULT 0,
+			last_status TEXT NOT NULL DEFAULT 'idle', last_message TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_rss_subscriptions_enabled ON rss_subscriptions(enabled, updated_at)`,
+		`CREATE TABLE IF NOT EXISTS rss_items (
+			id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL, info_hash TEXT NOT NULL,
+			title TEXT NOT NULL DEFAULT '', magnet TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
+			season INTEGER NOT NULL DEFAULT 0, episode INTEGER NOT NULL DEFAULT 0, episode_end INTEGER NOT NULL DEFAULT 0,
+			quality_label TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'skipped',
+			stage_cid TEXT NOT NULL DEFAULT '', job_id TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+			pub_date DATETIME, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_rss_items_sub_hash ON rss_items(subscription_id, info_hash)`,
+		`CREATE INDEX IF NOT EXISTS idx_rss_items_status ON rss_items(status, updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_rss_items_hash ON rss_items(info_hash)`,
 	}
 	for _, statement := range statements {
 		if _, err := s.db.Exec(statement); err != nil {
@@ -168,6 +198,9 @@ func (s *Store) migrate() error {
 		}
 	}
 	if err := s.migrateShareReceipts(); err != nil {
+		return err
+	}
+	if err := s.migrateRSSColumns(); err != nil {
 		return err
 	}
 	return s.migrateLogs()

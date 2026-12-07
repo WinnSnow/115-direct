@@ -24,6 +24,7 @@ import (
 	"github.com/local/115-direct/internal/netproxy"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/pan115"
+	"github.com/local/115-direct/internal/rsssub"
 	"github.com/local/115-direct/internal/scheduler"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/syncer"
@@ -46,6 +47,7 @@ type Server struct {
 	Auth              *Auth
 	Sync              *syncer.Service
 	Upload            *uploader.Service
+	RSS               *rsssub.Service
 	Scheduler         *scheduler.Scheduler
 	Backup            *backup.Manager
 	CMS               *jellyfin.CMSRuntime
@@ -83,6 +85,8 @@ func (s *Server) Handler() http.Handler {
 	})
 	r.Get("/callbacks/wecom", s.WeCom.ServeHTTP)
 	r.Post("/callbacks/wecom", s.WeCom.ServeHTTP)
+	r.Get("/callbacks/wecom/{appID}", s.wecomAppCallback)
+	r.Post("/callbacks/wecom/{appID}", s.wecomAppCallback)
 	r.Post("/api/v1/ingest/webhook", s.ingestWebhook)
 	r.Post("/api/v1/session/login", s.login)
 	r.Get("/api/v1/session", s.session)
@@ -111,6 +115,7 @@ func (s *Server) Handler() http.Handler {
 		api.Get("/api/v1/deletion-reviews", s.deletionReviews)
 		api.Post("/api/v1/deletion-reviews/{id}", s.resolveReview)
 		api.Get("/api/v1/executions", s.executions)
+		api.Post("/api/v1/executions/clear", s.clearExecutions)
 		api.Post("/api/v1/executions/{id}/retry", s.retryExecution)
 		api.Delete("/api/v1/executions/{id}", s.deleteExecution)
 		api.Post("/api/v1/files/preview", s.filePreview)
@@ -167,6 +172,33 @@ func (s *Server) Handler() http.Handler {
 		api.Delete("/api/v1/subscriptions/{id}", s.deleteSubscription)
 		api.Post("/api/v1/subscriptions/{id}/check", s.checkSubscription)
 		api.Post("/api/v1/subscriptions/check-all", s.checkAllSubscriptions)
+		api.Get("/api/v1/rss/sources", s.listRSSSources)
+		api.Get("/api/v1/rss/discover", s.discoverRSSMedia)
+		api.Get("/api/v1/rss/discover/detail", s.discoverRSSMediaDetail)
+		api.Get("/api/v1/rss/discover/poster", s.discoverDoubanPoster)
+		api.Get("/api/v1/rss/config", s.getRSSConfig)
+		api.Put("/api/v1/rss/config", s.saveRSSConfig)
+		api.Post("/api/v1/rss/pansou/check", s.checkPanSou)
+		api.Post("/api/v1/rss/cms/check", s.checkCMSPush)
+		api.Post("/api/v1/rss/cms/push", s.pushToCMS)
+		api.Get("/api/v1/wecom/apps", s.listWecomApps)
+		api.Post("/api/v1/wecom/push", s.pushWecomMessage)
+		api.Post("/api/v1/rss/search", s.searchRSS)
+		api.Post("/api/v1/rss/check-shares", s.checkRSSShares)
+		api.Post("/api/v1/rss/offline", s.submitRSSOffline)
+		api.Get("/api/v1/rss/subscriptions", s.listRSSSubscriptions)
+		api.Post("/api/v1/rss/subscriptions", s.createRSSSubscription)
+		api.Put("/api/v1/rss/subscriptions/{id}", s.updateRSSSubscription)
+		api.Delete("/api/v1/rss/subscriptions/{id}", s.deleteRSSSubscription)
+		api.Post("/api/v1/rss/subscriptions/{id}/check", s.checkRSSSubscription)
+		api.Post("/api/v1/rss/subscriptions/{id}/backfill", s.backfillRSSSubscription)
+		api.Post("/api/v1/rss/subscriptions/{id}/share", s.shareRSSSubscription)
+		api.Post("/api/v1/rss/subscriptions/check-all", s.checkAllRSSSubscriptions)
+		api.Get("/api/v1/rss/subscriptions/{id}/items", s.listRSSSubscriptionItems)
+		api.Delete("/api/v1/rss/subscriptions/{id}/items/failed", s.clearFailedRSSSubscriptionItems)
+		api.Post("/api/v1/rss/items/sync-offline", s.syncRSSOffline)
+		api.Post("/api/v1/115/share/create", s.createPan115Share)
+		api.Post("/api/v1/115/share/agree-protocol", s.acceptPan115ShareProtocol)
 		api.Get("/api/v1/scheduler/jobs", s.listScheduledJobs)
 		api.Post("/api/v1/scheduler/jobs/{id}/run", s.runScheduledJob)
 		api.Get("/api/v1/offline/tasks", s.listOfflineTasks)
@@ -372,7 +404,7 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 	if failedItems, fErr := s.Store.FailedExecutions(r.Context(), 20); fErr == nil {
 		failedExecs = make([]executionView, 0, len(failedItems))
 		for _, item := range failedItems {
-			failedExecs = append(failedExecs, buildExecutionView(item))
+			failedExecs = append(failedExecs, s.buildExecutionView(r.Context(), item))
 		}
 	}
 
@@ -612,6 +644,9 @@ func (s *Server) getSetting(w http.ResponseWriter, r *http.Request) {
 			value[secret] = "********"
 		}
 	}
+	if key == "wecom" {
+		maskExtraWeComApps(value)
+	}
 	writeJSON(w, http.StatusOK, value)
 }
 func (s *Server) putSetting(w http.ResponseWriter, r *http.Request) {
@@ -771,6 +806,24 @@ func (s *Server) putSetting(w http.ResponseWriter, r *http.Request) {
 	if key == "wecom" && s.WeCom != nil {
 		s.WeCom.InvalidateToken()
 	}
+	if key == "wecom" && s.RSS != nil {
+		var wc wecom.Config
+		if decodeSetting(value, &wc) == nil {
+			for _, app := range wc.ExtraApps {
+				if app.EffectiveMode() == "cms_forward" {
+					ext := s.RSS.ExternalConfig(r.Context())
+					ext.CMSEnabled = app.Enabled
+					ext.CMSMode = "wecom_forward"
+					ext.CMSForwardURL = strings.TrimSpace(app.ForwardURL)
+					ext.CMSWeComCorpID = strings.TrimSpace(app.CorpID)
+					ext.CMSWeComToken = strings.TrimSpace(app.Token)
+					ext.CMSWeComAESKey = strings.TrimSpace(app.EncodingAESKey)
+					_ = s.Store.PutSetting(r.Context(), "rss_external_sources", ext)
+					break
+				}
+			}
+		}
+	}
 	if key == "proxy" {
 		netproxy.Invalidate()
 	}
@@ -806,6 +859,64 @@ func preserveSecrets(ctx context.Context, st *store.Store, key string, value map
 		if raw == "********" || raw == "" {
 			if old[field] != nil {
 				value[field] = old[field]
+			}
+		}
+	}
+	if key == "wecom" {
+		preserveExtraWeComAppSecrets(old, value)
+	}
+}
+
+func maskExtraWeComApps(value map[string]any) {
+	rawList, ok := value["extra_apps"].([]any)
+	if !ok {
+		return
+	}
+	for _, entry := range rawList {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, field := range []string{"secret", "token", "encoding_aes_key", "callback_access_token"} {
+			if s, _ := m[field].(string); s != "" {
+				m[field] = "********"
+			}
+		}
+	}
+}
+
+func preserveExtraWeComAppSecrets(old, value map[string]any) {
+	newList, ok := value["extra_apps"].([]any)
+	if !ok {
+		return
+	}
+	oldByID := map[string]map[string]any{}
+	if oldList, ok := old["extra_apps"].([]any); ok {
+		for _, entry := range oldList {
+			if m, ok := entry.(map[string]any); ok {
+				if id, _ := m["id"].(string); id != "" {
+					oldByID[strings.ToLower(strings.TrimSpace(id))] = m
+				}
+			}
+		}
+	}
+	for _, entry := range newList {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := m["id"].(string)
+		prev := oldByID[strings.ToLower(strings.TrimSpace(id))]
+		for _, field := range []string{"secret", "token", "encoding_aes_key", "callback_access_token"} {
+			raw, exists := m[field]
+			if exists && raw == nil {
+				m[field] = ""
+				continue
+			}
+			if raw == "********" || raw == "" {
+				if prev != nil && prev[field] != nil {
+					m[field] = prev[field]
+				}
 			}
 		}
 	}

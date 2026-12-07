@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import {
   Activity,
+  AlertCircle,
   AlertTriangle,
   ArrowDownToLine,
   Bell,
+  Check,
+  CheckCheck,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -25,9 +29,11 @@ import {
   X,
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { organizeApi } from '../api/endpoints'
+import type { ExecutionStep } from '../api/types'
 import { navigateTo, route, type RouteSection } from '../router'
-import { appStore, signOut, toggleSidebar, toggleTheme } from '../stores/app'
-import { roleLabel } from '../utils/format'
+import { appStore, canWrite, pushToast, refreshGlobalSummary, reportError, signOut, toggleSidebar, toggleTheme } from '../stores/app'
+import { formatDateTime, roleLabel } from '../utils/format'
 
 interface NavItem {
   id: RouteSection
@@ -109,17 +115,73 @@ function iconFor(id: RouteSection) {
   return map[id]
 }
 
-function go(section: RouteSection, sub = '') {
+const alertsOpen = ref(false)
+const alertsLoading = ref(false)
+const alertsBusyId = ref('')
+const alertsClearingAll = ref(false)
+const alertExecutions = ref<ExecutionStep[]>([])
+
+function go(section: RouteSection, sub = '', query?: Record<string, string>) {
   mobileDrawerOpen.value = false
   userMenuOpen.value = false
-  navigateTo(section, sub)
+  alertsOpen.value = false
+  navigateTo(section, sub, query)
 }
 
-function openAlerts() {
-  if (appStore.badges.failedExecutions > 0 || appStore.badges.pendingReviews > 0 || appStore.badges.waitingMatch > 0) {
-    go('library', 'attention')
-  } else {
-    go('library', 'records')
+async function loadAlertItems() {
+  alertsLoading.value = true
+  try {
+    const res = await organizeApi.executions(true)
+    alertExecutions.value = res.items || []
+    appStore.badges.failedExecutions = alertExecutions.value.length
+  } catch {
+    alertExecutions.value = appStore.dashboard?.failed_executions || []
+  } finally {
+    alertsLoading.value = false
+  }
+}
+
+function toggleAlertsMenu() {
+  userMenuOpen.value = false
+  alertsOpen.value = !alertsOpen.value
+  if (alertsOpen.value) {
+    alertExecutions.value = appStore.dashboard?.failed_executions || alertExecutions.value
+    void loadAlertItems()
+  }
+}
+
+function inspectAlertStep(step: ExecutionStep) {
+  go('library', 'attention', { exec: step.id })
+}
+
+async function markAlertRead(step: ExecutionStep) {
+  alertsBusyId.value = step.id
+  try {
+    await organizeApi.deleteExecution(step.id)
+    alertExecutions.value = alertExecutions.value.filter(i => i.id !== step.id)
+    appStore.badges.failedExecutions = alertExecutions.value.length
+    void refreshGlobalSummary()
+    pushToast('已标为已读并清理', 'ok', 2200)
+  } catch (err) {
+    reportError(err, '清理通知失败')
+  } finally {
+    alertsBusyId.value = ''
+  }
+}
+
+async function clearAllAlertSteps() {
+  if (!alertExecutions.value.length) return
+  alertsClearingAll.value = true
+  try {
+    const res = await organizeApi.clearExecutions()
+    alertExecutions.value = []
+    appStore.badges.failedExecutions = 0
+    void refreshGlobalSummary()
+    pushToast(`已一键已读清理 ${res.cleared} 条异常通知`, 'ok')
+  } catch (err) {
+    reportError(err, '批量清理通知失败')
+  } finally {
+    alertsClearingAll.value = false
   }
 }
 
@@ -129,6 +191,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
     appStore.commandOpen = !appStore.commandOpen
   } else if (e.key === 'Escape') {
     userMenuOpen.value = false
+    alertsOpen.value = false
     if (appStore.commandOpen) appStore.commandOpen = false
     else if (appStore.liveLogOpen) appStore.liveLogOpen = false
     else if (mobileDrawerOpen.value) mobileDrawerOpen.value = false
@@ -137,6 +200,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
 
 function closeMenus() {
   userMenuOpen.value = false
+  alertsOpen.value = false
 }
 
 onMounted(() => {
@@ -294,16 +358,118 @@ onBeforeUnmount(() => {
             <span class="pill-text">{{ appStore.sync.running ? '同步中' : '同步空闲' }}</span>
           </button>
 
-          <button
-            type="button"
-            class="circle-icon-btn"
-            title="查看待处理与失败项"
-            aria-label="查看待处理与失败项"
-            @click="openAlerts"
-          >
-            <Bell :size="16" />
-            <span v-if="totalAlerts > 0" class="bell-count num">{{ totalAlerts }}</span>
-          </button>
+          <div class="bell-menu-wrap" @click.stop>
+            <button
+              type="button"
+              class="circle-icon-btn"
+              title="消息通知与异常待办"
+              aria-label="消息通知与异常待办"
+              aria-haspopup="menu"
+              :aria-expanded="alertsOpen"
+              @click="toggleAlertsMenu"
+            >
+              <Bell :size="16" />
+              <span v-if="totalAlerts > 0" class="bell-count num">{{ totalAlerts }}</span>
+            </button>
+
+            <div v-if="alertsOpen" class="alerts-popover" role="menu">
+              <div class="alerts-pop-head">
+                <div class="alerts-pop-title">
+                  <strong>异常与通知中心</strong>
+                  <span v-if="totalAlerts > 0" class="chip danger num">{{ totalAlerts }}</span>
+                </div>
+                <div class="alerts-pop-actions">
+                  <button
+                    v-if="alertExecutions.length > 0"
+                    type="button"
+                    class="btn btn-sm"
+                    :disabled="!canWrite || alertsClearingAll"
+                    @click="clearAllAlertSteps"
+                  >
+                    <CheckCheck :size="13" />
+                    {{ alertsClearingAll ? '清理中…' : '全部已读清理' }}
+                  </button>
+                  <button type="button" class="btn btn-ghost btn-sm btn-icon" @click="alertsOpen = false">
+                    <X :size="14" />
+                  </button>
+                </div>
+              </div>
+
+              <div class="alerts-pop-body">
+                <button
+                  v-if="appStore.badges.waitingMatch > 0"
+                  type="button"
+                  class="alert-summary-row warn"
+                  @click="go('ingest', 'transfers')"
+                >
+                  <AlertTriangle :size="14" />
+                  <span><strong>{{ appStore.badges.waitingMatch }}</strong> 个任务等待确认 TMDB 匹配</span>
+                  <em>处理 →</em>
+                </button>
+                <button
+                  v-if="appStore.badges.pendingReviews > 0"
+                  type="button"
+                  class="alert-summary-row warn"
+                  @click="go('library', 'attention')"
+                >
+                  <ShieldAlert :size="14" />
+                  <span><strong>{{ appStore.badges.pendingReviews }}</strong> 条缺失文件等待安全删除审核</span>
+                  <em>审核 →</em>
+                </button>
+
+                <div v-if="alertsLoading && !alertExecutions.length" class="alerts-empty">
+                  <RefreshCw :size="15" class="spin" />
+                  <span>加载异常详情中…</span>
+                </div>
+
+                <div v-else-if="alertExecutions.length" class="alerts-list">
+                  <div
+                    v-for="step in alertExecutions"
+                    :key="step.id"
+                    class="alert-row"
+                    @click="inspectAlertStep(step)"
+                  >
+                    <AlertCircle :size="15" class="alert-row-ico" />
+                    <div class="alert-row-main">
+                      <div class="alert-row-top">
+                        <strong :title="step.title || step.item || step.id">
+                          {{ step.title || step.kind_label || step.kind }}
+                        </strong>
+                        <span class="chip">{{ step.kind_label || step.kind }}</span>
+                      </div>
+                      <div v-if="step.item" class="alert-row-obj" :title="step.item">{{ step.item }}</div>
+                      <div class="alert-row-msg">{{ step.error_summary || step.error }}</div>
+                      <div class="alert-row-foot">
+                        <span>{{ formatDateTime(step.updated_at) }}</span>
+                        <span class="alert-row-link">点击查看完整错误详情 →</span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm alert-read-btn"
+                      title="标为已读并清理此通知"
+                      :disabled="!canWrite || alertsBusyId === step.id || alertsClearingAll"
+                      @click.stop="markAlertRead(step)"
+                    >
+                      <Check :size="13" /> 已读
+                    </button>
+                  </div>
+                </div>
+
+                <div v-else-if="totalAlerts === 0" class="alerts-empty ok">
+                  <CheckCircle2 :size="18" />
+                  <strong>当前没有未处理的异常通知</strong>
+                  <span>所有转存、追更与整理链路均运行正常</span>
+                </div>
+              </div>
+
+              <div class="alerts-pop-foot">
+                <button type="button" class="btn btn-ghost btn-sm" style="width: 100%" @click="go('library', 'attention')">
+                  前往「待办与审核」查看全部记录 →
+                </button>
+              </div>
+            </div>
+          </div>
 
           <button
             type="button"
@@ -744,6 +910,192 @@ onBeforeUnmount(() => {
   font-weight: 700;
   display: grid;
   place-items: center;
+}
+
+.bell-menu-wrap {
+  position: relative;
+}
+
+.alerts-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  width: min(440px, calc(100vw - 24px));
+  max-height: min(560px, calc(100vh - 96px));
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-solid, var(--bg-surface));
+  box-shadow: 0 20px 50px rgba(8, 15, 30, 0.34);
+  z-index: 95;
+  overflow: hidden;
+}
+
+.alerts-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.alerts-pop-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+}
+
+.alerts-pop-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.alerts-pop-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.alert-summary-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  background: rgba(245, 158, 11, 0.1);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.alert-summary-row em {
+  margin-left: auto;
+  font-style: normal;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.alerts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.alert-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.alert-row:hover {
+  border-color: var(--accent);
+}
+
+.alert-row-ico {
+  color: var(--status-danger);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.alert-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.alert-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.alert-row-top strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 210px;
+}
+
+.alert-row-obj {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.alert-row-msg {
+  font-size: 12px;
+  color: var(--status-danger);
+  line-height: 1.4;
+}
+
+.alert-row-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.alert-row-link {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.alert-read-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.alerts-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 28px 14px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.alerts-empty.ok svg {
+  color: var(--status-ok);
+}
+
+.alerts-empty strong {
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.alerts-pop-foot {
+  padding: 8px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
 }
 
 .user-menu-wrap {

@@ -1,0 +1,1209 @@
+package rsssub
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/local/115-direct/internal/store"
+	"github.com/local/115-direct/internal/tmdb"
+)
+
+// TMDBDiscoverClient is an optional interface implemented by *tmdb.Client for trending/discover lists.
+type TMDBDiscoverClient interface {
+	DiscoverList(ctx context.Context, category string, page int) ([]tmdb.Candidate, error)
+}
+
+// TMDBSearchPageClient is an optional interface implemented by *tmdb.Client for paginated search.
+type TMDBSearchPageClient interface {
+	SearchPage(ctx context.Context, query string, page int) ([]tmdb.Candidate, error)
+}
+
+type DiscoverRequest struct {
+	Source string `json:"source"` // tmdb_cn_tv | tmdb_on_air | tmdb_trending_tv | tmdb_anime | tmdb_trending_movie | douban_tv | douban_movie
+	Query  string `json:"query"`
+	Kind   string `json:"kind"` // "" | tv | movie
+	Page   int    `json:"page"`
+}
+
+type DiscoverItem struct {
+	Source                string  `json:"source"` // tmdb | douban
+	Kind                  string  `json:"kind"`   // tv | movie
+	TMDBID                int64   `json:"tmdb_id,omitempty"`
+	DoubanID              string  `json:"douban_id,omitempty"`
+	Title                 string  `json:"title"`
+	OriginalTitle         string  `json:"original_title,omitempty"`
+	Year                  int     `json:"year,omitempty"`
+	Date                  string  `json:"date,omitempty"`
+	Rating                float64 `json:"rating,omitempty"`
+	DoubanRating          float64 `json:"douban_rating,omitempty"`
+	Overview              string  `json:"overview,omitempty"`
+	Subtitle              string  `json:"subtitle,omitempty"`
+	EpisodesInfo          string  `json:"episodes_info,omitempty"`
+	PosterPath            string  `json:"poster_path,omitempty"`
+	PosterURL             string  `json:"poster_url,omitempty"`
+	DoubanURL             string  `json:"douban_url,omitempty"`
+	Subscribed            bool    `json:"subscribed,omitempty"`
+	SubscriptionID        string  `json:"subscription_id,omitempty"`
+	SubscriptionLifecycle string  `json:"subscription_lifecycle,omitempty"`
+	LibraryEpisodes       int     `json:"library_episodes,omitempty"`
+	LibraryInLib          bool    `json:"library_in_lib,omitempty"`
+}
+
+type DiscoverResponse struct {
+	Source      string         `json:"source"`
+	Query       string         `json:"query,omitempty"`
+	Page        int            `json:"page"`
+	HasMore     bool           `json:"has_more"`
+	Total       int            `json:"total,omitempty"`
+	Items       []DiscoverItem `json:"items"`
+	FallbackMsg string         `json:"fallback_message,omitempty"`
+}
+
+type DiscoverDetailRequest struct {
+	Kind     string
+	TMDBID   int64
+	DoubanID string
+	Title    string
+	Year     int
+}
+
+type ExistingSubBrief struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Season    int    `json:"season"`
+	Lifecycle string `json:"lifecycle"`
+	Enabled   bool   `json:"enabled"`
+}
+
+type DiscoverDetailResponse struct {
+	Kind                  string               `json:"kind"`
+	TMDBID                int64                `json:"tmdb_id,omitempty"`
+	DoubanID              string               `json:"douban_id,omitempty"`
+	DoubanURL             string               `json:"douban_url,omitempty"`
+	DoubanRating          float64              `json:"douban_rating,omitempty"`
+	Title                 string               `json:"title"`
+	OriginalTitle         string               `json:"original_title,omitempty"`
+	Year                  int                  `json:"year,omitempty"`
+	Date                  string               `json:"date,omitempty"`
+	Rating                float64              `json:"rating,omitempty"`
+	Runtime               int                  `json:"runtime,omitempty"`
+	Genres                []string             `json:"genres,omitempty"`
+	Overview              string               `json:"overview,omitempty"`
+	PosterURL             string               `json:"poster_url,omitempty"`
+	BackdropURL           string               `json:"backdrop_url,omitempty"`
+	Status                string               `json:"status,omitempty"`
+	TMDBEnded             bool                 `json:"tmdb_ended,omitempty"`
+	InProduction          bool                 `json:"in_production,omitempty"`
+	EpisodeCount          int                  `json:"episode_count,omitempty"`
+	LastEpisode           *tmdb.EpisodeBrief   `json:"last_episode_to_air,omitempty"`
+	NextEpisode           *tmdb.EpisodeBrief   `json:"next_episode_to_air,omitempty"`
+	Seasons               []tmdb.SeasonSummary `json:"seasons,omitempty"`
+	Aka                   []string             `json:"aka,omitempty"`
+	LibraryBySeason       map[int]int          `json:"library_by_season,omitempty"`
+	LibraryTotalEpisodes  int                  `json:"library_total_episodes,omitempty"`
+	LibraryInLib          bool                 `json:"library_in_lib,omitempty"`
+	ExistingSubscriptions []ExistingSubBrief   `json:"existing_subscriptions,omitempty"`
+	SuggestedQuery        string               `json:"suggested_query"`
+	SuggestedSeason       int                  `json:"suggested_season,omitempty"`
+	TMDBResolved          bool                 `json:"tmdb_resolved"`
+}
+
+var (
+	reDoubanSubjectURL = regexp.MustCompile(`(?i)(?:(?:movie|m)\.douban\.com/(?:(?:movie|tv)/)?subject/|douban[:/])(\d{5,12})`)
+	reDoubanYear4      = regexp.MustCompile(`\b((?:19|20)\d{2})\b`)
+	reDoubanHost       = regexp.MustCompile(`^img[0-9a-z-]*\.doubanio\.com$`)
+)
+
+type doubanCacheEntry struct {
+	items     []DiscoverItem
+	total     int
+	fetchedAt time.Time
+}
+
+var (
+	doubanCacheMu sync.RWMutex
+	doubanCache   = map[string]doubanCacheEntry{}
+	doubanHTTP    = &http.Client{Timeout: 8 * time.Second}
+)
+
+type doubanSubject struct {
+	ID            string   `json:"id"`
+	Title         string   `json:"title"`
+	OriginalTitle string   `json:"original_title"`
+	Year          string   `json:"year"`
+	Type          string   `json:"type"` // tv | movie
+	EpisodesCount int      `json:"episodes_count"`
+	Rating        float64  `json:"rating"`
+	Intro         string   `json:"intro"`
+	PosterRawURL  string   `json:"poster_raw_url"`
+	Aka           []string `json:"aka"`
+	PubDate       string   `json:"pubdate"`
+	Genres        []string `json:"genres"`
+}
+
+func extractDoubanID(q string) string {
+	m := reDoubanSubjectURL.FindStringSubmatch(strings.TrimSpace(q))
+	if len(m) >= 2 {
+		return m[1]
+	}
+	return ""
+}
+
+func doubanPosterProxyURL(rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return ""
+	}
+	return "/api/v1/rss/discover/poster?url=" + url.QueryEscape(u)
+}
+
+func tmdbPosterProxyURL(path string) string {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return ""
+	}
+	return "/api/v1/tmdb/image?path=" + url.QueryEscape(p)
+}
+
+func normalizeMediaKey(title string) string {
+	s := strings.ToLower(strings.TrimSpace(title))
+	s = strings.NewReplacer(" ", "", "：", ":", "·", "", "-", "", "—", "", "《", "", "》", "", "（", "(", "）", ")").Replace(s)
+	return s
+}
+
+func (s *Service) DiscoverMedia(ctx context.Context, req DiscoverRequest) (*DiscoverResponse, error) {
+	source := strings.ToLower(strings.TrimSpace(req.Source))
+	if source == "" {
+		source = "tmdb_cn_tv"
+	}
+	query := strings.TrimSpace(req.Query)
+	kindFilter := strings.ToLower(strings.TrimSpace(req.Kind))
+	if kindFilter != "tv" && kindFilter != "movie" {
+		kindFilter = ""
+	}
+	page := req.Page
+	if page <= 0 {
+		page = 1
+	}
+
+	resp := &DiscoverResponse{Source: source, Query: query, Page: page, Items: []DiscoverItem{}}
+
+	// 1. Direct Douban URL or douban:<id> paste -> fetch Douban subject + resolve TMDB!
+	if dbID := extractDoubanID(query); dbID != "" {
+		sub, err := fetchDoubanSubject(ctx, dbID)
+		if err != nil {
+			return nil, fmt.Errorf("解析豆瓣条目失败：%w", err)
+		}
+		item := discoverItemFromDoubanSubject(sub)
+		if cand := s.resolveDoubanToTMDB(ctx, sub.Title, sub.OriginalTitle, sub.Aka, parseIntSafe(sub.Year), item.Kind); cand != nil {
+			item.TMDBID = cand.ID
+			item.Kind = cand.Kind
+			if cand.PosterPath != "" {
+				item.PosterPath = cand.PosterPath
+				item.PosterURL = tmdbPosterProxyURL(cand.PosterPath)
+			}
+			if cand.Rating > 0 {
+				item.Rating = cand.Rating
+			}
+			if item.OriginalTitle == "" {
+				item.OriginalTitle = cand.OriginalTitle
+			}
+		}
+		resp.Items = []DiscoverItem{item}
+		s.enrichDiscoverItems(ctx, resp.Items)
+		return resp, nil
+	}
+
+	// 2. Keyword search -> TMDB search (paginated) + lightweight Douban suggest blend on page 1!
+	if query != "" {
+		var tmdbItems []tmdb.Candidate
+		var tmdbErr error
+		var dbItems []DiscoverItem
+
+		var wg sync.WaitGroup
+		if s.TMDB != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				defer cancel()
+				if sp, ok := s.TMDB.(TMDBSearchPageClient); ok {
+					tmdbItems, tmdbErr = sp.SearchPage(tCtx, query, page)
+				} else if page == 1 {
+					tmdbItems, tmdbErr = s.TMDB.Search(tCtx, query)
+				}
+			}()
+		}
+		if page == 1 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				defer cancel()
+				if list, err := searchDoubanSuggest(dCtx, query); err == nil {
+					dbItems = list
+				}
+			}()
+		}
+		wg.Wait()
+
+		seenKey := map[string]int{}
+		for _, c := range tmdbItems {
+			if kindFilter != "" && c.Kind != kindFilter {
+				continue
+			}
+			it := DiscoverItem{
+				Source:        "tmdb",
+				Kind:          c.Kind,
+				TMDBID:        c.ID,
+				Title:         c.Title,
+				OriginalTitle: c.OriginalTitle,
+				Year:          c.Year,
+				Date:          c.Date,
+				Rating:        c.Rating,
+				Overview:      c.Overview,
+				PosterPath:    c.PosterPath,
+				PosterURL:     tmdbPosterProxyURL(c.PosterPath),
+			}
+			k := normalizeMediaKey(c.Title) + "|" + c.Kind
+			seenKey[k] = len(resp.Items)
+			resp.Items = append(resp.Items, it)
+		}
+
+		// Merge Douban suggestions: attach DoubanID to existing TMDB hit or append Douban-only hit (great for brand-new CN shows!)
+		for _, d := range dbItems {
+			if kindFilter != "" && d.Kind != kindFilter {
+				continue
+			}
+			k := normalizeMediaKey(d.Title) + "|" + d.Kind
+			if idx, ok := seenKey[k]; ok {
+				if resp.Items[idx].DoubanID == "" {
+					resp.Items[idx].DoubanID = d.DoubanID
+					resp.Items[idx].DoubanURL = d.DoubanURL
+				}
+				if resp.Items[idx].EpisodesInfo == "" {
+					resp.Items[idx].EpisodesInfo = d.EpisodesInfo
+				}
+				continue
+			}
+			// Also check opposite kind match by title+year before appending duplicate
+			altKind := "movie"
+			if d.Kind == "movie" {
+				altKind = "tv"
+			}
+			if idx, ok := seenKey[normalizeMediaKey(d.Title)+"|"+altKind]; ok && (d.Year == 0 || resp.Items[idx].Year == d.Year) {
+				if resp.Items[idx].DoubanID == "" {
+					resp.Items[idx].DoubanID = d.DoubanID
+					resp.Items[idx].DoubanURL = d.DoubanURL
+				}
+				continue
+			}
+			seenKey[k] = len(resp.Items)
+			resp.Items = append(resp.Items, d)
+		}
+
+		if len(resp.Items) == 0 && tmdbErr != nil {
+			return nil, fmt.Errorf("搜索 TMDB 失败：%w", tmdbErr)
+		}
+		resp.HasMore = len(tmdbItems) >= 18 && page < 5
+		s.enrichDiscoverItems(ctx, resp.Items)
+		return resp, nil
+	}
+
+	// 3. Discovery Wall (no query) - exact 24-item pages (divisible by 2,3,4,6,8 -> zero trailing empty grid slots!)
+	const pageSize = 24
+	switch source {
+	case "douban_tv", "douban_tv_hot", "douban_movie", "douban_movie_top":
+		collection := "tv_domestic"
+		fallbackCat := "cn_tv"
+		switch source {
+		case "douban_tv_hot":
+			collection = "tv_hot"
+			fallbackCat = "trending_tv"
+		case "douban_movie":
+			collection = "movie_showing"
+			fallbackCat = "now_playing"
+		case "douban_movie_top":
+			collection = "movie_hot_gaia"
+			fallbackCat = "trending_movie"
+		}
+		start := (page - 1) * pageSize
+		items, total, err := fetchDoubanCollection(ctx, collection, start, pageSize)
+		if err != nil || (len(items) == 0 && page == 1) {
+			// Graceful fallback to TMDB so the discovery wall never breaks!
+			resp.FallbackMsg = "豆瓣榜单暂时受限，已自动回退到 TMDB 热播榜"
+			cands, hasMore, tErr := s.fetchTMDBDiscoverBatch(ctx, fallbackCat, page, pageSize)
+			if tErr == nil {
+				for _, c := range cands {
+					resp.Items = append(resp.Items, discoverItemFromTMDBCandidate(c))
+				}
+				resp.HasMore = hasMore
+			} else if err != nil {
+				return nil, fmt.Errorf("加载豆瓣榜单失败：%w", err)
+			}
+		} else {
+			resp.Items = items
+			resp.Total = total
+			resp.HasMore = len(items) > 0 && (total == 0 || start+len(items) < total) && page < 10
+		}
+	default:
+		cat := strings.TrimPrefix(source, "tmdb_")
+		switch cat {
+		case "cn_tv", "on_the_air", "trending_tv", "us_tv", "jpkr_tv", "anime", "trending_movie", "now_playing":
+		default:
+			cat = "cn_tv"
+		}
+		cands, hasMore, err := s.fetchTMDBDiscoverBatch(ctx, cat, page, pageSize)
+		if err != nil {
+			return nil, fmt.Errorf("加载 TMDB 发现榜单失败：%w", err)
+		}
+		for _, c := range cands {
+			if kindFilter != "" && c.Kind != kindFilter {
+				continue
+			}
+			resp.Items = append(resp.Items, discoverItemFromTMDBCandidate(c))
+		}
+		resp.HasMore = hasMore
+	}
+
+	s.enrichDiscoverItems(ctx, resp.Items)
+	return resp, nil
+}
+
+// fetchTMDBDiscoverBatch stitches TMDB's 20-item pages into exact 24-item UI pages so every grid
+// row (2/3/4/6/8 columns) fills completely with zero empty trailing slots.
+func (s *Service) fetchTMDBDiscoverBatch(ctx context.Context, category string, uiPage, pageSize int) ([]tmdb.Candidate, bool, error) {
+	if uiPage <= 0 {
+		uiPage = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 24
+	}
+	startIdx := (uiPage - 1) * pageSize
+	endIdx := uiPage * pageSize
+	firstPage := startIdx/20 + 1
+	lastPage := (endIdx-1)/20 + 1
+
+	// Fetch required TMDB pages in parallel (at most 2 pages; cached 30m in tmdb.Client)
+	pageResults := make([][]tmdb.Candidate, lastPage-firstPage+1)
+	pageErrs := make([]error, lastPage-firstPage+1)
+	var wg sync.WaitGroup
+	for p := firstPage; p <= lastPage; p++ {
+		wg.Add(1)
+		go func(tp, slot int) {
+			defer wg.Done()
+			pageResults[slot], pageErrs[slot] = s.fetchTMDBDiscover(ctx, category, tp)
+		}(p, p-firstPage)
+	}
+	wg.Wait()
+
+	if pageErrs[0] != nil {
+		return nil, false, pageErrs[0]
+	}
+
+	combined := make([]tmdb.Candidate, 0, len(pageResults)*20)
+	fullPages := true
+	for i, list := range pageResults {
+		if pageErrs[i] != nil {
+			fullPages = false
+			break
+		}
+		combined = append(combined, list...)
+		if len(list) < 20 {
+			fullPages = false
+		}
+	}
+	baseOffset := (firstPage - 1) * 20
+	relStart := startIdx - baseOffset
+	if relStart < 0 {
+		relStart = 0
+	}
+	if relStart >= len(combined) {
+		return []tmdb.Candidate{}, false, nil
+	}
+	relEnd := relStart + pageSize
+	if relEnd > len(combined) {
+		relEnd = len(combined)
+	}
+	slice := combined[relStart:relEnd]
+	// Deduplicate within page
+	out := make([]tmdb.Candidate, 0, len(slice))
+	seen := map[string]bool{}
+	for _, c := range slice {
+		k := fmt.Sprintf("%s:%d", c.Kind, c.ID)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, c)
+	}
+	hasMore := fullPages && uiPage < 10 && len(combined) >= relEnd
+	return out, hasMore, nil
+}
+
+func discoverItemFromTMDBCandidate(c tmdb.Candidate) DiscoverItem {
+	return DiscoverItem{
+		Source:        "tmdb",
+		Kind:          c.Kind,
+		TMDBID:        c.ID,
+		Title:         c.Title,
+		OriginalTitle: c.OriginalTitle,
+		Year:          c.Year,
+		Date:          c.Date,
+		Rating:        c.Rating,
+		Overview:      c.Overview,
+		PosterPath:    c.PosterPath,
+		PosterURL:     tmdbPosterProxyURL(c.PosterPath),
+	}
+}
+
+func discoverItemFromDoubanSubject(sub *doubanSubject) DiscoverItem {
+	kind := sub.Type
+	if kind != "tv" && kind != "movie" {
+		if sub.EpisodesCount > 0 {
+			kind = "tv"
+		} else {
+			kind = "movie"
+		}
+	}
+	epInfo := ""
+	if sub.EpisodesCount > 0 {
+		epInfo = fmt.Sprintf("共 %d 集", sub.EpisodesCount)
+	}
+	return DiscoverItem{
+		Source:        "douban",
+		Kind:          kind,
+		DoubanID:      sub.ID,
+		DoubanURL:     "https://movie.douban.com/subject/" + sub.ID + "/",
+		Title:         sub.Title,
+		OriginalTitle: sub.OriginalTitle,
+		Year:          parseIntSafe(sub.Year),
+		Date:          sub.PubDate,
+		DoubanRating:  sub.Rating,
+		Overview:      sub.Intro,
+		EpisodesInfo:  epInfo,
+		PosterURL:     doubanPosterProxyURL(sub.PosterRawURL),
+	}
+}
+
+func (s *Service) fetchTMDBDiscover(ctx context.Context, category string, page int) ([]tmdb.Candidate, error) {
+	if s.TMDB == nil {
+		return nil, fmt.Errorf("未配置 TMDB API")
+	}
+	dc, ok := s.TMDB.(TMDBDiscoverClient)
+	if !ok {
+		return nil, fmt.Errorf("当前 TMDB 客户端不支持发现榜单")
+	}
+	return dc.DiscoverList(ctx, category, page)
+}
+
+func (s *Service) enrichDiscoverItems(ctx context.Context, items []DiscoverItem) {
+	if s == nil || s.Store == nil || len(items) == 0 {
+		return
+	}
+	subs, _ := s.Store.ListRSSSubscriptions(ctx)
+	links, _ := s.Store.ListLinks(ctx)
+
+	type subInfo struct {
+		id        string
+		lifecycle string
+	}
+	subByTMDB := map[string]subInfo{}
+	subByTitle := map[string]subInfo{}
+	for _, sub := range subs {
+		lc := "subscribing"
+		if sub.LastStatus == "completed" {
+			lc = "completed"
+		} else if sub.LastStatus == "error" || !sub.Enabled {
+			lc = "incomplete"
+		}
+		info := subInfo{id: sub.ID, lifecycle: lc}
+		if sub.TMDBID > 0 && sub.TMDBKind != "" {
+			k := fmt.Sprintf("%s:%d", sub.TMDBKind, sub.TMDBID)
+			if _, exists := subByTMDB[k]; !exists || lc != "completed" {
+				subByTMDB[k] = info
+			}
+		}
+		for _, candidateName := range []string{sub.TMDBTitle, sub.Query, sub.Name} {
+			nk := normalizeMediaKey(candidateName)
+			if nk != "" {
+				if _, exists := subByTitle[nk]; !exists || lc != "completed" {
+					subByTitle[nk] = info
+				}
+			}
+		}
+	}
+
+	libEpsByTMDB := map[string]map[string]bool{}
+	libMovieByTMDB := map[int64]bool{}
+	for _, l := range links {
+		if l.Deleted != "" || l.Unavailable || l.Suppressed != "" || l.TMDBID <= 0 {
+			continue
+		}
+		if l.Kind == "movie" {
+			libMovieByTMDB[l.TMDBID] = true
+			continue
+		}
+		if l.Kind == "tv" && l.Season > 0 && l.Episode > 0 {
+			k := fmt.Sprintf("tv:%d", l.TMDBID)
+			if libEpsByTMDB[k] == nil {
+				libEpsByTMDB[k] = map[string]bool{}
+			}
+			end := l.EpisodeEnd
+			if end < l.Episode || end-l.Episode > 50 {
+				end = l.Episode
+			}
+			for ep := l.Episode; ep <= end; ep++ {
+				libEpsByTMDB[k][fmt.Sprintf("%d:%d", l.Season, ep)] = true
+			}
+		}
+	}
+
+	for i := range items {
+		it := &items[i]
+		if it.TMDBID > 0 {
+			k := fmt.Sprintf("%s:%d", it.Kind, it.TMDBID)
+			if si, ok := subByTMDB[k]; ok {
+				it.Subscribed = true
+				it.SubscriptionID = si.id
+				it.SubscriptionLifecycle = si.lifecycle
+			}
+			if it.Kind == "movie" {
+				if libMovieByTMDB[it.TMDBID] {
+					it.LibraryInLib = true
+					it.LibraryEpisodes = 1
+				}
+			} else if eps := libEpsByTMDB[k]; len(eps) > 0 {
+				it.LibraryInLib = true
+				it.LibraryEpisodes = len(eps)
+			}
+		} else if nk := normalizeMediaKey(it.Title); nk != "" {
+			if si, ok := subByTitle[nk]; ok {
+				it.Subscribed = true
+				it.SubscriptionID = si.id
+				it.SubscriptionLifecycle = si.lifecycle
+			}
+		}
+	}
+}
+
+func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailRequest) (*DiscoverDetailResponse, error) {
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	if kind != "tv" && kind != "movie" {
+		kind = ""
+	}
+	tmdbID := req.TMDBID
+	doubanID := strings.TrimSpace(req.DoubanID)
+
+	var dbSub *doubanSubject
+	if doubanID != "" {
+		if sub, err := fetchDoubanSubject(ctx, doubanID); err == nil && sub != nil {
+			dbSub = sub
+			if kind == "" && (sub.Type == "tv" || sub.Type == "movie") {
+				kind = sub.Type
+			}
+		}
+	}
+
+	// Resolve Douban item -> authoritative TMDB ID
+	if tmdbID <= 0 && s.TMDB != nil {
+		title := strings.TrimSpace(req.Title)
+		orig := ""
+		var aka []string
+		year := req.Year
+		if dbSub != nil {
+			if dbSub.Title != "" {
+				title = dbSub.Title
+			}
+			orig = dbSub.OriginalTitle
+			aka = dbSub.Aka
+			if y := parseIntSafe(dbSub.Year); y > 0 {
+				year = y
+			}
+		}
+		if title != "" {
+			if cand := s.resolveDoubanToTMDB(ctx, title, orig, aka, year, kind); cand != nil {
+				tmdbID = cand.ID
+				kind = cand.Kind
+			}
+		}
+	}
+
+	out := &DiscoverDetailResponse{
+		Kind:            kind,
+		TMDBID:          tmdbID,
+		DoubanID:        doubanID,
+		LibraryBySeason: map[int]int{},
+	}
+	if doubanID != "" {
+		out.DoubanURL = "https://movie.douban.com/subject/" + doubanID + "/"
+	}
+	if dbSub != nil {
+		out.Title = dbSub.Title
+		out.OriginalTitle = dbSub.OriginalTitle
+		out.Year = parseIntSafe(dbSub.Year)
+		out.Date = dbSub.PubDate
+		out.DoubanRating = dbSub.Rating
+		out.Overview = dbSub.Intro
+		out.Aka = dbSub.Aka
+		out.Genres = dbSub.Genres
+		out.EpisodeCount = dbSub.EpisodesCount
+		out.PosterURL = doubanPosterProxyURL(dbSub.PosterRawURL)
+	}
+
+	// Fetch authoritative TMDB details if resolved
+	if tmdbID > 0 && (kind == "tv" || kind == "movie") && s.TMDB != nil {
+		if det, err := s.TMDB.Details(ctx, kind, tmdbID); err == nil && det != nil {
+			out.TMDBResolved = true
+			out.Kind = det.Kind
+			out.TMDBID = det.ID
+			out.Title = det.Title
+			if det.OriginalTitle != "" {
+				out.OriginalTitle = det.OriginalTitle
+			}
+			if det.Year > 0 {
+				out.Year = det.Year
+			}
+			if det.Date != "" {
+				out.Date = det.Date
+			}
+			out.Rating = det.Rating
+			out.Runtime = det.Runtime
+			if len(det.Genres) > 0 {
+				out.Genres = det.Genres
+			}
+			if strings.TrimSpace(det.Overview) != "" {
+				out.Overview = det.Overview
+			}
+			if det.PosterPath != "" {
+				out.PosterURL = tmdbPosterProxyURL(det.PosterPath)
+			}
+			if det.BackdropPath != "" {
+				out.BackdropURL = tmdbPosterProxyURL(det.BackdropPath)
+			}
+			out.Status = det.Status
+			out.TMDBEnded = isTMDBEnded(det)
+			out.InProduction = det.InProduction
+			out.EpisodeCount = det.EpisodeCount
+			out.LastEpisode = det.LastEpisode
+			out.NextEpisode = det.NextEpisode
+
+			// Filter out Season 0 specials from primary season picker unless only Season 0 exists
+			var regular []tmdb.SeasonSummary
+			for _, sd := range det.Seasons {
+				if sd.Number > 0 {
+					regular = append(regular, sd)
+				}
+			}
+			if len(regular) > 0 {
+				out.Seasons = regular
+			} else {
+				out.Seasons = det.Seasons
+			}
+		}
+	}
+
+	if out.Title == "" {
+		out.Title = strings.TrimSpace(req.Title)
+	}
+	if out.Kind == "" {
+		out.Kind = "tv"
+	}
+	if out.Title == "" && !out.TMDBResolved {
+		return nil, fmt.Errorf("未找到对应的作品详情")
+	}
+
+	// Cross-check local library per season & existing subscriptions
+	if s.Store != nil {
+		links, _ := s.Store.ListLinks(ctx)
+		if out.TMDBID > 0 {
+			seenBySeason := map[int]map[int]bool{}
+			for _, l := range links {
+				if l.Deleted != "" || l.Unavailable || l.Suppressed != "" || l.TMDBID != out.TMDBID || l.Kind != out.Kind {
+					continue
+				}
+				if out.Kind == "movie" {
+					out.LibraryInLib = true
+					out.LibraryTotalEpisodes = 1
+					continue
+				}
+				if l.Season > 0 && l.Episode > 0 {
+					if seenBySeason[l.Season] == nil {
+						seenBySeason[l.Season] = map[int]bool{}
+					}
+					end := l.EpisodeEnd
+					if end < l.Episode || end-l.Episode > 50 {
+						end = l.Episode
+					}
+					for ep := l.Episode; ep <= end; ep++ {
+						seenBySeason[l.Season][ep] = true
+					}
+				}
+			}
+			for sNum, epSet := range seenBySeason {
+				out.LibraryBySeason[sNum] = len(epSet)
+				out.LibraryTotalEpisodes += len(epSet)
+			}
+			if out.LibraryTotalEpisodes > 0 {
+				out.LibraryInLib = true
+			}
+		}
+
+		subs, _ := s.Store.ListRSSSubscriptions(ctx)
+		titleKey := normalizeMediaKey(out.Title)
+		for _, sub := range subs {
+			matched := false
+			if out.TMDBID > 0 && sub.TMDBID == out.TMDBID && sub.TMDBKind == out.Kind {
+				matched = true
+			} else if out.TMDBID == 0 && titleKey != "" && (normalizeMediaKey(sub.Query) == titleKey || normalizeMediaKey(sub.TMDBTitle) == titleKey) {
+				matched = true
+			}
+			if !matched {
+				continue
+			}
+			lc := "subscribing"
+			if sub.LastStatus == "completed" {
+				lc = "completed"
+			} else if sub.LastStatus == "error" || !sub.Enabled {
+				lc = "incomplete"
+			}
+			out.ExistingSubscriptions = append(out.ExistingSubscriptions, ExistingSubBrief{
+				ID:        sub.ID,
+				Name:      sub.Name,
+				Season:    sub.Season,
+				Lifecycle: lc,
+				Enabled:   sub.Enabled,
+			})
+		}
+	}
+
+	// Pick best default season: latest aired / next airing season, else last regular season
+	if out.Kind == "tv" && len(out.Seasons) > 0 {
+		if out.NextEpisode != nil && out.NextEpisode.Season > 0 {
+			out.SuggestedSeason = out.NextEpisode.Season
+		} else if out.LastEpisode != nil && out.LastEpisode.Season > 0 {
+			out.SuggestedSeason = out.LastEpisode.Season
+		} else {
+			out.SuggestedSeason = out.Seasons[len(out.Seasons)-1].Number
+		}
+		// Single-season show -> 0 (match all / S01 seamlessly) or explicit 1
+		if len(out.Seasons) == 1 {
+			out.SuggestedSeason = out.Seasons[0].Number
+		}
+	}
+	out.SuggestedQuery = cleanSearchTitle(out.Title)
+	return out, nil
+}
+
+func cleanSearchTitle(title string) string {
+	t := strings.TrimSpace(title)
+	// Strip trailing "第X季" when searching multi-season shows if needed? Keep full title if short, strip redundant whitespace.
+	return strings.Join(strings.Fields(t), " ")
+}
+
+func (s *Service) resolveDoubanToTMDB(ctx context.Context, title, origTitle string, aka []string, year int, preferredKind string) *tmdb.Candidate {
+	if s == nil || s.TMDB == nil {
+		return nil
+	}
+	queries := []string{}
+	addQ := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		for _, ex := range queries {
+			if strings.EqualFold(ex, v) {
+				return
+			}
+		}
+		queries = append(queries, v)
+	}
+	addQ(title)
+	// Also strip Chinese season suffix like "某某 第二季" for TMDB show lookup
+	if idx := strings.Index(title, " 第"); idx > 0 {
+		addQ(title[:idx])
+	}
+	addQ(origTitle)
+	for _, a := range aka {
+		if len(queries) >= 4 {
+			break
+		}
+		addQ(a)
+	}
+
+	var best *tmdb.Candidate
+	bestScore := -1.0
+	normTarget := normalizeMediaKey(title)
+	normOrig := normalizeMediaKey(origTitle)
+
+	for qi, q := range queries {
+		tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		cands, err := s.TMDB.Search(tCtx, q)
+		cancel()
+		if err != nil || len(cands) == 0 {
+			continue
+		}
+		for i := range cands {
+			c := cands[i]
+			score := 0.0
+			if preferredKind != "" {
+				if c.Kind == preferredKind {
+					score += 35
+				} else {
+					score -= 10
+				}
+			}
+			nc := normalizeMediaKey(c.Title)
+			no := normalizeMediaKey(c.OriginalTitle)
+			if nc == normTarget || (normOrig != "" && (no == normOrig || nc == normOrig)) {
+				score += 55
+			} else if strings.Contains(nc, normTarget) || strings.Contains(normTarget, nc) {
+				score += 30
+			}
+			if year > 0 && c.Year > 0 {
+				diff := c.Year - year
+				if diff < 0 {
+					diff = -diff
+				}
+				switch {
+				case diff == 0:
+					score += 30
+				case diff == 1:
+					score += 18
+				case diff <= 2:
+					score += 8
+				default:
+					score -= 15
+				}
+			}
+			if qi == 0 && i == 0 {
+				score += 5
+			}
+			if score > bestScore {
+				cp := c
+				best = &cp
+				bestScore = score
+			}
+		}
+		if bestScore >= 95 {
+			break
+		}
+	}
+	if bestScore < 40 {
+		return nil
+	}
+	return best
+}
+
+func fetchDoubanCollection(ctx context.Context, collection string, start, count int) ([]DiscoverItem, int, error) {
+	if start < 0 {
+		start = 0
+	}
+	if count <= 0 || count > 40 {
+		count = 24
+	}
+	cacheKey := fmt.Sprintf("col:%s:%d:%d", collection, start, count)
+	doubanCacheMu.RLock()
+	if ent, ok := doubanCache[cacheKey]; ok && time.Since(ent.fetchedAt) < 30*time.Minute {
+		cp := make([]DiscoverItem, len(ent.items))
+		copy(cp, ent.items)
+		total := ent.total
+		doubanCacheMu.RUnlock()
+		return cp, total, nil
+	}
+	doubanCacheMu.RUnlock()
+
+	endpoint := fmt.Sprintf("https://m.douban.com/rexxar/api/v2/subject_collection/%s/items?start=%d&count=%d", url.PathEscape(collection), start, count)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148")
+	req.Header.Set("Referer", "https://m.douban.com/tv/")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := doubanHTTP.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, fmt.Errorf("douban HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Total int `json:"total"`
+		Items []struct {
+			ID           string `json:"id"`
+			Title        string `json:"title"`
+			Type         string `json:"type"`
+			Year         string `json:"year"`
+			CardSubtitle string `json:"card_subtitle"`
+			Info         string `json:"info"`
+			EpisodesInfo string `json:"episodes_info"`
+			Rating       struct {
+				Value float64 `json:"value"`
+			} `json:"rating"`
+			Pic struct {
+				Large  string `json:"large"`
+				Normal string `json:"normal"`
+			} `json:"pic"`
+			Cover *struct {
+				URL string `json:"url"`
+			} `json:"cover"`
+		} `json:"subject_collection_items"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil {
+		return nil, 0, err
+	}
+	items := make([]DiscoverItem, 0, len(payload.Items))
+	for _, raw := range payload.Items {
+		if strings.TrimSpace(raw.ID) == "" || strings.TrimSpace(raw.Title) == "" {
+			continue
+		}
+		kind := strings.ToLower(strings.TrimSpace(raw.Type))
+		if kind != "tv" && kind != "movie" {
+			if strings.HasPrefix(collection, "movie") {
+				kind = "movie"
+			} else {
+				kind = "tv"
+			}
+		}
+		year := parseIntSafe(raw.Year)
+		subtitle := strings.TrimSpace(raw.CardSubtitle)
+		if subtitle == "" {
+			subtitle = strings.TrimSpace(raw.Info)
+		}
+		if year == 0 && subtitle != "" {
+			if m := reDoubanYear4.FindStringSubmatch(subtitle); len(m) >= 2 {
+				year = parseIntSafe(m[1])
+			}
+		}
+		posterRaw := raw.Pic.Large
+		if posterRaw == "" {
+			posterRaw = raw.Pic.Normal
+		}
+		if posterRaw == "" && raw.Cover != nil {
+			posterRaw = raw.Cover.URL
+		}
+		items = append(items, DiscoverItem{
+			Source:       "douban",
+			Kind:         kind,
+			DoubanID:     raw.ID,
+			DoubanURL:    "https://movie.douban.com/subject/" + raw.ID + "/",
+			Title:        strings.TrimSpace(raw.Title),
+			Year:         year,
+			DoubanRating: raw.Rating.Value,
+			Subtitle:     subtitle,
+			EpisodesInfo: strings.TrimSpace(raw.EpisodesInfo),
+			PosterURL:    doubanPosterProxyURL(posterRaw),
+		})
+	}
+	doubanCacheMu.Lock()
+	doubanCache[cacheKey] = doubanCacheEntry{items: items, total: payload.Total, fetchedAt: time.Now()}
+	doubanCacheMu.Unlock()
+	return items, payload.Total, nil
+}
+
+func searchDoubanSuggest(ctx context.Context, query string) ([]DiscoverItem, error) {
+	endpoint := "https://movie.douban.com/j/subject_suggest?q=" + url.QueryEscape(query)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+	req.Header.Set("Referer", "https://movie.douban.com/")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := doubanHTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("douban suggest HTTP %d", resp.StatusCode)
+	}
+	var list []struct {
+		ID       string `json:"id"`
+		Title    string `json:"title"`
+		SubTitle string `json:"sub_title"`
+		Year     string `json:"year"`
+		Episode  string `json:"episode"`
+		Img      string `json:"img"`
+		Type     string `json:"type"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&list); err != nil {
+		return nil, err
+	}
+	out := make([]DiscoverItem, 0, len(list))
+	for _, it := range list {
+		if strings.TrimSpace(it.ID) == "" || strings.TrimSpace(it.Title) == "" {
+			continue
+		}
+		if it.Type != "" && it.Type != "movie" && it.Type != "tv" {
+			continue
+		}
+		kind := "movie"
+		epInfo := ""
+		if ep := parseIntSafe(it.Episode); ep > 0 {
+			kind = "tv"
+			epInfo = fmt.Sprintf("共 %d 集", ep)
+		}
+		orig := strings.TrimSpace(it.SubTitle)
+		if strings.EqualFold(orig, strings.TrimSpace(it.Title)) {
+			orig = ""
+		}
+		out = append(out, DiscoverItem{
+			Source:        "douban",
+			Kind:          kind,
+			DoubanID:      it.ID,
+			DoubanURL:     "https://movie.douban.com/subject/" + it.ID + "/",
+			Title:         strings.TrimSpace(it.Title),
+			OriginalTitle: orig,
+			Year:          parseIntSafe(it.Year),
+			EpisodesInfo:  epInfo,
+			PosterURL:     doubanPosterProxyURL(it.Img),
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Year > out[j].Year
+	})
+	return out, nil
+}
+
+func fetchDoubanSubject(ctx context.Context, id string) (*doubanSubject, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, fmt.Errorf("empty douban id")
+	}
+	var lastErr error
+	for _, endpointKind := range []string{"tv", "movie"} {
+		u := fmt.Sprintf("https://m.douban.com/rexxar/api/v2/%s/%s", endpointKind, url.PathEscape(id))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148")
+		req.Header.Set("Referer", "https://m.douban.com/movie/subject/"+id+"/")
+		req.Header.Set("Accept", "application/json")
+		resp, err := doubanHTTP.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		resp.Body.Close()
+		if readErr != nil || resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("douban subject HTTP %d", resp.StatusCode)
+			continue
+		}
+		var raw struct {
+			ID            string   `json:"id"`
+			Title         string   `json:"title"`
+			OriginalTitle string   `json:"original_title"`
+			Year          string   `json:"year"`
+			Type          string   `json:"type"`
+			EpisodesCount int      `json:"episodes_count"`
+			Intro         string   `json:"intro"`
+			Aka           []string `json:"aka"`
+			PubDate       []string `json:"pubdate"`
+			Genres        []string `json:"genres"`
+			Rating        struct {
+				Value float64 `json:"value"`
+			} `json:"rating"`
+			Pic struct {
+				Large  string `json:"large"`
+				Normal string `json:"normal"`
+			} `json:"pic"`
+		}
+		if err := json.Unmarshal(body, &raw); err != nil || strings.TrimSpace(raw.Title) == "" {
+			lastErr = fmt.Errorf("invalid douban subject payload")
+			continue
+		}
+		poster := raw.Pic.Large
+		if poster == "" {
+			poster = raw.Pic.Normal
+		}
+		pub := ""
+		if len(raw.PubDate) > 0 {
+			pub = raw.PubDate[0]
+		}
+		kind := raw.Type
+		if kind != "tv" && kind != "movie" {
+			kind = endpointKind
+		}
+		return &doubanSubject{
+			ID:            raw.ID,
+			Title:         strings.TrimSpace(raw.Title),
+			OriginalTitle: strings.TrimSpace(raw.OriginalTitle),
+			Year:          strings.TrimSpace(raw.Year),
+			Type:          kind,
+			EpisodesCount: raw.EpisodesCount,
+			Rating:        raw.Rating.Value,
+			Intro:         strings.TrimSpace(raw.Intro),
+			PosterRawURL:  poster,
+			Aka:           raw.Aka,
+			PubDate:       pub,
+			Genres:        raw.Genres,
+		}, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("douban subject not found")
+	}
+	return nil, lastErr
+}
+
+// FetchDoubanPoster proxies strictly allowlisted *.doubanio.com poster images with Referer header.
+func FetchDoubanPoster(ctx context.Context, rawURL string) ([]byte, string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme != "https" || !reDoubanHost.MatchString(strings.ToLower(u.Hostname())) {
+		return nil, "", fmt.Errorf("invalid douban image URL")
+	}
+	if !strings.HasPrefix(u.Path, "/view/photo/") || strings.Contains(u.Path, "..") {
+		return nil, "", fmt.Errorf("invalid douban image path")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("Referer", "https://movie.douban.com/")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+	resp, err := doubanHTTP.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("douban image HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if len(data) > 4<<20 {
+		return nil, "", fmt.Errorf("douban image too large")
+	}
+	ct := http.DetectContentType(data)
+	if !strings.HasPrefix(ct, "image/") {
+		return nil, "", fmt.Errorf("invalid douban image content")
+	}
+	return data, ct, nil
+}
+
+func parseIntSafe(s string) int {
+	n, _ := strconv.Atoi(strings.TrimSpace(s))
+	return n
+}
+
+// Keep unused store import satisfied when compiling
+var _ = store.RSSSubscription{}

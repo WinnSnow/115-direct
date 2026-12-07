@@ -196,4 +196,67 @@ func TestExecutionDetailsAndDelete(t *testing.T) {
 	if delW.Code != http.StatusOK {
 		t.Fatalf("delete status=%d body=%s", delW.Code, delW.Body.String())
 	}
+
+	// Enriched share_receive expired-link diagnostics + batch clear (/api/v1/executions/clear)
+	job := &store.TransferJob{
+		ID:       "job-exp-1",
+		Source:   "rss",
+		ShareURL: "https://115cdn.com/s/swdead123?password=abcd",
+		Status:   "failed",
+		Title:    "小城良方 S01E21",
+		Error:    "share receive: 链接已过期",
+	}
+	if err := st.CreateJob(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	shareBody, _ := json.Marshal(map[string]any{
+		"job_id":   "job-exp-1",
+		"target":   "3578654694316181471",
+		"relative": ".",
+		"files": []map[string]any{
+			{"relative": "小城良方.S01E21.2160p.mkv", "entry": map[string]any{"name": "小城良方.S01E21.2160p.mkv", "size": int64(1525644449)}},
+		},
+	})
+	if err := st.PutExecution(context.Background(), store.Execution{
+		ID:     "share_receive:job-exp-1:abc",
+		Kind:   "share_receive",
+		Status: "pending",
+		Body:   shareBody,
+		Error:  "share receive: 链接已过期",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/executions?failed_only=1", nil)
+	req2.AddCookie(login.Result().Cookies()[0])
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("failed_only status=%d body=%s", w2.Code, w2.Body.String())
+	}
+	var res2 struct {
+		Items []executionView `json:"items"`
+	}
+	if err := json.Unmarshal(w2.Body.Bytes(), &res2); err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.Items) != 1 {
+		t.Fatalf("expected 1 failed execution, got %d", len(res2.Items))
+	}
+	ev := res2.Items[0]
+	if ev.Retryable || ev.JobID != "job-exp-1" || ev.Source != "https://115cdn.com/s/swdead123?password=abcd" || ev.JobSource != "RSS 追更自动提交" || len(ev.DetailLines) < 2 {
+		t.Fatalf("expected rich expired-link diagnostics, got %+v", ev)
+	}
+
+	clrReq := httptest.NewRequest(http.MethodPost, "/api/v1/executions/clear", bytes.NewBufferString(`{}`))
+	clrReq.AddCookie(login.Result().Cookies()[0])
+	clrReq.Header.Set("X-CSRF-Token", csrf)
+	clrW := httptest.NewRecorder()
+	h.ServeHTTP(clrW, clrReq)
+	if clrW.Code != http.StatusOK {
+		t.Fatalf("clear status=%d body=%s", clrW.Code, clrW.Body.String())
+	}
+	left, _ := st.FailedExecutions(context.Background(), 20)
+	if len(left) != 0 {
+		t.Fatalf("expected 0 failed executions after clear, got %d", len(left))
+	}
 }

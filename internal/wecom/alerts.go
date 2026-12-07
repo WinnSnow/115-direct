@@ -63,8 +63,28 @@ func (h *Handler) NotifyAlert(ctx context.Context, category, dedupKey, title, bo
 	if h == nil || h.Config == nil {
 		return
 	}
-	cfg, err := h.Config(ctx)
-	if err != nil || !AlertEnabled(cfg, category) {
+	rootCfg, err := h.Config(ctx)
+	if err != nil {
+		return
+	}
+	type targetApp struct {
+		name string
+		cfg  Config
+	}
+	targets := make([]targetApp, 0, 1+len(rootCfg.ExtraApps))
+	if AlertEnabled(rootCfg, category) {
+		targets = append(targets, targetApp{name: "主应用", cfg: rootCfg})
+	}
+	for _, app := range rootCfg.ExtraApps {
+		if strings.TrimSpace(app.AgentID) == "" || strings.TrimSpace(app.Secret) == "" {
+			continue
+		}
+		appCfg := app.AsConfig(rootCfg.CallbackBaseURL)
+		if AlertEnabled(appCfg, category) {
+			targets = append(targets, targetApp{name: app.Name, cfg: appCfg})
+		}
+	}
+	if len(targets) == 0 {
 		return
 	}
 	cooldown := 5 * time.Minute
@@ -94,23 +114,36 @@ func (h *Handler) NotifyAlert(ctx context.Context, category, dedupKey, title, bo
 		h.mu.Unlock()
 	}
 	content := strings.TrimSpace(fmt.Sprintf("【115 Direct · %s】\n%s", strings.TrimSpace(title), strings.TrimSpace(body)))
-	if err := h.Send(ctx, AlertRecipients(cfg), content); err != nil && h.Store != nil {
-		h.Store.Log(context.Background(), "wecom", "warning", "企业微信主动告警推送失败："+err.Error())
+	for _, t := range targets {
+		if err := h.sendWithConfig(ctx, t.cfg, AlertRecipients(t.cfg), content); err != nil && h.Store != nil {
+			h.Store.Log(context.Background(), "wecom", "warning", fmt.Sprintf("企业微信(%s)主动告警推送失败：%s", t.name, err.Error()))
+		}
 	}
 }
 
 func (h *Handler) SendTestAlert(ctx context.Context) error {
-	cfg, err := h.Config(ctx)
+	return h.SendTestAlertForApp(ctx, "")
+}
+
+func (h *Handler) SendTestAlertForApp(ctx context.Context, appID string) error {
+	rootCfg, err := h.Config(ctx)
 	if err != nil {
 		return err
 	}
+	cfg, appName, _, ok := rootCfg.AppConfig(appID)
+	if !ok {
+		return fmt.Errorf("未找到指定的企业微信应用：%s", appID)
+	}
 	if !cfg.Enabled {
-		return fmt.Errorf("请先启用并保存企业微信配置")
+		return fmt.Errorf("请先启用并保存企业微信应用「%s」配置", appName)
+	}
+	if strings.TrimSpace(cfg.CorpID) == "" || strings.TrimSpace(cfg.AgentID) == "" || strings.TrimSpace(cfg.Secret) == "" {
+		return fmt.Errorf("请先为应用「%s」保存完整的 CorpID、AgentID 与 Secret", appName)
 	}
 	recipients := AlertRecipients(cfg)
-	msg := fmt.Sprintf("【115 Direct · 告警通道测试】\n推送时间：%s\n接收对象：%s\n主动告警通道已连通，后续 115 凭证异常、302 连续失败、整理失败与追更新集均会通过此处推送。",
-		time.Now().Format("2006-01-02 15:04:05"), recipients)
-	return h.Send(ctx, recipients, msg)
+	msg := fmt.Sprintf("【115 Direct · %s 通道测试】\n推送时间：%s\n接收对象：%s\n通道已连通，后续消息与链接推送将通过此企业微信应用送达。",
+		appName, time.Now().Format("2006-01-02 15:04:05"), recipients)
+	return h.sendWithConfig(ctx, cfg, recipients, msg)
 }
 
 func (h *Handler) handleCommand(ctx context.Context, sender, raw string) bool {

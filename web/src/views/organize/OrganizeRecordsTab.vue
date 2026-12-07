@@ -5,6 +5,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Share2,
   Sparkles,
   Trash2,
   WandSparkles,
@@ -16,6 +17,7 @@ import type { OrganizationRecord } from '../../api/types'
 import DeletePreviewModal, { type DeletePreviewEntry } from '../../components/DeletePreviewModal.vue'
 import MatchCorrectionModal, { type MatchModalTarget } from '../../components/MatchCorrectionModal.vue'
 import PathChain from '../../components/PathChain.vue'
+import ShareLinkModal, { type ShareLinkTarget } from '../../components/ShareLinkModal.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
 import { route } from '../../router'
 import { canWrite, pushToast, refreshGlobalSummary, reportError } from '../../stores/app'
@@ -35,7 +37,21 @@ const inspected = ref<OrganizationRecord | null>(null)
 const matchTarget = ref<MatchModalTarget | null>(null)
 const deleteItems = ref<DeletePreviewEntry[]>([])
 const deleteOpen = ref(false)
+const shareTarget = ref<ShareLinkTarget | null>(null)
 let searchTimer = 0
+
+function openRecordShare(rows: OrganizationRecord[]) {
+  const valid = rows.filter(r => r.remote_id)
+  if (!valid.length) {
+    pushToast('所选记录缺少 115 云端文件标识，无法生成分享链接', 'warn')
+    return
+  }
+  shareTarget.value = {
+    mode: 'files',
+    fileIds: valid.map(r => r.remote_id),
+    title: valid.length === 1 ? recordDisplayTitle(valid[0]) : `${recordDisplayTitle(valid[0])} 等 ${valid.length} 项`,
+  }
+}
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const allPageSelected = computed(() => records.value.length > 0 && records.value.every(r => selectedIds.value.includes(r.id)))
@@ -309,6 +325,9 @@ onBeforeUnmount(() => window.clearTimeout(searchTimer))
     <div v-if="selectedIds.length" class="card card-compact batch-bar">
       <span>已选 <strong>{{ selectedIds.length }}</strong> 条记录</span>
       <div class="page-actions">
+        <button type="button" class="btn btn-primary btn-sm" :disabled="!canWrite" @click="openRecordShare(selectedRecords)">
+          <Share2 :size="13" /> 批量生成 115 分享
+        </button>
         <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="openBatchCorrection">
           <Search :size="13" /> 批量纠错 TMDB
         </button>
@@ -405,6 +424,16 @@ onBeforeUnmount(() => window.clearTimeout(searchTimer))
                 >
                   <Search :size="13" /> 纠错
                 </button>
+                <button
+                  v-if="r.remote_id"
+                  type="button"
+                  class="btn btn-sm"
+                  title="一键生成 115 分享链接"
+                  :disabled="!canWrite"
+                  @click="openRecordShare([r])"
+                >
+                  <Share2 :size="13" /> 分享
+                </button>
                 <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="retrySingle(r)">
                   <RefreshCw :size="13" /> 重整
                 </button>
@@ -495,6 +524,15 @@ onBeforeUnmount(() => window.clearTimeout(searchTimer))
           <button
             v-if="inspected.remote_id"
             type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="!canWrite"
+            @click="openRecordShare([inspected])"
+          >
+            <Share2 :size="13" /> 生成 115 分享
+          </button>
+          <button
+            v-if="inspected.remote_id"
+            type="button"
             class="btn btn-sm"
             :disabled="!canWrite"
             title="若该关联此前被标记删除，可恢复为有效关联"
@@ -511,6 +549,7 @@ onBeforeUnmount(() => window.clearTimeout(searchTimer))
 
     <MatchCorrectionModal :target="matchTarget" @close="matchTarget = null" @done="loadRecords" />
     <DeletePreviewModal :open="deleteOpen" :items="deleteItems" @close="deleteOpen = false" @deleted="selectedIds = []; inspected = null; loadRecords()" />
+    <ShareLinkModal :target="shareTarget" @close="shareTarget = null" />
   </div>
 </template>
 

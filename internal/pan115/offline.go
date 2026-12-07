@@ -1,13 +1,29 @@
 package pan115
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
+	m115 "github.com/SheltonZhu/115driver/pkg/crypto/m115"
 	"github.com/SheltonZhu/115driver/pkg/driver"
+)
+
+var (
+	offlineAddSSPEndpoint = "https://clouddownload.115.com/lixianssp/"
+	offlineSpaceEndpoint  = "https://115.com/?ct=offline&ac=space"
+	offlineAddWebEndpoint = "https://clouddownload.115.com/web/"
+	offlineSSPAppVer      = "36.2.28"
+	errOfflineTryWeb      = errors.New("offline ssp fallback to web")
 )
 
 type OfflineTask struct {
@@ -155,7 +171,7 @@ func (p *DriverProvider) ListOfflineTasks(ctx context.Context, page int64) (*Off
 }
 
 func (p *DriverProvider) AddOfflineTasks(ctx context.Context, uris []string, targetCID string) ([]string, error) {
-	c, _, err := p.current()
+	c, cookie, err := p.current()
 	if err != nil {
 		return nil, err
 	}
@@ -166,13 +182,308 @@ func (p *DriverProvider) AddOfflineTasks(ctx context.Context, uris []string, tar
 		return nil, err
 	}
 	defer p.mutationMu.Unlock()
-	var hashes []string
-	if err := runContext(ctx, func() error {
-		var callErr error
-		hashes, callErr = c.AddOfflineTaskURIs(uris, strings.TrimSpace(targetCID))
-		return callErr
-	}); err != nil {
+
+	uid := extractUIDFromCookie(cookie)
+	if uid == "" {
+		if c.UserID > 0 {
+			uid = strconv.FormatInt(c.UserID, 10)
+		} else {
+			var uErr error
+			_ = runContext(ctx, func() error {
+				info, err := c.GetUser()
+				if err != nil {
+					uErr = err
+					return err
+				}
+				c.UserID = info.UserID
+				uid = strconv.FormatInt(info.UserID, 10)
+				return nil
+			})
+			if uid == "" && uErr != nil {
+				return nil, fmt.Errorf("获取 115 用户 UID 失败: %w", uErr)
+			}
+		}
+	}
+
+	p.mu.RLock()
+	hc := p.http
+	p.mu.RUnlock()
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+
+	cid := strings.TrimSpace(targetCID)
+	hashes, err := p.addOfflineTasksSSP(ctx, hc, cookie, uid, uris, cid)
+	if err != nil && errors.Is(err, errOfflineTryWeb) {
+		return p.addOfflineTasksWeb(ctx, hc, cookie, uid, uris, cid)
+	}
+	return hashes, err
+}
+
+func extractUIDFromCookie(cookie string) string {
+	for _, part := range strings.Split(cookie, ";") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "UID") {
+			uid := strings.TrimSpace(strings.SplitN(kv[1], "_", 2)[0])
+			if uid != "" {
+				return uid
+			}
+		}
+	}
+	return ""
+}
+
+func safeM115Decode(encoded string, key m115.Key) (out []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("m115 decode panic: %v", r)
+		}
+	}()
+	return m115.Decode(encoded, key)
+}
+
+type offlineAddItem struct {
+	State    *bool  `json:"state"`
+	InfoHash string `json:"info_hash"`
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	ErrNo    int    `json:"errno"`
+	ErrCode  int    `json:"errcode"`
+	ErrorMsg string `json:"error_msg"`
+	ErrMsg   string `json:"errmsg"`
+}
+
+func (p *DriverProvider) addOfflineTasksSSP(ctx context.Context, hc *http.Client, cookie, uid string, uris []string, targetCID string) ([]string, error) {
+	params := map[string]string{
+		"ac":      "add_task_urls",
+		"app_ver": offlineSSPAppVer,
+		"uid":     uid,
+	}
+	if targetCID != "" {
+		params["wp_path_id"] = targetCID
+	}
+	for i, uri := range uris {
+		params[fmt.Sprintf("url[%d]", i)] = uri
+	}
+	paramsBytes, err := json.Marshal(params)
+	if err != nil {
 		return nil, err
+	}
+	key := m115.GenerateKey()
+	encoded := m115.Encode(paramsBytes, key)
+	form := url.Values{"data": {encoded}}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, offlineAddSSPEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("User-Agent", fmt.Sprintf("Mozilla/5.0 115disk/%s 115Browser/%s 115wangpan_android/%s", offlineSSPAppVer, offlineSSPAppVer, offlineSSPAppVer))
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		// Non-JSON response (e.g. "decode fail!") -> automatically fall back to Web API.
+		return nil, fmt.Errorf("%w: HTTP %d %s", errOfflineTryWeb, resp.StatusCode, string(trimmed[:min(80, len(trimmed))]))
+	}
+	return parseOfflineAddResponse(trimmed, &key)
+}
+
+func (p *DriverProvider) addOfflineTasksWeb(ctx context.Context, hc *http.Client, cookie, uid string, uris []string, targetCID string) ([]string, error) {
+	sep := "&"
+	if !strings.Contains(offlineSpaceEndpoint, "?") {
+		sep = "?"
+	}
+	spaceURL := fmt.Sprintf("%s%s_=%d", offlineSpaceEndpoint, sep, time.Now().UnixMilli())
+	sReq, err := http.NewRequestWithContext(ctx, http.MethodGet, spaceURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	sReq.Header.Set("Cookie", cookie)
+	sReq.Header.Set("User-Agent", unifiedUA)
+	sReq.Header.Set("Referer", "https://115.com/")
+
+	sResp, err := hc.Do(sReq)
+	if err != nil {
+		return nil, fmt.Errorf("获取 115 离线签名失败: %w", err)
+	}
+	sRaw, _ := io.ReadAll(io.LimitReader(sResp.Body, 256<<10))
+	sResp.Body.Close()
+
+	var spaceDoc struct {
+		Sign string             `json:"sign"`
+		Time driver.StringInt64 `json:"time"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(sRaw), &spaceDoc); err != nil || strings.TrimSpace(spaceDoc.Sign) == "" {
+		return nil, fmt.Errorf("获取 115 离线签名失败（HTTP %d）", sResp.StatusCode)
+	}
+
+	form := url.Values{
+		"ac":   {"add_task_urls"},
+		"uid":  {uid},
+		"sign": {spaceDoc.Sign},
+		"time": {strconv.FormatInt(int64(spaceDoc.Time), 10)},
+	}
+	if targetCID != "" {
+		form.Set("wp_path_id", targetCID)
+	}
+	for i, uri := range uris {
+		form.Set(fmt.Sprintf("url[%d]", i), uri)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, offlineAddWebEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("User-Agent", unifiedUA)
+	req.Header.Set("Referer", "https://115.com/")
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return nil, fmt.Errorf("115 离线接口返回异常（HTTP %d）: %s", resp.StatusCode, string(trimmed[:min(80, len(trimmed))]))
+	}
+	return parseOfflineAddResponse(trimmed, nil)
+}
+
+func parseOfflineAddResponse(raw []byte, decryptKey *m115.Key) ([]string, error) {
+	var env struct {
+		State    *bool            `json:"state"`
+		ErrNo    int              `json:"errno"`
+		ErrCode  int              `json:"errcode"`
+		ErrorMsg string           `json:"error_msg"`
+		ErrMsg   string           `json:"errmsg"`
+		Data     json.RawMessage  `json:"data"`
+		Result   []offlineAddItem `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, fmt.Errorf("解析 115 离线响应失败: %w", err)
+	}
+	if env.State != nil && !*env.State {
+		msg := strings.TrimSpace(env.ErrorMsg)
+		if msg == "" {
+			msg = strings.TrimSpace(env.ErrMsg)
+		}
+		code := env.ErrCode
+		if code == 0 {
+			code = env.ErrNo
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("115 拒绝离线任务 (code=%d)", code)
+		} else if code != 0 {
+			msg = fmt.Sprintf("%s (code=%d)", msg, code)
+		}
+		return nil, errors.New(msg)
+	}
+
+	items := env.Result
+	if len(items) == 0 && len(env.Data) > 0 {
+		dTrim := bytes.TrimSpace(env.Data)
+		var decodedBytes []byte
+		if len(dTrim) > 0 && dTrim[0] == '"' && decryptKey != nil {
+			var encStr string
+			if json.Unmarshal(dTrim, &encStr) == nil && encStr != "" {
+				if plain, err := safeM115Decode(encStr, *decryptKey); err == nil {
+					decodedBytes = bytes.TrimSpace(plain)
+				}
+			}
+		} else if len(dTrim) > 0 && (dTrim[0] == '{' || dTrim[0] == '[') {
+			decodedBytes = dTrim
+		}
+		if len(decodedBytes) > 0 {
+			if decodedBytes[0] == '[' {
+				_ = json.Unmarshal(decodedBytes, &items)
+			} else {
+				var inner struct {
+					State    *bool            `json:"state"`
+					ErrNo    int              `json:"errno"`
+					ErrCode  int              `json:"errcode"`
+					ErrorMsg string           `json:"error_msg"`
+					ErrMsg   string           `json:"errmsg"`
+					Result   []offlineAddItem `json:"result"`
+				}
+				if err := json.Unmarshal(decodedBytes, &inner); err == nil {
+					if inner.State != nil && !*inner.State && len(inner.Result) == 0 {
+						msg := strings.TrimSpace(inner.ErrorMsg)
+						if msg == "" {
+							msg = strings.TrimSpace(inner.ErrMsg)
+						}
+						code := inner.ErrCode
+						if code == 0 {
+							code = inner.ErrNo
+						}
+						if msg == "" {
+							msg = fmt.Sprintf("115 离线任务失败 (code=%d)", code)
+						}
+						return nil, errors.New(msg)
+					}
+					items = inner.Result
+				}
+			}
+		}
+	}
+
+	if len(items) == 0 {
+		return []string{}, nil
+	}
+	hashes := make([]string, 0, len(items))
+	var firstErr string
+	okCount := 0
+	for _, it := range items {
+		code := it.ErrCode
+		if code == 0 {
+			code = it.ErrNo
+		}
+		failed := (it.State != nil && !*it.State) || (code != 0 && code != 10008 && it.InfoHash == "")
+		if !failed && code == 10008 {
+			// Task already exists in 115 offline list.
+			if it.InfoHash != "" {
+				hashes = append(hashes, it.InfoHash)
+				okCount++
+				continue
+			}
+			failed = true
+		}
+		if failed {
+			if firstErr == "" {
+				msg := strings.TrimSpace(it.ErrorMsg)
+				if msg == "" {
+					msg = strings.TrimSpace(it.ErrMsg)
+				}
+				if msg == "" {
+					msg = fmt.Sprintf("离线任务提交被拒 (code=%d)", code)
+				} else if code != 0 {
+					msg = fmt.Sprintf("%s (code=%d)", msg, code)
+				}
+				firstErr = msg
+			}
+			continue
+		}
+		okCount++
+		if it.InfoHash != "" {
+			hashes = append(hashes, it.InfoHash)
+		}
+	}
+	if okCount == 0 && firstErr != "" {
+		return nil, errors.New(firstErr)
 	}
 	return hashes, nil
 }

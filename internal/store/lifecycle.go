@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -129,6 +130,32 @@ func (s *Store) DeleteExecution(ctx context.Context, id string) error {
 		return sql.ErrNoRows
 	}
 	return nil
+}
+
+// ClearFailedExecutions removes failed/attention execution steps (either specific IDs or all failed steps).
+func (s *Store) ClearFailedExecutions(ctx context.Context, ids []string) (int64, error) {
+	if len(ids) == 0 {
+		res, err := s.db.ExecContext(ctx, `DELETE FROM execution_steps WHERE status!='completed' AND error!=''`)
+		if err != nil {
+			return 0, err
+		}
+		n, _ := res.RowsAffected()
+		return n, nil
+	}
+	var total int64
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		res, err := s.db.ExecContext(ctx, `DELETE FROM execution_steps WHERE id=?`, id)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	return total, nil
 }
 func (s *Store) RecoverableExecutions(ctx context.Context) ([]Execution, error) {
 	return s.listExecutions(ctx, `SELECT id,kind,status,body,error,updated_at FROM execution_steps WHERE status!='completed' AND error='' ORDER BY updated_at`)

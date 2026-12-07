@@ -26,6 +26,7 @@ type OrganizeRequest struct {
 	Mode         string   `json:"mode"`
 	Season       *int     `json:"season,omitempty"`
 	Episode      *int     `json:"episode,omitempty"`
+	EpisodeEnd   *int     `json:"episode_end,omitempty"`
 	Offset       int      `json:"offset"`
 	AllowSpecial bool     `json:"allow_special"`
 	AllowMulti   bool     `json:"allow_multi"`
@@ -199,6 +200,9 @@ func (s *Service) buildPlan(ctx context.Context, c DirectoryConfig, r OrganizeRe
 			if r.Episode != nil {
 				ep.Start = *r.Episode
 				ep.End = *r.Episode
+				if r.EpisodeEnd != nil && *r.EpisodeEnd >= *r.Episode {
+					ep.End = *r.EpisodeEnd
+				}
 			}
 			ep.Start += r.Offset
 			ep.End += r.Offset
@@ -392,6 +396,9 @@ func hdrQualityRank(hdr string) int {
 		return 0
 	}
 }
+
+// CompareQuality compares two parsed media qualities (resolution > FPS > HDR).
+func CompareQuality(a, b store.Quality) int { return compareQuality(a, b) }
 
 func compareQuality(a, b store.Quality) int {
 	if a.Resolution != b.Resolution {
@@ -590,6 +597,9 @@ func (s *Service) finishModern(ctx context.Context, c DirectoryConfig, j *store.
 	if err != nil {
 		return fail(err)
 	}
+	if j.Source == "rss" && len(items) > 0 {
+		s.renameCloudLibraryEntries(ctx, items)
+	}
 	if len(items) > 0 {
 		if err := s.writeMetadata(ctx, c, d, items); err != nil {
 			return fail(err)
@@ -604,10 +614,50 @@ func (s *Service) finishModern(ctx context.Context, c DirectoryConfig, j *store.
 	if err := s.Store.UpdateJob(ctx, j); err != nil {
 		return err
 	}
-	if j.Source == "wecom" || j.Source == "web" {
+	if j.Source == "wecom" || j.Source == "web" || j.Source == "rss" {
 		s.notifyOrganized(ctx, j, d, items)
 	}
 	return nil
+}
+
+// renameCloudLibraryEntries aligns 115 cloud library filenames with the rendered
+// canonical STRM basename (e.g. "沧元图 - S01E107 - 第 107 集.mp4") so cloud files,
+// local STRMs, and future re-scrapes stay 100% consistent.
+func (s *Service) renameCloudLibraryEntries(ctx context.Context, items []store.MediaEntry) {
+	if s.Pan == nil {
+		return
+	}
+	for i := range items {
+		item := &items[i]
+		if item.RemoteID == "" || item.STRMPath == "" || item.Name == "" {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(item.Name))
+		if ext == "" || classify(item.Name) == Unsupported {
+			continue
+		}
+		stem := strings.TrimSuffix(filepath.Base(item.STRMPath), filepath.Ext(item.STRMPath))
+		desired := safeName(stem) + ext
+		if desired == ext || item.Name == desired {
+			continue
+		}
+		oldName := item.Name
+		if err := s.Pan.Rename(ctx, item.RemoteID, desired); err != nil {
+			s.Store.Log(ctx, "library", "warning", fmt.Sprintf("115 云端成品重命名跳过（保留原名 %s）：%s", oldName, err.Error()))
+			continue
+		}
+		item.Name = desired
+		if item.RemotePath != "" {
+			dir := filepath.Dir(filepath.FromSlash(item.RemotePath))
+			if dir == "." || dir == "" {
+				item.RemotePath = desired
+			} else {
+				item.RemotePath = filepath.ToSlash(filepath.Join(dir, desired))
+			}
+		}
+		_ = s.Store.PutMedia(ctx, *item)
+		s.Store.Audit(ctx, "library", fmt.Sprintf("115 云端成品已规范重命名：%s -> %s", oldName, desired))
+	}
 }
 
 type fileStep struct {

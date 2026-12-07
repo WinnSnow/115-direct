@@ -411,7 +411,14 @@ func (s *Service) receiveShareUpdate(ctx context.Context, j *store.TransferJob, 
 				snap.Entries = append(snap.Entries, f.Entry)
 			}
 			if err := s.Pan.ReceiveShare(ctx, snap, j.ShareCode, target); err != nil {
-				e.Error = store.Redact(err.Error())
+				redacted := store.Redact(err.Error())
+				// RSS auto-subscriptions immediately catch expired/cancelled 115 links and switch to
+				// alternate shares or ed2k/magnet fallback; avoid leaving permanent un-retryable ghosts.
+				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(j.Source)), "rss") && isTerminalShareExpiredErr(redacted) {
+					_ = s.Store.DeleteExecution(ctx, e.ID)
+					return err
+				}
+				e.Error = redacted
 				_ = s.Store.PutExecution(ctx, *e)
 				return err
 			}
@@ -426,6 +433,16 @@ func (s *Service) receiveShareUpdate(ctx context.Context, j *store.TransferJob, 
 		}
 	}
 	return nil
+}
+
+func isTerminalShareExpiredErr(msg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	for _, kw := range []string{"链接已过期", "分享已过期", "已取消分享", "分享已取消", "链接已失效", "分享不存在", "4100010", "4100012", "4100013", "4100026"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) waitShareGroup(ctx context.Context, target string, files []pan115.ShareFile) error {

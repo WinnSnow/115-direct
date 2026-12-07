@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -497,6 +498,9 @@ func (s *Service) process(ctx context.Context, id string) error {
 			return fail(listErr)
 		}
 		if len(stageEntries) == 0 {
+			if job.Source == "rss" {
+				return fail(fmt.Errorf("RSS 离线暂存目录暂无文件，请确认 115 离线任务已完成"))
+			}
 			job.Status = "transferring"
 			_ = s.Store.UpdateJob(ctx, job)
 			snapshot, err := s.Pan.SnapshotShare(ctx, job.ShareURL, job.ShareCode)
@@ -555,7 +559,7 @@ func (s *Service) process(ctx context.Context, id string) error {
 		if err := s.Store.UpdateJob(ctx, job); err != nil {
 			return err
 		}
-		if job.Source == "wecom" || job.Source == "web" {
+		if job.Source == "wecom" || job.Source == "web" || job.Source == "rss" {
 			s.notifyOrganized(ctx, job, details, nil)
 		}
 		return nil
@@ -565,7 +569,46 @@ func (s *Service) process(ctx context.Context, id string) error {
 		if err != nil {
 			return fail(err)
 		}
-		return s.finishModern(ctx, c, job, OrganizeRequest{IDs: ids, Kind: details.Kind, TMDBID: details.ID}, details, fail)
+		req := OrganizeRequest{IDs: ids, Kind: details.Kind, TMDBID: details.ID}
+		if job.Source == "rss" {
+			var hint struct {
+				Season     int  `json:"season"`
+				Episode    int  `json:"episode"`
+				EpisodeEnd int  `json:"episode_end"`
+				AllowMulti bool `json:"allow_multi"`
+				Force      bool `json:"force"`
+			}
+			if s.Store.GetSetting(ctx, "rss_job_hint:"+job.ID, &hint) == nil {
+				if hint.AllowMulti {
+					req.AllowMulti = true
+				}
+				if details.Kind == "tv" && hint.Season > 0 {
+					applyHint := hint.Force
+					if !applyHint {
+						re := regexp.MustCompile(s.Options(ctx).EpisodeRegex)
+						for _, id := range ids {
+							if m, mErr := s.Store.GetMediaByRemoteID(ctx, id); mErr == nil && len(re.FindStringSubmatch(m.Name)) < 3 {
+								applyHint = true
+								break
+							}
+						}
+					}
+					if applyHint {
+						sec := hint.Season
+						req.Season = &sec
+						if len(ids) == 1 && hint.Episode > 0 {
+							epStart := hint.Episode
+							req.Episode = &epStart
+							if hint.EpisodeEnd > hint.Episode {
+								epEnd := hint.EpisodeEnd
+								req.EpisodeEnd = &epEnd
+							}
+						}
+					}
+				}
+			}
+		}
+		return s.finishModern(ctx, c, job, req, details, fail)
 	}
 	media, err := s.organize(ctx, cfg, details, entries)
 	if err != nil {
@@ -580,6 +623,9 @@ func (s *Service) process(ctx context.Context, id string) error {
 		if err := s.writeSTRM(ctx, cfg, item); err != nil {
 			return fail(err)
 		}
+	}
+	if job.Source == "rss" && len(media) > 0 {
+		s.renameCloudLibraryEntries(ctx, media)
 	}
 	// The direct cloud path (used when no local pending directory is
 	// configured) writes STRM files without going through executePlan. Persist

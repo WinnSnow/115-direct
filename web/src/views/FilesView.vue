@@ -19,6 +19,7 @@ import {
   RefreshCw,
   Search,
   Server,
+  Share2,
   ShieldCheck,
   Trash2,
   WandSparkles,
@@ -32,6 +33,7 @@ import type { DirectorySettings, OrganizationRecord, PlaybackDiagnoseResult } fr
 import FileOpModal, { type FileOpAction, type FileOpRequest } from '../components/FileOpModal.vue'
 import MatchCorrectionModal, { type MatchModalTarget } from '../components/MatchCorrectionModal.vue'
 import PathChain from '../components/PathChain.vue'
+import ShareLinkModal, { type ShareLinkTarget } from '../components/ShareLinkModal.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import { navigateTo, route } from '../router'
 import { canWrite, isAdmin, pushToast, reportError } from '../stores/app'
@@ -51,6 +53,26 @@ interface DisplayEntry {
   size: number
   updated: string
   symlink?: boolean
+}
+
+const shareTarget = ref<ShareLinkTarget | null>(null)
+
+function openPanShare(items: DisplayEntry[]) {
+  const ids = items.map(i => i.path).filter(Boolean)
+  if (!ids.length) {
+    pushToast('请先选择 115 云端文件或目录', 'warn')
+    return
+  }
+  shareTarget.value = {
+    mode: 'files',
+    fileIds: ids,
+    title: items.length === 1 ? items[0].name : `${items[0].name} 等 ${items.length} 项`,
+  }
+}
+
+function openCheckedPanShare() {
+  const selected = entries.value.filter(e => checkedPaths.value.includes(e.path))
+  openPanShare(selected)
 }
 
 function initialScope(): BrowserScope {
@@ -649,6 +671,15 @@ onMounted(async () => {
       <div v-if="checkedPaths.length > 0" class="selection-bar">
         <span>已勾选 <strong>{{ checkedPaths.length }}</strong> 项</span>
         <div class="page-actions">
+          <button
+            v-if="activeTab === 'pan'"
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="!canWrite"
+            @click="openCheckedPanShare"
+          >
+            <Share2 :size="13" /> 生成 115 分享链接
+          </button>
           <button type="button" class="btn btn-sm" :disabled="!canWrite || checkedPaths.length > 1" @click="startOp('rename')">
             <Pencil :size="13" /> 重命名
           </button>
@@ -712,6 +743,16 @@ onMounted(async () => {
                 @click="openFileModal(item, true)"
               >
                 <Play :size="12" /> 302 诊断
+              </button>
+              <button
+                v-if="activeTab === 'pan'"
+                type="button"
+                class="row-act primary"
+                title="一键生成 115 分享链接"
+                :disabled="!canWrite"
+                @click="openPanShare([item])"
+              >
+                <Share2 :size="12" /> 生成分享
               </button>
               <button
                 v-if="activeTab !== 'pan'"
@@ -1061,6 +1102,15 @@ onMounted(async () => {
         </div>
         <div class="modal-footer">
           <button
+            v-if="activeTab === 'pan' && modalEntry"
+            type="button"
+            class="btn btn-primary"
+            :disabled="!canWrite"
+            @click="openPanShare([modalEntry]); modalEntry = null"
+          >
+            <Share2 :size="14" /> 生成 115 分享链接
+          </button>
+          <button
             v-if="activeTab !== 'pan'"
             type="button"
             class="btn"
@@ -1087,6 +1137,7 @@ onMounted(async () => {
 
     <FileOpModal :request="fileOp" @close="fileOp = null" @done="loadEntries" />
     <MatchCorrectionModal :target="matchTarget" @close="matchTarget = null" @done="loadEntries" />
+    <ShareLinkModal :target="shareTarget" @close="shareTarget = null" />
   </div>
 </template>
 

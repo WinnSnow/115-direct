@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { Check, Copy, Plus, RefreshCw, Rss, Sparkles, Trash2, Webhook } from 'lucide-vue-next'
+import { Check, Copy, Link2, Plus, RefreshCw, Rss, Sparkles, Trash2, Webhook } from 'lucide-vue-next'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { settingsApi, subscriptionsApi } from '../../api/endpoints'
 import type { ShareSubscription } from '../../api/types'
 import StatusBadge from '../../components/StatusBadge.vue'
 import { canWrite, isAdmin, pushToast, reportError } from '../../stores/app'
 import { copyToClipboard, formatDateTime, generateHexToken } from '../../utils/format'
+import RssSubscriptionsPanel from './RssSubscriptionsPanel.vue'
+
+const mode = ref<'rss' | 'share'>('rss')
 
 const items = ref<ShareSubscription[]>([])
 const loading = ref(false)
@@ -215,6 +218,35 @@ onMounted(() => {
 
 <template>
   <div class="sub-stack">
+    <!-- Mode Switcher: RSS Magnet Search & Chase vs Fixed 115 Share Chase -->
+    <div class="sub-mode-bar" role="tablist">
+      <button
+        type="button"
+        role="tab"
+        class="sub-mode-btn"
+        :class="{ active: mode === 'rss' }"
+        @click="mode = 'rss'"
+      >
+        <Rss :size="14" />
+        <span>聚合搜索与追更</span>
+        <span class="chip accent" style="font-size: 11px; padding: 1px 6px">115秒存 + 磁力离线</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="sub-mode-btn"
+        :class="{ active: mode === 'share' }"
+        @click="mode = 'share'"
+      >
+        <Link2 :size="14" />
+        <span>115 固定分享追更</span>
+        <span v-if="items.length" class="chip num" style="font-size: 11px; padding: 1px 6px">{{ items.length }}</span>
+      </button>
+    </div>
+
+    <RssSubscriptionsPanel v-if="mode === 'rss'" />
+
+    <template v-else>
     <!-- Add Subscription Card -->
     <section class="card">
       <div class="card-header">
@@ -416,10 +448,49 @@ onMounted(() => {
         <span>在上方粘贴连载剧集或动漫的 115 分享链接，系统将在后台定时核对新集并自动增量转存。</span>
       </div>
     </section>
+    </template>
   </div>
 </template>
 
 <style scoped>
+.sub-mode-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  align-self: flex-start;
+  flex-wrap: wrap;
+}
+
+.sub-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.sub-mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.sub-mode-btn.active {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm, 0 2px 6px rgba(0, 0, 0, 0.06));
+}
 .sub-stack {
   display: flex;
   flex-direction: column;

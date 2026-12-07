@@ -549,7 +549,9 @@ func (p *DriverProvider) snapshotShareDirectory(ctx context.Context, code, recei
 					FileType int                `json:"fc"`
 				} `json:"list"`
 				ShareInfo struct {
-					Title string `json:"share_title"`
+					Title      string             `json:"share_title"`
+					ShareState driver.StringInt64 `json:"share_state"`
+					ExpireTime driver.StringInt64 `json:"expire_time"`
 				} `json:"shareinfo"`
 			} `json:"data"`
 		}
@@ -562,6 +564,12 @@ func (p *DriverProvider) snapshotShareDirectory(ctx context.Context, code, recei
 		}
 		if !response.State {
 			return nil, fmt.Errorf("share snapshot: %s", response.Error)
+		}
+		if st := int64(response.Data.ShareInfo.ShareState); st != 0 && st != 1 {
+			return nil, fmt.Errorf("分享链接已失效或已过期 (share_state=%d)", st)
+		}
+		if exp := int64(response.Data.ShareInfo.ExpireTime); exp > 0 && time.Now().Unix() > exp {
+			return nil, fmt.Errorf("分享链接已过期")
 		}
 		if result.Title == "" {
 			result.Title = response.Data.ShareInfo.Title

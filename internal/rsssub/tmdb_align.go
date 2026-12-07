@@ -1,0 +1,316 @@
+package rsssub
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/local/115-direct/internal/tmdb"
+)
+
+type TMDBClient interface {
+	Search(ctx context.Context, query string) ([]tmdb.Candidate, error)
+	Details(ctx context.Context, kind string, id int64) (*tmdb.Details, error)
+	Season(ctx context.Context, id int64, number int) (*tmdb.SeasonDetails, error)
+}
+
+func pickBestTMDBCandidate(cands []tmdb.Candidate, query, preferredKind, inferredKind string) *tmdb.Candidate {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" || len(cands) == 0 {
+		return nil
+	}
+	// If user explicitly locked movie/tv, filter strictly first.
+	pool := cands
+	if preferredKind == "tv" || preferredKind == "movie" {
+		var strict []tmdb.Candidate
+		for _, c := range cands {
+			if c.Kind == preferredKind {
+				strict = append(strict, c)
+			}
+		}
+		if len(strict) > 0 {
+			pool = strict
+		}
+	}
+
+	isExact := func(c tmdb.Candidate) bool {
+		return strings.EqualFold(strings.TrimSpace(c.Title), q) || strings.EqualFold(strings.TrimSpace(c.OriginalTitle), q)
+	}
+	isClose := func(c tmdb.Candidate) bool {
+		tl := strings.ToLower(strings.TrimSpace(c.Title))
+		ol := strings.ToLower(strings.TrimSpace(c.OriginalTitle))
+		return (tl != "" && (strings.Contains(tl, q) || strings.Contains(q, tl))) ||
+			(ol != "" && (strings.Contains(ol, q) || strings.Contains(q, ol)))
+	}
+
+	// 1. Exact title match matching preferred/inferred kind
+	wantKind := preferredKind
+	if wantKind == "" {
+		wantKind = inferredKind
+	}
+	if wantKind != "" {
+		for i := range pool {
+			if pool[i].Kind == wantKind && isExact(pool[i]) {
+				hit := pool[i]
+				return &hit
+			}
+		}
+	}
+	// 2. Any exact title match (e.g. searching movie "流浪地球2" even if RSS had few items)
+	for i := range pool {
+		if isExact(pool[i]) {
+			hit := pool[i]
+			return &hit
+		}
+	}
+	// 3. Close title match matching preferred/inferred kind
+	if wantKind != "" {
+		for i := range pool {
+			if pool[i].Kind == wantKind && isClose(pool[i]) {
+				hit := pool[i]
+				return &hit
+			}
+		}
+	}
+	// 4. Any close title match
+	for i := range pool {
+		if isClose(pool[i]) {
+			hit := pool[i]
+			return &hit
+		}
+	}
+	// 5. Fallback to top candidate of wanted kind, then top overall
+	if wantKind != "" {
+		for i := range pool {
+			if pool[i].Kind == wantKind {
+				hit := pool[i]
+				return &hit
+			}
+		}
+	}
+	hit := pool[0]
+	return &hit
+}
+
+type AutoAlignMapping struct {
+	SourceSeason  int    `json:"source_season"`
+	TargetSeason  int    `json:"target_season"`
+	EpisodeOffset int    `json:"episode_offset"`
+	MatchedCount  int    `json:"matched_count"`
+	TotalDated    int    `json:"total_dated"`
+	Sample        string `json:"sample,omitempty"`
+	Method        string `json:"method"` // tmdb_air_date
+}
+
+// autoAlignItemsWithTMDB automatically resolves multi-season RSS releases against
+// merged-season TMDB shows (e.g. Chinese donghua where TMDB puts all episodes in Season 1)
+// by matching RSS publish dates against TMDB official episode air_dates.
+func autoAlignItemsWithTMDB(ctx context.Context, client TMDBClient, tmdbID int64, items []*SearchItem) ([]AutoAlignMapping, []int) {
+	if client == nil || tmdbID <= 0 || len(items) == 0 {
+		return nil, nil
+	}
+	details, err := client.Details(ctx, "tv", tmdbID)
+	if err != nil || details == nil {
+		return nil, nil
+	}
+	hasSeason := map[int]bool{}
+	tmdbSeasons := []int{}
+	maxTMDBSeason := 0
+	for _, s := range details.Seasons {
+		if s.Number <= 0 {
+			continue
+		}
+		hasSeason[s.Number] = true
+		tmdbSeasons = append(tmdbSeasons, s.Number)
+		if s.Number > maxTMDBSeason {
+			maxTMDBSeason = s.Number
+		}
+	}
+	sort.Ints(tmdbSeasons)
+	if maxTMDBSeason == 0 {
+		return nil, nil
+	}
+
+	// Find source seasons present in RSS items that do not exist on TMDB.
+	missingSet := map[int]bool{}
+	for _, it := range items {
+		if !it.Parsed.HasEpisode || it.Parsed.IsBatch || it.Parsed.RawSeason <= 0 {
+			continue
+		}
+		if !hasSeason[it.Parsed.RawSeason] {
+			missingSet[it.Parsed.RawSeason] = true
+		}
+	}
+	if len(missingSet) == 0 {
+		return nil, tmdbSeasons
+	}
+
+	targetSeason := maxTMDBSeason
+	seasonDetail, err := client.Season(ctx, tmdbID, targetSeason)
+	if err != nil || seasonDetail == nil || len(seasonDetail.Episodes) == 0 {
+		return nil, tmdbSeasons
+	}
+
+	type tmdbEp struct {
+		num     int
+		airDate time.Time
+		dateStr string
+	}
+	tmdbEps := make([]tmdbEp, 0, len(seasonDetail.Episodes))
+	for _, ep := range seasonDetail.Episodes {
+		if ep.Number <= 0 || strings.TrimSpace(ep.Date) == "" {
+			continue
+		}
+		t, parseErr := time.Parse("2006-01-02", strings.TrimSpace(ep.Date))
+		if parseErr != nil {
+			continue
+		}
+		tmdbEps = append(tmdbEps, tmdbEp{num: ep.Number, airDate: t.UTC(), dateStr: ep.Date})
+	}
+	if len(tmdbEps) == 0 {
+		return nil, tmdbSeasons
+	}
+
+	missingSeasons := make([]int, 0, len(missingSet))
+	for s := range missingSet {
+		missingSeasons = append(missingSeasons, s)
+	}
+	sort.Ints(missingSeasons)
+
+	mappings := []AutoAlignMapping{}
+	for _, rawS := range missingSeasons {
+		// Collect earliest pubDate per distinct anchor episode in this source season.
+		byAnchor := map[int]time.Time{}
+		for _, it := range items {
+			if !it.Parsed.HasEpisode || it.Parsed.IsBatch || it.Parsed.RawSeason != rawS || it.PubDate == nil {
+				continue
+			}
+			anchor := it.Parsed.RawEpisodeEnd
+			if anchor <= 0 {
+				anchor = it.Parsed.RawEpisode
+			}
+			if anchor <= 0 {
+				continue
+			}
+			if prev, exists := byAnchor[anchor]; !exists || it.PubDate.Before(prev) {
+				byAnchor[anchor] = it.PubDate.UTC()
+			}
+		}
+		if len(byAnchor) == 0 {
+			continue
+		}
+
+		type voteBucket struct {
+			votes       int
+			sumAbsDays  float64
+			sampleEp    int
+			sampleTMDB  int
+			sampleDate  string
+			sampleDiff  float64
+		}
+		buckets := map[int]*voteBucket{}
+
+		anchors := make([]int, 0, len(byAnchor))
+		for a := range byAnchor {
+			anchors = append(anchors, a)
+		}
+		sort.Ints(anchors)
+
+		for _, anchor := range anchors {
+			pub := byAnchor[anchor]
+			// Each anchor episode votes at most once per delta (using its closest air_date).
+			seenDeltaForAnchor := map[int]float64{}
+			seenTMDBForAnchor := map[int]tmdbEp{}
+			for _, te := range tmdbEps {
+				delta := te.num - anchor
+				if delta < 0 {
+					continue
+				}
+				// diffDays > 0: RSS published after TMDB air_date (typical 0..7d)
+				// diffDays < 0: SVIP/early rip published slightly before official air_date (-5..0d)
+				diffDays := pub.Sub(te.airDate).Hours() / 24.0
+				if diffDays < -5.0 || diffDays > 12.0 {
+					continue
+				}
+				absD := math.Abs(diffDays)
+				if prev, ok := seenDeltaForAnchor[delta]; !ok || absD < prev {
+					seenDeltaForAnchor[delta] = absD
+					seenTMDBForAnchor[delta] = te
+				}
+			}
+			for delta, absD := range seenDeltaForAnchor {
+				b := buckets[delta]
+				if b == nil {
+					b = &voteBucket{sampleDiff: 999}
+					buckets[delta] = b
+				}
+				b.votes++
+				b.sumAbsDays += absD
+				te := seenTMDBForAnchor[delta]
+				// Prefer newest matched episode as the human-readable sample
+				if anchor >= b.sampleEp {
+					b.sampleEp = anchor
+					b.sampleTMDB = te.num
+					b.sampleDate = te.dateStr
+					b.sampleDiff = absD
+				}
+			}
+		}
+
+		bestDelta := -1
+		var best *voteBucket
+		for delta, b := range buckets {
+			if best == nil {
+				bestDelta, best = delta, b
+				continue
+			}
+			if b.votes > best.votes {
+				bestDelta, best = delta, b
+			} else if b.votes == best.votes {
+				avgB := b.sumAbsDays / float64(b.votes)
+				avgBest := best.sumAbsDays / float64(best.votes)
+				if avgB < avgBest-0.01 || (math.Abs(avgB-avgBest) <= 0.01 && delta < bestDelta) {
+					bestDelta, best = delta, b
+				}
+			}
+		}
+		if best == nil {
+			continue
+		}
+		avgDiff := best.sumAbsDays / float64(best.votes)
+		confident := best.votes >= 2 || (best.votes == 1 && len(anchors) == 1 && avgDiff <= 3.5)
+		if !confident {
+			continue
+		}
+
+		// Apply the resolved mapping to all items belonging to rawS.
+		for _, it := range items {
+			if !it.Parsed.HasEpisode || it.Parsed.RawSeason != rawS {
+				continue
+			}
+			it.Parsed.Season = targetSeason
+			it.Parsed.Episode = it.Parsed.RawEpisode + bestDelta
+			it.Parsed.EpisodeEnd = it.Parsed.RawEpisodeEnd + bestDelta
+			it.Parsed.Mapped = it.Parsed.Season != it.Parsed.RawSeason || it.Parsed.Episode != it.Parsed.RawEpisode
+			if it.Parsed.EpisodeEnd > it.Parsed.Episode {
+				it.Parsed.EpisodeLabel = fmt.Sprintf("S%02dE%02d-E%02d", it.Parsed.Season, it.Parsed.Episode, it.Parsed.EpisodeEnd)
+			} else {
+				it.Parsed.EpisodeLabel = fmt.Sprintf("S%02dE%02d", it.Parsed.Season, it.Parsed.Episode)
+			}
+		}
+
+		mappings = append(mappings, AutoAlignMapping{
+			SourceSeason:  rawS,
+			TargetSeason:  targetSeason,
+			EpisodeOffset: bestDelta,
+			MatchedCount:  best.votes,
+			TotalDated:    len(anchors),
+			Sample:        fmt.Sprintf("%s 源S%02dE%02d → TMDB S%02dE%02d", best.sampleDate, rawS, best.sampleEp, targetSeason, best.sampleTMDB),
+			Method:        "tmdb_air_date",
+		})
+	}
+	return mappings, tmdbSeasons
+}

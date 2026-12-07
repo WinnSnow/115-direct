@@ -23,15 +23,21 @@ import (
 	"github.com/local/115-direct/internal/syncer"
 )
 
-type Config struct {
+type ExtraApp struct {
+	ID                  string   `json:"id"`
+	Name                string   `json:"name"`
+	Mode                string   `json:"mode,omitempty"` // "push_only" | "bidirectional" | "cms_forward"
 	Enabled             bool     `json:"enabled"`
 	CorpID              string   `json:"corp_id"`
-	AgentID             string   `json:"agent_id"`
-	Secret              string   `json:"secret"`
-	Token               string   `json:"token"`
-	EncodingAESKey      string   `json:"encoding_aes_key"`
-	CallbackAccessToken string   `json:"callback_access_token"`
-	CallbackBaseURL     string   `json:"callback_base_url"`
+	AgentID             string   `json:"agent_id,omitempty"`
+	Secret              string   `json:"secret,omitempty"`
+	ForwardURL          string   `json:"forward_url,omitempty"`
+	DisableMenuSync     bool     `json:"disable_menu_sync,omitempty"`
+	CallbackEnabled     bool     `json:"callback_enabled,omitempty"`
+	Token               string   `json:"token,omitempty"`
+	EncodingAESKey      string   `json:"encoding_aes_key,omitempty"`
+	CallbackAccessToken string   `json:"callback_access_token,omitempty"`
+	CallbackBaseURL     string   `json:"callback_base_url,omitempty"`
 	ShareEnabled        *bool    `json:"share_enabled,omitempty"`
 	ShareRepeatPolicy   string   `json:"share_repeat_policy,omitempty"`
 	ShareCheckMinutes   *int     `json:"share_check_minutes,omitempty"`
@@ -39,12 +45,172 @@ type Config struct {
 	MenuOrganize        bool     `json:"menu_organize,omitempty"`
 	MenuFullSync        bool     `json:"menu_full_sync,omitempty"`
 	MenuIncrementalSync bool     `json:"menu_incremental_sync,omitempty"`
-	AllowUsers          []string `json:"allow_users"`
+	AllowUsers          []string `json:"allow_users,omitempty"`
 	AlertUsers          []string `json:"alert_users,omitempty"`
 	AlertPanAuth        *bool    `json:"alert_pan_auth,omitempty"`
 	AlertPlaybackFail   *bool    `json:"alert_playback_fail,omitempty"`
 	AlertOrganizeFail   *bool    `json:"alert_organize_fail,omitempty"`
 	NotifyIngestDone    *bool    `json:"notify_ingest_done,omitempty"`
+}
+
+func (e ExtraApp) EffectiveMode() string {
+	m := strings.ToLower(strings.TrimSpace(e.Mode))
+	if m == "cms_forward" || m == "bidirectional" || m == "push_only" {
+		return m
+	}
+	if strings.TrimSpace(e.ForwardURL) != "" {
+		return "cms_forward"
+	}
+	if e.CallbackEnabled {
+		return "bidirectional"
+	}
+	return "push_only"
+}
+
+func (e ExtraApp) MenuSyncForbidden() bool {
+	return e.DisableMenuSync || e.EffectiveMode() == "cms_forward" || e.EffectiveMode() == "push_only" || !e.CallbackEnabled
+}
+
+type AppInfo struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	CorpID          string `json:"corp_id"`
+	AgentID         string `json:"agent_id"`
+	Enabled         bool   `json:"enabled"`
+	CallbackEnabled bool   `json:"callback_enabled"`
+	IsPrimary       bool   `json:"is_primary"`
+}
+
+type Config struct {
+	Enabled             bool       `json:"enabled"`
+	CorpID              string     `json:"corp_id"`
+	AgentID             string     `json:"agent_id"`
+	Secret              string     `json:"secret"`
+	Token               string     `json:"token"`
+	EncodingAESKey      string     `json:"encoding_aes_key"`
+	CallbackAccessToken string     `json:"callback_access_token"`
+	CallbackBaseURL     string     `json:"callback_base_url"`
+	ShareEnabled        *bool      `json:"share_enabled,omitempty"`
+	ShareRepeatPolicy   string     `json:"share_repeat_policy,omitempty"`
+	ShareCheckMinutes   *int       `json:"share_check_minutes,omitempty"`
+	MenuEnabled         bool       `json:"menu_enabled,omitempty"`
+	MenuOrganize        bool       `json:"menu_organize,omitempty"`
+	MenuFullSync        bool       `json:"menu_full_sync,omitempty"`
+	MenuIncrementalSync bool       `json:"menu_incremental_sync,omitempty"`
+	AllowUsers          []string   `json:"allow_users"`
+	AlertUsers          []string   `json:"alert_users,omitempty"`
+	AlertPanAuth        *bool      `json:"alert_pan_auth,omitempty"`
+	AlertPlaybackFail   *bool      `json:"alert_playback_fail,omitempty"`
+	AlertOrganizeFail   *bool      `json:"alert_organize_fail,omitempty"`
+	NotifyIngestDone    *bool      `json:"notify_ingest_done,omitempty"`
+	ExtraApps           []ExtraApp `json:"extra_apps,omitempty"`
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func (e ExtraApp) AsConfig(parentBaseURL string) Config {
+	baseURL := strings.TrimSpace(e.CallbackBaseURL)
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(parentBaseURL)
+	}
+	// Extra apps default operational alerts to opt-in (false) so adding a push-only
+	// app (e.g. CMS WeCom) does not unexpectedly spam it with 115-direct alerts.
+	panAuth := e.AlertPanAuth
+	if panAuth == nil {
+		panAuth = boolPtr(false)
+	}
+	playbackFail := e.AlertPlaybackFail
+	if playbackFail == nil {
+		playbackFail = boolPtr(false)
+	}
+	orgFail := e.AlertOrganizeFail
+	if orgFail == nil {
+		orgFail = boolPtr(false)
+	}
+	ingestDone := e.NotifyIngestDone
+	if ingestDone == nil {
+		ingestDone = boolPtr(false)
+	}
+	return Config{
+		Enabled:             e.Enabled,
+		CorpID:              strings.TrimSpace(e.CorpID),
+		AgentID:             strings.TrimSpace(e.AgentID),
+		Secret:              e.Secret,
+		Token:               e.Token,
+		EncodingAESKey:      e.EncodingAESKey,
+		CallbackAccessToken: e.CallbackAccessToken,
+		CallbackBaseURL:     baseURL,
+		ShareEnabled:        e.ShareEnabled,
+		ShareRepeatPolicy:   e.ShareRepeatPolicy,
+		ShareCheckMinutes:   e.ShareCheckMinutes,
+		MenuEnabled:         e.MenuEnabled && !e.MenuSyncForbidden(),
+		MenuOrganize:        e.MenuOrganize,
+		MenuFullSync:        e.MenuFullSync,
+		MenuIncrementalSync: e.MenuIncrementalSync,
+		AllowUsers:          e.AllowUsers,
+		AlertUsers:          e.AlertUsers,
+		AlertPanAuth:        panAuth,
+		AlertPlaybackFail:   playbackFail,
+		AlertOrganizeFail:   orgFail,
+		NotifyIngestDone:    ingestDone,
+	}
+}
+
+func (c Config) FindExtraApp(appID string) (ExtraApp, bool) {
+	id := strings.TrimSpace(appID)
+	for _, app := range c.ExtraApps {
+		if strings.EqualFold(strings.TrimSpace(app.ID), id) {
+			return app, true
+		}
+	}
+	return ExtraApp{}, false
+}
+
+func (c Config) AppConfig(appID string) (cfg Config, name string, callbackEnabled bool, ok bool) {
+	id := strings.TrimSpace(appID)
+	if id == "" || strings.EqualFold(id, "primary") {
+		return c, "主应用", c.Enabled, true
+	}
+	app, found := c.FindExtraApp(id)
+	if !found {
+		return Config{}, "", false, false
+	}
+	return app.AsConfig(c.CallbackBaseURL), strings.TrimSpace(app.Name), app.CallbackEnabled, true
+}
+
+func (c Config) ListApps() []AppInfo {
+	out := make([]AppInfo, 0, 1+len(c.ExtraApps))
+	if c.Enabled && strings.TrimSpace(c.CorpID) != "" && strings.TrimSpace(c.AgentID) != "" {
+		out = append(out, AppInfo{
+			ID:              "primary",
+			Name:            "主应用（115-direct）",
+			CorpID:          strings.TrimSpace(c.CorpID),
+			AgentID:         strings.TrimSpace(c.AgentID),
+			Enabled:         true,
+			CallbackEnabled: true,
+			IsPrimary:       true,
+		})
+	}
+	for _, app := range c.ExtraApps {
+		if !app.Enabled || strings.TrimSpace(app.CorpID) == "" || strings.TrimSpace(app.AgentID) == "" || strings.TrimSpace(app.Secret) == "" {
+			continue
+		}
+		out = append(out, AppInfo{
+			ID:              strings.TrimSpace(app.ID),
+			Name:            strings.TrimSpace(app.Name),
+			CorpID:          strings.TrimSpace(app.CorpID),
+			AgentID:         strings.TrimSpace(app.AgentID),
+			Enabled:         true,
+			CallbackEnabled: app.CallbackEnabled && app.EffectiveMode() == "bidirectional",
+			IsPrimary:       false,
+		})
+	}
+	return out
+}
+
+type cachedToken struct {
+	value string
+	until time.Time
 }
 
 type Handler struct {
@@ -56,18 +222,37 @@ type Handler struct {
 	StatusSnapshot func(context.Context) string
 	HTTP           *http.Client
 	mu             sync.Mutex
-	accessToken    string
-	tokenKey       string
-	tokenUntil     time.Time
+	tokens         map[string]cachedToken
 	alertCooldowns map[string]time.Time
 }
 
 func (h *Handler) InvalidateToken() {
 	h.mu.Lock()
-	h.accessToken = ""
-	h.tokenKey = ""
-	h.tokenUntil = time.Time{}
+	h.tokens = nil
 	h.mu.Unlock()
+}
+
+func (h *Handler) invalidateTokenKey(corpID, secret string) {
+	h.mu.Lock()
+	if h.tokens != nil {
+		delete(h.tokens, corpID+"\x00"+secret)
+	}
+	h.mu.Unlock()
+}
+
+func encodeSender(appID, user string) string {
+	id := strings.TrimSpace(appID)
+	if id == "" || strings.EqualFold(id, "primary") {
+		return user
+	}
+	return id + "::" + user
+}
+
+func splitSender(sender string) (appID, user string) {
+	if idx := strings.Index(sender, "::"); idx > 0 {
+		return sender[:idx], sender[idx+2:]
+	}
+	return "", sender
 }
 
 var (
@@ -79,9 +264,18 @@ func NewHandler(st *store.Store, jobs *organize.Service, loader func(context.Con
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	cfg, err := h.Config(r.Context())
-	if err != nil || !cfg.Enabled {
+	h.ServeAppHTTP(w, r, "")
+}
+
+func (h *Handler) ServeAppHTTP(w http.ResponseWriter, r *http.Request, appID string) {
+	rootCfg, err := h.Config(r.Context())
+	if err != nil {
 		h.callbackError(w, r, http.StatusServiceUnavailable, "callback not configured", "企业微信回调未启用或配置读取失败")
+		return
+	}
+	cfg, appName, cbEnabled, ok := rootCfg.AppConfig(appID)
+	if !ok || !cfg.Enabled || (strings.TrimSpace(appID) != "" && !strings.EqualFold(strings.TrimSpace(appID), "primary") && !cbEnabled) {
+		h.callbackError(w, r, http.StatusServiceUnavailable, "callback not configured", fmt.Sprintf("企业微信应用(%s)回调未启用或不存在", strings.TrimSpace(appName)))
 		return
 	}
 	if cfg.CallbackAccessToken == "" {
@@ -147,7 +341,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if message.MsgType == "text" || message.MsgType == "link" || message.MsgType == "event" {
 		if !allowed(cfg.AllowUsers, message.FromUser) {
-			h.audit(r.Context(), fmt.Sprintf("企业微信消息被 UserID 白名单拒绝：%s", message.FromUser))
+			h.audit(r.Context(), fmt.Sprintf("企业微信(%s)消息被 UserID 白名单拒绝：%s", appName, message.FromUser))
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("success"))
 			return
@@ -156,6 +350,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if dedup == "" {
 			sum := sha256.Sum256([]byte(message.FromUser + strconv.FormatInt(message.CreateTime, 10) + message.MsgType + message.Event + message.EventKey + message.Content + message.URL + message.Title + message.Description))
 			dedup = hex.EncodeToString(sum[:])
+		}
+		if strings.TrimSpace(appID) != "" && !strings.EqualFold(strings.TrimSpace(appID), "primary") {
+			dedup = strings.TrimSpace(appID) + ":" + dedup
 		}
 		fresh := true
 		if h.Store != nil {
@@ -166,19 +363,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if fresh {
-			h.audit(r.Context(), fmt.Sprintf("企业微信消息已接收：类型=%s 事件=%s 按钮=%s", message.MsgType, message.Event, message.EventKey))
+			routedSender := encodeSender(appID, message.FromUser)
+			h.audit(r.Context(), fmt.Sprintf("企业微信(%s)消息已接收：类型=%s 事件=%s 按钮=%s", appName, message.MsgType, message.Event, message.EventKey))
 			if message.MsgType == "link" {
-				go h.handleText(message.FromUser, message.URL+"\n"+message.Title+"\n"+message.Description)
+				go h.handleText(routedSender, message.URL+"\n"+message.Title+"\n"+message.Description)
 			} else if message.MsgType == "text" {
-				go h.handleText(message.FromUser, message.Content)
+				go h.handleText(routedSender, message.Content)
 			} else {
-				go h.handleEvent(message.FromUser, message.Event, message.EventKey)
+				go h.handleEvent(routedSender, message.Event, message.EventKey)
 			}
 		} else {
-			h.audit(r.Context(), "企业微信重复消息已忽略")
+			h.audit(r.Context(), fmt.Sprintf("企业微信(%s)重复消息已忽略", appName))
 		}
 	} else {
-		h.audit(r.Context(), fmt.Sprintf("企业微信消息已忽略：不支持的消息类型=%s，请发送文字或链接卡片", message.MsgType))
+		h.audit(r.Context(), fmt.Sprintf("企业微信(%s)消息已忽略：不支持的消息类型=%s，请发送文字或链接卡片", appName, message.MsgType))
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("success"))
@@ -203,8 +401,13 @@ func (h *Handler) handleEvent(sender, event, key string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	cfg, err := h.Config(ctx)
+	rootCfg, err := h.Config(ctx)
 	if err != nil {
+		return
+	}
+	appID, _ := splitSender(sender)
+	cfg, _, _, ok := rootCfg.AppConfig(appID)
+	if !ok {
 		return
 	}
 	if !cfg.MenuEnabled {
@@ -255,12 +458,28 @@ type menuButton struct {
 	Key  string `json:"key"`
 }
 
-// SyncMenu applies the enabled buttons to the WeCom application menu. It is
-// explicit so changing a switch never makes an external API call implicitly.
+// SyncMenu applies the enabled buttons to the primary WeCom application menu.
 func (h *Handler) SyncMenu(ctx context.Context) error {
-	cfg, err := h.Config(ctx)
+	return h.SyncMenuForApp(ctx, "")
+}
+
+// SyncMenuForApp applies the enabled buttons to a specific WeCom application menu.
+func (h *Handler) SyncMenuForApp(ctx context.Context, appID string) error {
+	rootCfg, err := h.Config(ctx)
 	if err != nil {
 		return err
+	}
+	cfg, appName, _, ok := rootCfg.AppConfig(appID)
+	if !ok {
+		return fmt.Errorf("未找到指定的企业微信应用：%s", appID)
+	}
+	if strings.TrimSpace(appID) != "" && !strings.EqualFold(strings.TrimSpace(appID), "primary") {
+		if extra, found := rootCfg.FindExtraApp(appID); found && extra.MenuSyncForbidden() {
+			return fmt.Errorf("应用「%s」已禁用自定义菜单同步，以保护 CMS 或原有企业微信菜单不被覆盖", appName)
+		}
+	}
+	if strings.TrimSpace(cfg.CorpID) == "" || strings.TrimSpace(cfg.AgentID) == "" || strings.TrimSpace(cfg.Secret) == "" {
+		return fmt.Errorf("请先为应用「%s」配置 CorpID、AgentID 与 Secret", appName)
 	}
 	token, err := h.token(ctx, cfg)
 	if err != nil {
@@ -288,13 +507,13 @@ func (h *Handler) SyncMenu(ctx context.Context) error {
 		body, _ := json.Marshal(map[string]any{"button": buttons})
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(body)))
 		req.Header.Set("Content-Type", "application/json")
-		return h.menuResponse(req)
+		return h.menuResponse(req, cfg)
 	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	return h.menuResponse(req)
+	return h.menuResponse(req, cfg)
 }
 
-func (h *Handler) menuResponse(req *http.Request) error {
+func (h *Handler) menuResponse(req *http.Request, cfg Config) error {
 	resp, err := h.HTTP.Do(req)
 	if err != nil {
 		return err
@@ -309,7 +528,7 @@ func (h *Handler) menuResponse(req *http.Request) error {
 	}
 	if result.ErrCode != 0 {
 		if result.ErrCode == 40014 || result.ErrCode == 42001 {
-			h.InvalidateToken()
+			h.invalidateTokenKey(cfg.CorpID, cfg.Secret)
 		}
 		return fmt.Errorf("WeCom menu: %d %s", result.ErrCode, result.ErrMsg)
 	}
@@ -336,9 +555,15 @@ func (h *Handler) verify(w http.ResponseWriter, r *http.Request, cfg Config) {
 func (h *Handler) handleText(sender, content string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	cfg, err := h.Config(ctx)
+	rootCfg, err := h.Config(ctx)
 	if err != nil {
 		h.audit(ctx, "企业微信分享消息处理失败：配置读取失败")
+		return
+	}
+	appID, _ := splitSender(sender)
+	cfg, _, _, ok := rootCfg.AppConfig(appID)
+	if !ok {
+		h.audit(ctx, "企业微信分享消息处理失败：未找到对应应用配置")
 		return
 	}
 	if h.handleCommand(ctx, sender, content) {
@@ -387,10 +612,47 @@ func (h *Handler) reply(ctx context.Context, user, content string) {
 }
 
 func (h *Handler) Send(ctx context.Context, user, content string) error {
-	cfg, err := h.Config(ctx)
-	if err != nil || !cfg.Enabled {
+	appID, realUser := splitSender(user)
+	rootCfg, err := h.Config(ctx)
+	if err != nil {
 		return err
 	}
+	cfg, _, _, ok := rootCfg.AppConfig(appID)
+	if !ok || !cfg.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(realUser) == "" {
+		realUser = AlertRecipients(cfg)
+	}
+	return h.sendWithConfig(ctx, cfg, realUser, content)
+}
+
+func (h *Handler) PushMessage(ctx context.Context, appID, user, content string) error {
+	if strings.TrimSpace(content) == "" {
+		return fmt.Errorf("推送内容不能为空")
+	}
+	rootCfg, err := h.Config(ctx)
+	if err != nil {
+		return err
+	}
+	cfg, appName, _, ok := rootCfg.AppConfig(appID)
+	if !ok {
+		return fmt.Errorf("未找到指定的企业微信应用：%s", appID)
+	}
+	if !cfg.Enabled {
+		return fmt.Errorf("企业微信应用「%s」未启用", appName)
+	}
+	if strings.TrimSpace(cfg.CorpID) == "" || strings.TrimSpace(cfg.AgentID) == "" || strings.TrimSpace(cfg.Secret) == "" {
+		return fmt.Errorf("企业微信应用「%s」未配置完整的 CorpID、AgentID 与 Secret", appName)
+	}
+	target := strings.TrimSpace(user)
+	if target == "" {
+		target = AlertRecipients(cfg)
+	}
+	return h.sendWithConfig(ctx, cfg, target, content)
+}
+
+func (h *Handler) sendWithConfig(ctx context.Context, cfg Config, user, content string) error {
 	token, err := h.token(ctx, cfg)
 	if err != nil {
 		return err
@@ -412,7 +674,7 @@ func (h *Handler) Send(ctx context.Context, user, content string) error {
 	}
 	if result.ErrCode != 0 {
 		if result.ErrCode == 40014 || result.ErrCode == 42001 {
-			h.InvalidateToken()
+			h.invalidateTokenKey(cfg.CorpID, cfg.Secret)
 		}
 		return fmt.Errorf("WeCom send: %d %s", result.ErrCode, result.ErrMsg)
 	}
@@ -423,8 +685,10 @@ func (h *Handler) token(ctx context.Context, cfg Config) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	key := cfg.CorpID + "\x00" + cfg.Secret
-	if h.accessToken != "" && h.tokenKey == key && time.Now().Before(h.tokenUntil) {
-		return h.accessToken, nil
+	if h.tokens != nil {
+		if cached, ok := h.tokens[key]; ok && cached.value != "" && time.Now().Before(cached.until) {
+			return cached.value, nil
+		}
 	}
 	endpoint := "https://qyapi.weixin.qq.com/cgi-bin/gettoken?corpid=" + url.QueryEscape(cfg.CorpID) + "&corpsecret=" + url.QueryEscape(cfg.Secret)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -445,14 +709,18 @@ func (h *Handler) token(ctx context.Context, cfg Config) (string, error) {
 	if result.ErrCode != 0 || result.AccessToken == "" {
 		return "", fmt.Errorf("WeCom token: %d %s", result.ErrCode, result.ErrMsg)
 	}
-	h.accessToken = result.AccessToken
-	h.tokenKey = key
+	if h.tokens == nil {
+		h.tokens = map[string]cachedToken{}
+	}
 	ttl := result.Expires - 120
 	if ttl < 60 {
 		ttl = 60
 	}
-	h.tokenUntil = time.Now().Add(time.Duration(ttl) * time.Second)
-	return h.accessToken, nil
+	h.tokens[key] = cachedToken{
+		value: result.AccessToken,
+		until: time.Now().Add(time.Duration(ttl) * time.Second),
+	}
+	return result.AccessToken, nil
 }
 
 func allowed(list []string, user string) bool {

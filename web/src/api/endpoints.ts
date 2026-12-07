@@ -3,11 +3,14 @@ import type {
   AuditLog,
   BackupSnapshot,
   ClassificationConfig,
+  CMSPushHealth,
+  CMSPushSummary,
   CMSRecord,
   CMSScanItem,
   CMSSettings,
   CMSStatus,
   CorrectionPreviewResponse,
+  CreatedPan115Share,
   DashboardResponse,
   DeletePreviewResponse,
   DeletionReview,
@@ -30,6 +33,9 @@ import type {
   PanAccountResponse,
   PanEntry,
   PanRateLimitStatus,
+  DiscoverMediaDetail,
+  DiscoverMediaResponse,
+  PanSouHealth,
   PlaybackDiagnoseResult,
   PlaybackEvent,
   PlaybackSettings,
@@ -37,6 +43,14 @@ import type {
   ProxySettings,
   RecognitionCacheEntry,
   RecognitionSettings,
+  RSSCheckSummary,
+  RSSExternalSourcesConfig,
+  RSSItemRecord,
+  RSSOfflineSyncSummary,
+  RSSSearchResult,
+  RSSShareCheckStatus,
+  RSSSourceMeta,
+  RSSSubscription,
   ScheduledJob,
   SessionInfo,
   ShareSubscription,
@@ -50,6 +64,7 @@ import type {
   UploadSession,
   UploadTask,
   UserRole,
+  WeComAppInfo,
   WeComSettings,
 } from './types'
 
@@ -211,14 +226,19 @@ export const organizeApi = {
     apiRequest<{ ok: boolean }>(`/api/v1/executions/${encodeURIComponent(id)}/retry`, { method: 'POST', body: '{}' }),
   deleteExecution: (id: string) =>
     apiRequest<{ ok: boolean }>(`/api/v1/executions/${encodeURIComponent(id)}`, { method: 'DELETE', body: '{}' }),
+  clearExecutions: (ids?: string[]) =>
+    apiRequest<{ ok: boolean; cleared: number }>('/api/v1/executions/clear', {
+      method: 'POST',
+      body: JSON.stringify(ids && ids.length ? { ids } : {}),
+    }),
   mediaLinks: () =>
     apiRequest<{
       media: Array<{ id: string; remote_id: string; name: string; strm_path: string; remote_path: string; missing_count: number }>
       links: Array<{ remote_id: string; source_path: string; output_path: string; kind: string; tmdb_id: number; deleted?: string; unavailable?: boolean }>
     }>('/api/v1/media'),
   // TMDB
-  tmdbSearch: (q: string, kind: 'movie' | 'tv') =>
-    apiRequest<{ items: TMDBCandidate[] }>(`/api/v1/tmdb/search${qs({ q, kind })}`),
+  tmdbSearch: (q: string, kind?: 'movie' | 'tv' | '') =>
+    apiRequest<{ items: TMDBCandidate[] }>(`/api/v1/tmdb/search${qs({ q, kind: kind || undefined })}`),
   tmdbDetails: (kind: 'movie' | 'tv', id: number) =>
     apiRequest<TMDBDetails>(`/api/v1/tmdb/details${qs({ kind, id })}`),
   tmdbSeason: (id: number, season: number) =>
@@ -230,6 +250,16 @@ export const organizeApi = {
 
 export const filesApi = {
   browse115: (cid = '0') => apiRequest<{ cid: string; entries: PanEntry[] }>(`/api/v1/files/115${qs({ cid })}`),
+  create115Share: (payload: { file_ids: string[]; duration?: number; receive_code?: string; title?: string }) =>
+    apiRequest<CreatedPan115Share>('/api/v1/115/share/create', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  accept115ShareProtocol: () =>
+    apiRequest<{ ok: boolean }>('/api/v1/115/share/agree-protocol', {
+      method: 'POST',
+      body: '{}',
+    }),
   browseSTRM: (scope: 'output' | 'pending', path = '') =>
     apiRequest<{ path: string; parent: string; entries: LocalFileEntry[] }>(`/api/v1/files/strm${qs({ scope, path })}`),
   readSTRM: (scope: 'output' | 'pending', path: string) =>
@@ -273,9 +303,34 @@ export const settingsApi = {
   getJellyfin: () => apiRequest<JellyfinSettings>('/api/v1/settings/jellyfin'),
   testJellyfin: () => apiRequest<Record<string, unknown>>('/api/v1/jellyfin/test', { method: 'POST', body: '{}' }),
   getWeCom: () => apiRequest<Partial<WeComSettings>>('/api/v1/settings/wecom'),
-  revealWeComCallbackURL: () => apiRequest<{ url: string }>('/api/v1/wecom/callback-url', { method: 'POST', body: '{}' }),
-  syncWeComMenu: () => apiRequest<{ ok: boolean }>('/api/v1/wecom/menu/sync', { method: 'POST', body: '{}' }),
-  sendWeComTestAlert: () => apiRequest<{ ok: boolean }>('/api/v1/wecom/test-alert', { method: 'POST', body: '{}' }),
+  listWeComApps: () => apiRequest<{ items: WeComAppInfo[] }>('/api/v1/wecom/apps'),
+  pushWeComMessage: (payload: {
+    app_id: string
+    touser?: string
+    title?: string
+    url?: string
+    message?: string
+    items?: Array<{ title: string; url: string }>
+  }) =>
+    apiRequest<{ ok: boolean }>('/api/v1/wecom/push', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  revealWeComCallbackURL: (appId?: string) =>
+    apiRequest<{ url: string }>('/api/v1/wecom/callback-url', {
+      method: 'POST',
+      body: JSON.stringify(appId ? { app_id: appId } : {}),
+    }),
+  syncWeComMenu: (appId?: string) =>
+    apiRequest<{ ok: boolean }>('/api/v1/wecom/menu/sync', {
+      method: 'POST',
+      body: JSON.stringify(appId ? { app_id: appId } : {}),
+    }),
+  sendWeComTestAlert: (appId?: string) =>
+    apiRequest<{ ok: boolean }>('/api/v1/wecom/test-alert', {
+      method: 'POST',
+      body: JSON.stringify(appId ? { app_id: appId } : {}),
+    }),
   getIngestWebhook: () => apiRequest<Partial<IngestWebhookSettings>>('/api/v1/settings/ingest_webhook'),
   getPlayback: () => apiRequest<Partial<PlaybackSettings>>('/api/v1/settings/playback'),
   getProxy: () => apiRequest<Partial<ProxySettings>>('/api/v1/settings/proxy'),
@@ -394,5 +449,193 @@ export const backupApi = {
     apiRequest<{ ok: boolean; applied: string[] }>('/api/v1/backup/config-import', {
       method: 'POST',
       body: JSON.stringify(bundle),
+    }),
+}
+
+export const rssApi = {
+  sources: () => apiRequest<{ sources: RSSSourceMeta[]; external?: RSSExternalSourcesConfig }>('/api/v1/rss/sources'),
+  discover: (params: { source?: string; q?: string; kind?: string; page?: number }) =>
+    apiRequest<DiscoverMediaResponse>(
+      `/api/v1/rss/discover${qs({ source: params.source, q: params.q, kind: params.kind, page: params.page })}`,
+    ),
+  discoverDetail: (params: { kind?: string; id?: number; douban_id?: string; title?: string; year?: number }) =>
+    apiRequest<DiscoverMediaDetail>(
+      `/api/v1/rss/discover/detail${qs({
+        kind: params.kind,
+        id: params.id || undefined,
+        douban_id: params.douban_id || undefined,
+        title: params.title || undefined,
+        year: params.year || undefined,
+      })}`,
+    ),
+  getConfig: () => apiRequest<RSSExternalSourcesConfig>('/api/v1/rss/config'),
+  saveConfig: (payload: RSSExternalSourcesConfig) =>
+    apiRequest<RSSExternalSourcesConfig>('/api/v1/rss/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  checkPanSou: (url?: string, token?: string) =>
+    apiRequest<PanSouHealth>('/api/v1/rss/pansou/check', {
+      method: 'POST',
+      body: JSON.stringify({ url: url || '', token: token || '' }),
+    }),
+  checkCMS: (payload: {
+    mode?: string
+    url?: string
+    token?: string
+    forward_url?: string
+    wecom_corp_id?: string
+    wecom_token?: string
+    wecom_aes_key?: string
+  }) =>
+    apiRequest<CMSPushHealth>('/api/v1/rss/cms/check', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  pushCMS: (items: Array<{ title: string; url: string; kind?: string }>) =>
+    apiRequest<CMSPushSummary>('/api/v1/rss/cms/push', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    }),
+  search: (payload: {
+    query?: string
+    sources?: string[]
+    custom_url?: string
+    include_keywords?: string[]
+    exclude_keywords?: string[]
+    groups?: string[]
+    min_resolution?: number
+    exclude_batch?: boolean
+    include_regex?: string
+    exclude_regex?: string
+    tmdb_kind?: string
+    tmdb_id?: number
+    source_season?: number
+    season?: number
+    episode_offset?: number
+    skip_in_library?: boolean
+    allow_upgrade?: boolean
+    auto_match_tmdb?: boolean
+    subscription_id?: string
+  }) =>
+    apiRequest<RSSSearchResult>('/api/v1/rss/search', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  checkShares: (items: Array<{ info_hash?: string; share_url: string; share_code?: string }>) =>
+    apiRequest<{ results: Record<string, RSSShareCheckStatus> }>('/api/v1/rss/check-shares', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    }),
+  offline: (payload: {
+    items: Array<{
+      kind?: 'magnet' | 'share115'
+      info_hash: string
+      title: string
+      magnet?: string
+      share_url?: string
+      share_code?: string
+      source?: string
+      season?: number
+      episode?: number
+      episode_end?: number
+      quality_label?: string
+      pub_date?: string
+    }>
+    tmdb_kind?: string
+    tmdb_id?: number
+    season?: number
+    auto_organize?: boolean
+    target_cid?: string
+  }) =>
+    apiRequest<{ ok: boolean; submitted: number; items: RSSItemRecord[] }>('/api/v1/rss/offline', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listSubscriptions: () => apiRequest<{ items: RSSSubscription[] }>('/api/v1/rss/subscriptions'),
+  createSubscription: (payload: {
+    name?: string
+    query?: string
+    sources?: string[]
+    custom_url?: string
+    include_keywords?: string[]
+    exclude_keywords?: string[]
+    groups?: string[]
+    min_resolution?: number
+    exclude_batch?: boolean
+    include_regex?: string
+    exclude_regex?: string
+    tmdb_kind?: string
+    tmdb_id?: number
+    tmdb_title?: string
+    source_season?: number
+    season?: number
+    episode_offset?: number
+    skip_in_library?: boolean
+    allow_upgrade?: boolean
+    auto_organize?: boolean
+    target_cid?: string
+    delivery_target?: '115' | 'cms'
+    interval_minutes: number
+    enabled?: boolean
+    seed_mode?: 'skip_existing' | 'download_latest' | 'selected' | 'download_all'
+    latest_count?: number
+    selected_hashes?: string[]
+    async_seed?: boolean
+  }) =>
+    apiRequest<{ item: RSSSubscription; summary?: RSSCheckSummary }>('/api/v1/rss/subscriptions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateSubscription: (
+    id: string,
+    payload: Partial<RSSSubscription> & {
+      sources_set?: boolean
+      include_set?: boolean
+      exclude_set?: boolean
+      groups_set?: boolean
+      completed?: boolean
+    },
+  ) =>
+    apiRequest<{ item: RSSSubscription }>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteSubscription: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      body: '{}',
+    }),
+  checkSubscription: (id: string) =>
+    apiRequest<RSSCheckSummary>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}/check`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  backfillSubscription: (id: string) =>
+    apiRequest<RSSCheckSummary>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}/backfill`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  shareSubscription: (id: string, payload?: { duration?: number; receive_code?: string }) =>
+    apiRequest<CreatedPan115Share>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}/share`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+  checkAllSubscriptions: () =>
+    apiRequest<{ checked: number; updated: number; submitted: number; skipped: number; failed: number }>('/api/v1/rss/subscriptions/check-all', {
+      method: 'POST',
+      body: '{}',
+    }),
+  listItems: (id: string, limit = 100) =>
+    apiRequest<{ items: RSSItemRecord[] }>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}/items${qs({ limit })}`),
+  clearFailedItems: (id: string) =>
+    apiRequest<{ ok: boolean; cleared: number }>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}/items/failed`, {
+      method: 'DELETE',
+      body: '{}',
+    }),
+  syncOffline: () =>
+    apiRequest<RSSOfflineSyncSummary>('/api/v1/rss/items/sync-offline', {
+      method: 'POST',
+      body: '{}',
     }),
 }

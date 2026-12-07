@@ -45,7 +45,10 @@ type placementFile struct {
 	SHA1     string `json:"sha1"`
 }
 
-var seasonFolderRE = regexp.MustCompile(`(?i)^(?:season[\s._-]*|s)(\d{1,2})$`)
+var (
+	seasonFolderRE  = regexp.MustCompile(`(?i)^(?:season[\s._-]*|s)(\d{1,2})$`)
+	chineseSeasonRE = regexp.MustCompile(`第\s*(\d{1,2})\s*季`)
+)
 
 func parseSeasonFolderNumber(name string) (int, bool) {
 	trimmed := strings.TrimSpace(name)
@@ -61,6 +64,129 @@ func parseSeasonFolderNumber(name string) (int, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+func canonicalSeasonFolderName(season int) string {
+	if season == 0 {
+		return "Specials"
+	}
+	return fmt.Sprintf("Season %02d", season)
+}
+
+func seasonFolderPriority(name string, season int) int {
+	trimmed := strings.TrimSpace(name)
+	if strings.EqualFold(trimmed, canonicalSeasonFolderName(season)) {
+		return 3
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "season") {
+		return 2
+	}
+	return 1
+}
+
+// inferTVSeason determines the canonical season number for a TV file so every
+// episode is always archived under a unified Season XX (or Specials) subfolder
+// inside the show's single directory, never left loose at the show root.
+func inferTVSeason(file sourceFile, sourceName string, epRe *regexp.Regexp, overrideSeason int) int {
+	if overrideSeason > 0 {
+		return overrideSeason
+	}
+	if epRe != nil {
+		if matches := epRe.FindStringSubmatch(file.Entry.Name); len(matches) >= 3 {
+			var s int
+			if _, err := fmt.Sscanf(matches[1], "%d", &s); err == nil && s >= 0 && s <= 99 {
+				return s
+			}
+		}
+	}
+	if ep, ok := parseEpisode(file.Entry.Name); ok && ep.Season >= 0 && ep.Season <= 99 {
+		return ep.Season
+	}
+	relDir := filepath.ToSlash(filepath.Dir(file.Relative))
+	if relDir != "." && relDir != "" {
+		parts := strings.Split(relDir, "/")
+		for i := len(parts) - 1; i >= 0; i-- {
+			if n, ok := parseSeasonFolderNumber(parts[i]); ok && n >= 0 && n <= 99 {
+				return n
+			}
+			if m := chineseSeasonRE.FindStringSubmatch(parts[i]); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 && n <= 99 {
+					return n
+				}
+			}
+		}
+	}
+	if n, ok := parseSeasonFolderNumber(sourceName); ok && n >= 0 && n <= 99 {
+		return n
+	}
+	if m := chineseSeasonRE.FindStringSubmatch(file.Entry.Name); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 && n <= 99 {
+			return n
+		}
+	}
+	if m := chineseSeasonRE.FindStringSubmatch(sourceName); len(m) == 2 {
+		if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 && n <= 99 {
+			return n
+		}
+	}
+	return 1
+}
+
+func subtitleEpisodeKey(name string, epRe *regexp.Regexp) string {
+	if epRe != nil {
+		if m := epRe.FindStringSubmatch(name); len(m) >= 3 {
+			var s, e int
+			if _, err1 := fmt.Sscanf(m[1], "%d", &s); err1 == nil {
+				if _, err2 := fmt.Sscanf(m[2], "%d", &e); err2 == nil {
+					return fmt.Sprintf("%d:%d", s, e)
+				}
+			}
+		}
+	}
+	if ep, ok := parseEpisode(name); ok {
+		return fmt.Sprintf("%d:%d", ep.Season, ep.Start)
+	}
+	return ""
+}
+
+func matchingSidecarSubtitles(sourceFiles, selectedVideos []sourceFile, epRe *regexp.Regexp) []sourceFile {
+	if len(selectedVideos) == 0 {
+		return nil
+	}
+	selectedStems := map[string]bool{}
+	selectedEps := map[string]bool{}
+	for _, v := range selectedVideos {
+		stem := strings.ToLower(strings.TrimSuffix(v.Entry.Name, filepath.Ext(v.Entry.Name)))
+		if stem != "" {
+			selectedStems[stem] = true
+		}
+		if key := subtitleEpisodeKey(v.Entry.Name, epRe); key != "" {
+			selectedEps[key] = true
+		}
+	}
+	var subs []sourceFile
+	for _, f := range sourceFiles {
+		if classify(f.Entry.Name) != Subtitle {
+			continue
+		}
+		subStem := strings.ToLower(strings.TrimSuffix(f.Entry.Name, filepath.Ext(f.Entry.Name)))
+		matched := false
+		for vStem := range selectedStems {
+			if subStem == vStem || strings.HasPrefix(subStem, vStem+".") || strings.HasPrefix(subStem, vStem+"_") || strings.HasPrefix(subStem, vStem+"-") {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			if key := subtitleEpisodeKey(f.Entry.Name, epRe); key != "" && selectedEps[key] {
+				matched = true
+			}
+		}
+		if matched {
+			subs = append(subs, f)
+		}
+	}
+	return subs
 }
 
 func placementInventory(files []sourceFile) []placementFile {
@@ -309,6 +435,21 @@ func (s *Service) filterReceivedForPlacement(ctx context.Context, details *tmdb.
 	return selected, skipped, nil
 }
 
+// canonicalWorkDirName returns a clean library folder name ("Title (Year)" or "Title")
+// instead of leaking temporary staging names like "[接收中-xxxx]" into the 115 library.
+func canonicalWorkDirName(details *tmdb.Details, fallback string) string {
+	if details != nil {
+		title := safeName(strings.TrimSpace(details.Title))
+		if title != "" {
+			if details.Year > 0 {
+				return fmt.Sprintf("%s (%d)", title, details.Year)
+			}
+			return title
+		}
+	}
+	return fallback
+}
+
 // findExistingLibraryWorkDir looks for an existing canonical directory for the
 // given work under category/subcategory (preferring clean folders without [v-]
 // or [接收中-] suffixes).
@@ -317,7 +458,11 @@ func (s *Service) findExistingLibraryWorkDir(ctx context.Context, subcategoryCID
 	if err != nil {
 		return "", ""
 	}
+	canonicalName := canonicalWorkDirName(details, "")
 	knownNames := map[string]bool{}
+	if canonicalName != "" {
+		knownNames[canonicalName] = true
+	}
 	if details != nil && details.ID > 0 {
 		prefix := filepath.ToSlash(filepath.Join(category, subcategory)) + "/"
 		if links, err := s.Store.ListLinks(ctx); err == nil {
@@ -346,13 +491,14 @@ func (s *Service) findExistingLibraryWorkDir(ctx context.Context, subcategoryCID
 	isClean := func(name string) bool {
 		return !strings.Contains(name, "[v-") && !strings.Contains(name, "[接收中-")
 	}
+	_, sourceIsSeasonOnly := parseSeasonFolderNumber(sourceName)
 	var fallback *pan115.Entry
 	for i := range entries {
 		e := &entries[i]
 		if !e.Directory {
 			continue
 		}
-		matches := e.Name == sourceName || knownNames[e.Name]
+		matches := (!sourceIsSeasonOnly && e.Name == sourceName) || knownNames[e.Name]
 		if !matches && details != nil && details.ID > 0 {
 			if hint := tmdb.ExtractHint(e.Name); hint.TMDBID == details.ID {
 				matches = true
@@ -374,36 +520,33 @@ func (s *Service) findExistingLibraryWorkDir(ctx context.Context, subcategoryCID
 	return "", ""
 }
 
-func (s *Service) resolveSelectiveDestDir(ctx context.Context, showCID, showPath string, file sourceFile, details *tmdb.Details, epRe *regexp.Regexp) (string, string, error) {
+type seasonDirTarget struct {
+	cid      string
+	relPath  string
+	priority int
+}
+
+func (s *Service) resolveSelectiveDestDir(ctx context.Context, showCID, showPath, sourceName string, file sourceFile, details *tmdb.Details, epRe *regexp.Regexp, overrideSeason int, seasonCache map[int]seasonDirTarget) (string, string, error) {
+	// For TV shows, ALWAYS place episodes (and sidecar subtitles) into a
+	// unified Season XX (or Specials) folder inside the single show directory.
+	// Never drop loose videos at the show root or recreate messy release subfolders.
+	if details != nil && details.Kind == "tv" {
+		season := inferTVSeason(file, sourceName, epRe, overrideSeason)
+		if cached, ok := seasonCache[season]; ok {
+			return cached.cid, cached.relPath, nil
+		}
+		seasonName := canonicalSeasonFolderName(season)
+		cid, err := s.ensureDir(ctx, showCID, seasonName)
+		if err != nil {
+			return "", "", err
+		}
+		relPath := filepath.Join(showPath, seasonName)
+		seasonCache[season] = seasonDirTarget{cid: cid, relPath: relPath, priority: 3}
+		return cid, relPath, nil
+	}
 	relDir := filepath.ToSlash(filepath.Dir(file.Relative))
 	if relDir == "." {
 		relDir = ""
-	}
-	// For TV episodes, prefer matching an existing Season/Sxx folder inside the
-	// canonical show directory so follow-up episodes merge seamlessly.
-	if details != nil && details.Kind == "tv" && epRe != nil {
-		if matches := epRe.FindStringSubmatch(file.Entry.Name); len(matches) >= 3 {
-			season := 0
-			fmt.Sscanf(matches[1], "%d", &season)
-			if children, err := s.Pan.List(ctx, showCID); err == nil {
-				for _, child := range children {
-					if !child.Directory {
-						continue
-					}
-					if n, ok := parseSeasonFolderNumber(child.Name); ok && n == season {
-						return child.ID, filepath.Join(showPath, child.Name), nil
-					}
-				}
-			}
-			if relDir == "" {
-				seasonName := fmt.Sprintf("Season %02d", season)
-				cid, err := s.ensureDir(ctx, showCID, seasonName)
-				if err != nil {
-					return "", "", err
-				}
-				return cid, filepath.Join(showPath, seasonName), nil
-			}
-		}
 	}
 	if relDir == "" {
 		return showCID, showPath, nil
@@ -425,17 +568,53 @@ func (s *Service) resolveSelectiveDestDir(ctx context.Context, showCID, showPath
 }
 
 func (s *Service) placeSelectedFiles(ctx context.Context, key string, job *store.TransferJob, subcategoryCID, category, subcategory, sourceName string, details *tmdb.Details, selected []sourceFile, skippedCount int) ([]sourceFile, error) {
+	dirName := sourceName
+	if details != nil && details.Kind == "tv" && strings.TrimSpace(details.Title) != "" {
+		dirName = canonicalWorkDirName(details, sourceName)
+	} else if job != nil && (isTemporaryStageName(sourceName, job.ID) || strings.Contains(sourceName, "[接收中-")) {
+		dirName = canonicalWorkDirName(details, sourceName)
+	}
 	showCID, showPath := s.findExistingLibraryWorkDir(ctx, subcategoryCID, category, subcategory, sourceName, details)
 	if showCID == "" {
 		var err error
-		showCID, err = s.ensureDir(ctx, subcategoryCID, sourceName)
+		showCID, err = s.ensureDir(ctx, subcategoryCID, dirName)
 		if err != nil {
 			return nil, err
 		}
-		showPath = filepath.Join(category, subcategory, sourceName)
+		showPath = filepath.Join(category, subcategory, dirName)
 	}
 	o := s.Options(ctx)
 	epRe, _ := regexp.Compile(o.EpisodeRegex)
+	overrideSeason := 0
+	if job != nil && job.Source == "rss" {
+		var hint struct {
+			Season int `json:"season"`
+		}
+		if s.Store.GetSetting(ctx, "rss_job_hint:"+job.ID, &hint) == nil && hint.Season > 0 {
+			overrideSeason = hint.Season
+		}
+	}
+
+	seasonCache := map[int]seasonDirTarget{}
+	if details != nil && details.Kind == "tv" {
+		if children, err := s.Pan.List(ctx, showCID); err == nil {
+			for _, child := range children {
+				if !child.Directory {
+					continue
+				}
+				if n, ok := parseSeasonFolderNumber(child.Name); ok {
+					prio := seasonFolderPriority(child.Name, n)
+					if prev, exists := seasonCache[n]; !exists || prio > prev.priority {
+						seasonCache[n] = seasonDirTarget{
+							cid:      child.ID,
+							relPath:  filepath.Join(showPath, child.Name),
+							priority: prio,
+						}
+					}
+				}
+			}
+		}
+	}
 
 	type destBucket struct {
 		cid     string
@@ -445,7 +624,7 @@ func (s *Service) placeSelectedFiles(ctx context.Context, key string, job *store
 	buckets := map[string]*destBucket{}
 	order := []string{}
 	for _, f := range selected {
-		destCID, destPath, err := s.resolveSelectiveDestDir(ctx, showCID, showPath, f, details, epRe)
+		destCID, destPath, err := s.resolveSelectiveDestDir(ctx, showCID, showPath, sourceName, f, details, epRe, overrideSeason, seasonCache)
 		if err != nil {
 			return nil, err
 		}
@@ -540,7 +719,13 @@ func (s *Service) placeSelectedFiles(ctx context.Context, key string, job *store
 	if err := s.Store.PutSetting(ctx, key, saved); err != nil {
 		return nil, err
 	}
-	s.Store.Audit(ctx, "library", fmt.Sprintf("115 分类增量归档 %s；新增/升级 %d 个视频，跳过已有 %d 个（接收原件保留待到期清理）", showPath, len(placed), skippedCount))
+	videoCount := 0
+	for _, p := range placed {
+		if classify(p.Entry.Name) == Video {
+			videoCount++
+		}
+	}
+	s.Store.Audit(ctx, "library", fmt.Sprintf("115 分类增量归档 %s；新增/升级 %d 个视频，跳过已有 %d 个（接收原件保留待到期清理）", showPath, videoCount, skippedCount))
 	return placed, nil
 }
 
@@ -656,11 +841,15 @@ func (s *Service) placeReceived(ctx context.Context, cfg DirectoryConfig, job *s
 		}
 		o := s.Options(ctx)
 		existingTVDir := ""
-		if details != nil && details.Kind == "tv" && details.ID > 0 && o.Policy("tv") != "coexist" {
+		if details != nil && details.Kind == "tv" && details.ID > 0 {
 			existingTVDir, _ = s.findExistingLibraryWorkDir(ctx, targetCID, category, subcategory, source.Name, details)
 		}
-		if len(skipped) > 0 || existingTVDir != "" {
-			return s.placeSelectedFiles(ctx, key, job, targetCID, category, subcategory, source.Name, details, selected, len(skipped))
+		unifiedTV := details != nil && details.Kind == "tv" && strings.TrimSpace(details.Title) != ""
+		if len(skipped) > 0 || existingTVDir != "" || unifiedTV || (isTemporaryStageName(source.Name, job.ID) && details != nil && strings.TrimSpace(details.Title) != "") {
+			epRe, _ := regexp.Compile(o.EpisodeRegex)
+			toPlace := append([]sourceFile(nil), selected...)
+			toPlace = append(toPlace, matchingSidecarSubtitles(sourceFiles, selected, epRe)...)
+			return s.placeSelectedFiles(ctx, key, job, targetCID, category, subcategory, source.Name, details, toPlace, len(skipped))
 		}
 	}
 

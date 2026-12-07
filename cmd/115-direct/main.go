@@ -22,6 +22,7 @@ import (
 	"github.com/local/115-direct/internal/netproxy"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/pan115"
+	"github.com/local/115-direct/internal/rsssub"
 	"github.com/local/115-direct/internal/scheduler"
 	"github.com/local/115-direct/internal/secure"
 	"github.com/local/115-direct/internal/store"
@@ -134,6 +135,9 @@ func main() {
 		}
 	}
 	jobs.Alert = wecomHandler.NotifyAlert
+	rssService := rsssub.NewService(st, pan, jobs, &http.Client{Transport: netproxy.New(st, "tmdb"), Timeout: 15 * time.Second})
+	rssService.TMDB = tmdbClient
+	rssService.Alert = wecomHandler.NotifyAlert
 	cmsConfig := jellyfin.DefaultCMSConfig()
 	if err := st.GetSetting(context.Background(), "cms", &cmsConfig); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		panic(err)
@@ -308,6 +312,40 @@ func main() {
 		},
 	})
 	sched.Register(scheduler.JobSpec{
+		ID:              "rss_subscriptions",
+		Name:            "RSS 磁力追更订阅巡检",
+		Description:     "定时聚合抓取各启用中的 BT/磁力 RSS 追更订阅，自动按规则和媒体库去重后提交 115 离线下载。",
+		Category:        "subscription",
+		DefaultEnabled:  true,
+		DefaultInterval: 30,
+		MinInterval:     10,
+		MaxInterval:     1440,
+		Run: func(ctx context.Context) (string, error) {
+			sum, err := rssService.CheckDueSubscriptions(ctx, false)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("已查 %d 项 · 命中 %d 项 · 提交离线 %d 条 · 跳过 %d · 失败 %d", sum.Checked, sum.Updated, sum.Submitted, sum.Skipped, sum.Failed), nil
+		},
+	})
+	sched.Register(scheduler.JobSpec{
+		ID:              "rss_offline_watcher",
+		Name:            "RSS 离线完成自动整理",
+		Description:     "巡检 RSS 追更提交的 115 离线任务，下载完成后自动入队刮削整理、生成 STRM 并刷新 Jellyfin。",
+		Category:        "subscription",
+		DefaultEnabled:  true,
+		DefaultInterval: 3,
+		MinInterval:     1,
+		MaxInterval:     60,
+		Run: func(ctx context.Context) (string, error) {
+			sum, err := rssService.SyncOfflineTasks(ctx)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("检查 %d 条 · 触发整理 %d · 已整理 %d · 失败 %d", sum.Checked, sum.QueuedJobs, sum.Organized, sum.Failed), nil
+		},
+	})
+	sched.Register(scheduler.JobSpec{
 		ID:              "pan_health_check",
 		Name:            "115 凭证健康巡检",
 		Description:     "定期验证 115 登录凭证有效性，一旦掉线或失效立即推送企业微信告警。",
@@ -401,7 +439,7 @@ func main() {
 		sched.Start(runCtx)
 	}
 
-	api := &httpapi.Server{CMS: cmsRuntime, CMSListen: cfg.CMSLegacyAddr, GatewayListen: cfg.GatewayAddr, MigrationReadOnly: migrationReadOnly, Store: st, Pan: pan, Jobs: jobs, TMDB: tmdbClient, Jellyfin: jellyClient, Gateway: gateway, WeCom: wecomHandler, Auth: auth, Sync: syncService, Upload: uploadService, Scheduler: sched, Backup: backupMgr, STRMRoot: cfg.STRMPath(), DataDir: cfg.DataDir}
+	api := &httpapi.Server{CMS: cmsRuntime, CMSListen: cfg.CMSLegacyAddr, GatewayListen: cfg.GatewayAddr, MigrationReadOnly: migrationReadOnly, Store: st, Pan: pan, Jobs: jobs, TMDB: tmdbClient, Jellyfin: jellyClient, Gateway: gateway, WeCom: wecomHandler, Auth: auth, Sync: syncService, Upload: uploadService, RSS: rssService, Scheduler: sched, Backup: backupMgr, STRMRoot: cfg.STRMPath(), DataDir: cfg.DataDir}
 	if !migrationReadOnly {
 		if err := api.RecoverUploadSessions(context.Background()); err != nil {
 			slog.Error("upload session recovery", "error", err)

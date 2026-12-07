@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { AlertTriangle, FolderTree, Layers, ShieldAlert, WandSparkles } from 'lucide-vue-next'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { navigateTo, route, type LibraryTab } from '../router'
 import { appStore } from '../stores/app'
 import FilesView from './FilesView.vue'
@@ -14,7 +14,14 @@ const activeTab = computed<LibraryTab>(() => {
 })
 
 const attentionPanel = ref<'executions' | 'reviews'>(
-  appStore.badges.failedExecutions === 0 && appStore.badges.pendingReviews > 0 ? 'reviews' : 'executions',
+  !route.query?.exec && appStore.badges.failedExecutions === 0 && appStore.badges.pendingReviews > 0 ? 'reviews' : 'executions',
+)
+
+watch(
+  () => route.query?.exec,
+  val => {
+    if (val) attentionPanel.value = 'executions'
+  },
 )
 
 const totalAttention = computed(

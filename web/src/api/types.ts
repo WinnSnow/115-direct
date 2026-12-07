@@ -209,8 +209,13 @@ export interface ExecutionStep {
   item?: string
   target_path?: string
   source?: string
+  job_id?: string
+  job_source?: string
   error?: string
   error_summary?: string
+  suggestion?: string
+  retryable?: boolean
+  detail_lines?: string[]
   updated_at: string
 }
 
@@ -498,6 +503,46 @@ export interface JellyfinSettings {
   base_path: string
 }
 
+export interface WeComExtraApp {
+  id: string
+  name: string
+  mode?: 'push_only' | 'bidirectional' | 'cms_forward'
+  enabled: boolean
+  corp_id: string
+  agent_id?: string
+  secret?: string
+  forward_url?: string
+  disable_menu_sync?: boolean
+  callback_enabled?: boolean
+  token?: string
+  encoding_aes_key?: string
+  callback_access_token?: string
+  callback_base_url?: string
+  share_enabled?: boolean
+  share_repeat_policy?: 'updates' | 'skip'
+  share_check_minutes?: number
+  menu_enabled?: boolean
+  menu_organize?: boolean
+  menu_full_sync?: boolean
+  menu_incremental_sync?: boolean
+  allow_users?: string[]
+  alert_users?: string[]
+  alert_pan_auth?: boolean
+  alert_playback_fail?: boolean
+  alert_organize_fail?: boolean
+  notify_ingest_done?: boolean
+}
+
+export interface WeComAppInfo {
+  id: string
+  name: string
+  corp_id: string
+  agent_id: string
+  enabled: boolean
+  callback_enabled: boolean
+  is_primary: boolean
+}
+
 export interface WeComSettings {
   enabled: boolean
   corp_id: string
@@ -520,6 +565,7 @@ export interface WeComSettings {
   alert_playback_fail?: boolean
   alert_organize_fail?: boolean
   notify_ingest_done?: boolean
+  extra_apps?: WeComExtraApp[]
 }
 
 export interface ShareSubscription {
@@ -768,4 +814,422 @@ export interface ManagedUser {
   enabled: boolean
   created_at?: string
   updated_at?: string
+}
+
+export interface RSSSourceMeta {
+  id: string
+  name: string
+  category: 'anime' | 'general' | 'tv'
+  description: string
+  supports_search: boolean
+  default_enabled: boolean
+}
+
+export interface RSSParsedRelease {
+  group?: string
+  raw_season?: number
+  raw_episode?: number
+  raw_episode_end?: number
+  raw_episode_label?: string
+  season?: number
+  episode?: number
+  episode_end?: number
+  mapped?: boolean
+  has_episode: boolean
+  is_batch: boolean
+  episode_label?: string
+  quality: MediaQuality
+  quality_label?: string
+}
+
+export interface RSSExternalSourcesConfig {
+  pansou_enabled: boolean
+  pansou_url: string
+  pansou_token?: string
+  tg_channels: string[]
+  ad_block_words: string[]
+  cms_enabled?: boolean
+  cms_mode?: 'wecom_forward' | 'open_api'
+  cms_url?: string
+  cms_token?: string
+  cms_forward_url?: string
+  cms_wecom_corp_id?: string
+  cms_wecom_token?: string
+  cms_wecom_aes_key?: string
+}
+
+export interface PanSouHealth {
+  ok: boolean
+  url: string
+  channels_count: number
+  plugin_count: number
+  error?: string
+}
+
+export interface CMSPushHealth {
+  ok: boolean
+  mode?: string
+  url: string
+  status_code?: number
+  latency_ms?: number
+  total_records?: number
+  message?: string
+  error?: string
+}
+
+export interface CMSPushItemResult {
+  title: string
+  url: string
+  ok: boolean
+  status?: string
+  message?: string
+  error?: string
+}
+
+export interface CMSPushSummary {
+  ok: boolean
+  mode?: string
+  submitted: number
+  failed: number
+  results: CMSPushItemResult[]
+}
+
+export interface RSSShareCheckStatus {
+  info_hash: string
+  alive: boolean
+  reason?: string
+  title?: string
+  checked_at: string
+}
+
+export interface RSSSearchItem {
+  kind?: 'magnet' | 'share115'
+  info_hash: string
+  title: string
+  magnet?: string
+  share_url?: string
+  share_code?: string
+  link?: string
+  sources: string[]
+  source_names: string[]
+  pub_date?: string
+  size_bytes?: number
+  tmdb_hint_kind?: string
+  tmdb_hint_id?: number
+  parsed: RSSParsedRelease
+  matched: boolean
+  filter_reason?: string
+  library_status: 'new' | 'in_library' | 'upgrade' | 'seen_hash'
+  library_note?: string
+  actionable: boolean
+}
+
+export interface RSSSeasonDigest {
+  season: number
+  count: number
+  max_episode: number
+  episodes: number[]
+}
+
+export interface RSSLibrarySummary {
+  tmdb_kind: string
+  tmdb_id: number
+  total_episodes: number
+  has_movie?: boolean
+  movie_count?: number
+  movie_best_quality?: string
+  seasons?: RSSSeasonDigest[]
+}
+
+export interface RSSSourceStatus {
+  id: string
+  name: string
+  ok: boolean
+  count: number
+  elapsed_ms: number
+  error?: string
+}
+
+export interface RSSAutoAlignMapping {
+  source_season: number
+  target_season: number
+  episode_offset: number
+  matched_count: number
+  total_dated: number
+  sample?: string
+  method: string
+}
+
+export interface RSSSearchResult {
+  items: RSSSearchItem[]
+  groups: Array<{ name: string; count: number }>
+  stats: {
+    total: number
+    matched: number
+    filtered: number
+    actionable: number
+    in_library: number
+    upgrade: number
+    seen: number
+  }
+  source_results: RSSSourceStatus[]
+  library_summary?: RSSLibrarySummary
+  matched_tmdb?: TMDBCandidate
+  auto_align?: RSSAutoAlignMapping[]
+  tmdb_seasons?: number[]
+}
+
+export interface RSSEpisodeProgressItem {
+  episode: number
+  status: 'organized' | 'organizing' | 'downloading' | 'failed' | 'skipped' | 'missing' | 'unaired'
+  quality?: string
+  title?: string
+  error?: string
+  offline_percent?: number
+  offline_speed?: number
+  offline_peers?: number
+  offline_status_text?: string
+}
+
+export interface RSSSeasonProgress {
+  season: number
+  total_known: number
+  tmdb_episode_count?: number
+  unaired_count?: number
+  organized_count: number
+  organizing_count: number
+  downloading_count: number
+  failed_count: number
+  skipped_count: number
+  missing_count: number
+  latest_organized: number
+  organized_ranges?: string
+  active_ranges?: string
+  missing_ranges?: string
+  episodes?: RSSEpisodeProgressItem[]
+}
+
+export interface RSSSubscriptionProgress {
+  lifecycle: 'subscribing' | 'incomplete' | 'completed'
+  tmdb_status?: string
+  tmdb_ended?: boolean
+  tmdb_total_episodes?: number
+  tmdb_aired_episodes?: number
+  next_episode_text?: string
+  poster_url?: string
+  total_episodes: number
+  organized_episodes: number
+  organizing_episodes: number
+  downloading_episodes: number
+  failed_episodes: number
+  missing_episodes: number
+  failed_link_count: number
+  offline_avg_percent?: number
+  offline_total_speed?: number
+  latest_episode_label?: string
+  latest_organized_label?: string
+  organized_summary?: string
+  active_summary?: string
+  missing_summary?: string
+  seasons?: RSSSeasonProgress[]
+}
+
+export interface RSSSubscription {
+  id: string
+  name: string
+  query: string
+  sources: string[]
+  custom_url?: string
+  include_keywords: string[]
+  exclude_keywords: string[]
+  groups: string[]
+  min_resolution: number
+  exclude_batch: boolean
+  include_regex?: string
+  exclude_regex?: string
+  tmdb_kind?: string
+  tmdb_id?: number
+  tmdb_title?: string
+  source_season?: number
+  season?: number
+  episode_offset?: number
+  skip_in_library: boolean
+  allow_upgrade: boolean
+  auto_organize: boolean
+  target_cid?: string
+  delivery_target?: '115' | 'cms'
+  interval_minutes: number
+  enabled: boolean
+  last_checked_at?: string
+  last_new_count: number
+  last_status: string
+  last_message?: string
+  created_at: string
+  updated_at: string
+  downloading_count?: number
+  organized_count?: number
+  tracked_count?: number
+  progress?: RSSSubscriptionProgress
+}
+
+export interface RSSItemRecord {
+  id: string
+  subscription_id: string
+  info_hash: string
+  title: string
+  magnet: string
+  source?: string
+  season?: number
+  episode?: number
+  episode_end?: number
+  quality_label?: string
+  status: 'skipped' | 'queued' | 'downloading' | 'completed' | 'organizing' | 'organized' | 'failed'
+  stage_cid?: string
+  job_id?: string
+  error?: string
+  pub_date?: string
+  created_at: string
+  updated_at: string
+  offline_percent?: number
+  offline_speed?: number
+  offline_peers?: number
+  offline_status_text?: string
+}
+
+export interface CreatedPan115Share {
+  share_code: string
+  receive_code: string
+  share_url: string
+  share_title?: string
+  share_duration: number
+  file_count?: number
+  total_size?: number
+  warning?: string
+}
+
+export interface RSSCheckSummary {
+  subscription?: RSSSubscription
+  fetched: number
+  matched: number
+  submitted: number
+  skipped_library: number
+  skipped_seen: number
+  failed: number
+  items?: RSSItemRecord[]
+  error?: string
+}
+
+export interface RSSOfflineSyncSummary {
+  checked: number
+  queued_jobs: number
+  organized: number
+  completed: number
+  failed: number
+}
+
+export type DiscoverSourceId =
+  | 'tmdb_cn_tv'
+  | 'tmdb_on_air'
+  | 'tmdb_trending_tv'
+  | 'tmdb_us_tv'
+  | 'tmdb_jpkr_tv'
+  | 'tmdb_anime'
+  | 'tmdb_trending_movie'
+  | 'tmdb_now_playing'
+  | 'douban_tv'
+  | 'douban_tv_hot'
+  | 'douban_movie'
+  | 'douban_movie_top'
+
+export interface DiscoverMediaItem {
+  source: 'tmdb' | 'douban'
+  kind: 'tv' | 'movie'
+  tmdb_id?: number
+  douban_id?: string
+  title: string
+  original_title?: string
+  year?: number
+  date?: string
+  rating?: number
+  douban_rating?: number
+  overview?: string
+  subtitle?: string
+  episodes_info?: string
+  poster_path?: string
+  poster_url?: string
+  douban_url?: string
+  subscribed?: boolean
+  subscription_id?: string
+  subscription_lifecycle?: 'subscribing' | 'incomplete' | 'completed'
+  library_episodes?: number
+  library_in_lib?: boolean
+}
+
+export interface DiscoverMediaResponse {
+  source: string
+  query?: string
+  page?: number
+  has_more?: boolean
+  total?: number
+  items: DiscoverMediaItem[]
+  fallback_message?: string
+}
+
+export interface DiscoverEpisodeBrief {
+  season_number: number
+  episode_number: number
+  name?: string
+  air_date?: string
+  episode_type?: string
+}
+
+export interface DiscoverSeasonSummary {
+  id: number
+  season_number: number
+  name: string
+  episode_count: number
+  air_date?: string
+  poster_path?: string
+  overview?: string
+}
+
+export interface DiscoverExistingSub {
+  id: string
+  name: string
+  season: number
+  lifecycle: 'subscribing' | 'incomplete' | 'completed'
+  enabled: boolean
+}
+
+export interface DiscoverMediaDetail {
+  kind: 'tv' | 'movie'
+  tmdb_id?: number
+  douban_id?: string
+  douban_url?: string
+  douban_rating?: number
+  title: string
+  original_title?: string
+  year?: number
+  date?: string
+  rating?: number
+  runtime?: number
+  genres?: string[]
+  overview?: string
+  poster_url?: string
+  backdrop_url?: string
+  status?: string
+  tmdb_ended?: boolean
+  in_production?: boolean
+  episode_count?: number
+  last_episode_to_air?: DiscoverEpisodeBrief | null
+  next_episode_to_air?: DiscoverEpisodeBrief | null
+  seasons?: DiscoverSeasonSummary[]
+  aka?: string[]
+  library_by_season?: Record<string, number>
+  library_total_episodes?: number
+  library_in_lib?: boolean
+  existing_subscriptions?: DiscoverExistingSub[]
+  suggested_query: string
+  suggested_season?: number
+  tmdb_resolved: boolean
 }

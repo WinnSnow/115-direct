@@ -5,6 +5,8 @@ import {
   AlertTriangle,
   ArrowDownToLine,
   ArrowRight,
+  Check,
+  CheckCheck,
   CheckCircle2,
   ChevronRight,
   Cloud,
@@ -514,17 +516,34 @@ async function retryAllExecs() {
 }
 
 async function dismissExec(step: ExecutionStep) {
-  const label = step.title ? `${step.title} - ${step.item || step.kind_label || step.kind}` : step.id
-  if (!window.confirm(`确定要忽略清理步骤记录“${label}”吗？不会删除任何媒体文件。`)) return
   execBusyId.value = step.id
   try {
     await organizeApi.deleteExecution(step.id)
-    pushToast('已清理该执行步骤记录', 'ok')
+    failedExecutions.value = failedExecutions.value.filter(i => i.id !== step.id)
+    appStore.badges.failedExecutions = failedExecutions.value.length
+    pushToast('已标为已读并清理', 'ok', 2200)
     await loadData()
   } catch (err) {
     reportError(err, '清理记录失败')
   } finally {
     execBusyId.value = ''
+  }
+}
+
+async function clearAllExecs() {
+  if (!failedExecutions.value.length) return
+  if (!window.confirm(`确认将全部 ${failedExecutions.value.length} 条异常通知标为已读并清理？仅清理提醒，不会删除任何媒体文件。`)) return
+  retryingAll.value = true
+  try {
+    const res = await organizeApi.clearExecutions()
+    failedExecutions.value = []
+    appStore.badges.failedExecutions = 0
+    pushToast(`已一键已读清理 ${res.cleared} 条异常通知`, 'ok')
+    await loadData()
+  } catch (err) {
+    reportError(err, '批量清理失败')
+  } finally {
+    retryingAll.value = false
   }
 }
 
@@ -1127,15 +1146,26 @@ onBeforeUnmount(() => {
               <AlertTriangle :size="15" style="color: var(--status-warn)" />
               <h2>异常与待办（{{ attentionTotal }}）</h2>
             </div>
-            <button
-              v-if="failedExecutions.length > 1"
-              type="button"
-              class="btn btn-primary btn-sm"
-              :disabled="!canWrite || retryingAll"
-              @click="retryAllExecs"
-            >
-              <RefreshCw :size="12" :class="{ spin: retryingAll }" /> 全部重试
-            </button>
+            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+              <button
+                v-if="failedExecutions.length > 0"
+                type="button"
+                class="btn btn-sm"
+                :disabled="!canWrite || retryingAll"
+                @click="clearAllExecs"
+              >
+                <CheckCheck :size="12" /> 全部已读清理
+              </button>
+              <button
+                v-if="failedExecutions.some(s => s.retryable !== false)"
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="!canWrite || retryingAll"
+                @click="retryAllExecs"
+              >
+                <RefreshCw :size="12" :class="{ spin: retryingAll }" /> 重试
+              </button>
+            </div>
           </div>
 
           <div class="attn-list">
@@ -1150,6 +1180,16 @@ onBeforeUnmount(() => {
               <div class="fail-btns">
                 <button
                   type="button"
+                  class="btn btn-sm"
+                  :class="step.retryable === false ? 'btn-primary' : ''"
+                  :disabled="!canWrite || execBusyId === step.id || retryingAll"
+                  @click="dismissExec(step)"
+                >
+                  <Check :size="12" /> 已读清理
+                </button>
+                <button
+                  v-if="step.retryable !== false"
+                  type="button"
                   class="btn btn-primary btn-sm"
                   :disabled="!canWrite || execBusyId === step.id || retryingAll"
                   @click="retryExec(step)"
@@ -1158,11 +1198,10 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                   type="button"
-                  class="btn btn-sm"
-                  :disabled="!canWrite || execBusyId === step.id || retryingAll"
-                  @click="dismissExec(step)"
+                  class="btn btn-ghost btn-sm"
+                  @click="navigateTo('library', 'attention', { exec: step.id })"
                 >
-                  <Trash2 :size="12" /> 忽略清理
+                  详情 →
                 </button>
               </div>
             </div>

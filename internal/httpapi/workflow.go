@@ -1,10 +1,12 @@
 package httpapi
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -162,8 +164,13 @@ type executionView struct {
 	Item         string    `json:"item,omitempty"`
 	TargetPath   string    `json:"target_path,omitempty"`
 	Source       string    `json:"source,omitempty"`
+	JobID        string    `json:"job_id,omitempty"`
+	JobSource    string    `json:"job_source,omitempty"`
 	Error        string    `json:"error"`
 	ErrorSummary string    `json:"error_summary,omitempty"`
+	Suggestion   string    `json:"suggestion,omitempty"`
+	Retryable    bool      `json:"retryable"`
+	DetailLines  []string  `json:"detail_lines,omitempty"`
 	UpdatedAt    time.Time `json:"updated_at"`
 }
 
@@ -245,9 +252,14 @@ func describeArtifactName(dir, name string) string {
 }
 
 func summarizeExecutionError(kind, raw string) string {
+	summary, _, _ := diagnoseExecutionError(kind, raw)
+	return summary
+}
+
+func diagnoseExecutionError(kind, raw string) (summary string, suggestion string, retryable bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return ""
+		return "", "", true
 	}
 	lower := strings.ToLower(raw)
 	targetHint := ""
@@ -261,44 +273,138 @@ func summarizeExecutionError(kind, raw string) string {
 		targetHint = "Jellyfin 媒体服务器"
 	}
 	switch {
+	case strings.Contains(lower, "链接已过期") || strings.Contains(lower, "分享已过期") ||
+		strings.Contains(lower, "已取消分享") || strings.Contains(lower, "分享已取消") ||
+		strings.Contains(lower, "链接已失效") || strings.Contains(lower, "分享不存在") ||
+		strings.Contains(lower, "4100010") || strings.Contains(lower, "4100012") ||
+		strings.Contains(lower, "4100013") || strings.Contains(lower, "4100026"):
+		return "115 分享链接已过期或被分享者取消，无法继续转存",
+			"失效链接重试无法恢复，可直接点「已读清理」移除提醒；若属于追更剧集，系统会自动切换至其他有效分享或磁力 / ed2k 兜底。",
+			false
+	case strings.Contains(lower, "cookie") || strings.Contains(lower, "重新登录") || strings.Contains(lower, "未登录"):
+		return "115 登录凭证已失效或未配置",
+			"请前往「系统设置 → 115 网盘」重新扫码登录，完成后再点击断点重试。",
+			true
 	case strings.Contains(lower, "connection reset by peer") || strings.HasSuffix(lower, ": eof") || strings.Contains(lower, "unexpected eof"):
 		if targetHint != "" {
-			return "访问 " + targetHint + " 时连接被重置/中断（常见于直连受阻，建议在「代理与日志」启用对应服务代理后重试）"
+			return "访问 " + targetHint + " 时连接被重置/中断",
+				"常见于直连受阻，建议在「系统设置 → 网络代理」确认对应服务代理后再点击断点重试。",
+				true
 		}
-		return "网络传输中途被远端断开（connection reset / EOF），建议检查代理或稍后重试"
+		return "网络传输中途被远端断开（connection reset / EOF）",
+			"建议检查网络或代理状态后点击断点重试。",
+			true
 	case strings.Contains(lower, "no such host"):
 		if targetHint != "" {
-			return "无法解析 " + targetHint + " 的域名（请检查 DNS 或容器网络配置）"
+			return "无法解析 " + targetHint + " 的域名",
+				"请检查 DNS 或容器网络配置后点击断点重试。",
+				true
 		}
-		return "目标主机域名无法解析（no such host），请检查 DNS 或容器网络配置"
+		return "目标主机域名无法解析（no such host）",
+			"请检查 DNS 或容器网络配置后点击断点重试。",
+			true
 	case strings.Contains(lower, "context deadline exceeded") || strings.Contains(lower, "timeout"):
 		if targetHint != "" {
-			return "连接 " + targetHint + " 超时，请检查网络或代理延迟"
+			return "连接 " + targetHint + " 超时",
+				"请检查网络延迟或代理节点后点击断点重试。",
+				true
 		}
-		return "操作或网络请求超时，请稍后重试"
+		return "操作或网络请求超时",
+			"可稍后点击断点重试。",
+			true
 	case strings.Contains(lower, "no such file or directory"):
-		return "本地源文件或目标目录不存在（可能已被移动、重命名或删除）"
+		return "本地源文件或目标目录不存在（可能已被移动、重命名或删除）",
+			"如该文件已手动处理完毕，直接点「已读清理」即可。",
+			false
 	case strings.Contains(lower, "permission denied"):
-		return "本地目录读写权限不足（请检查宿主机挂载目录 UID/GID 权限）"
+		return "本地目录读写权限不足",
+			"请检查宿主机挂载目录 UID/GID 权限后再重试。",
+			true
 	case strings.Contains(lower, "429") || strings.Contains(lower, "rate limit"):
-		return "触发上游接口限流（429），请稍后重试"
+		return "触发上游接口限流（429）",
+			"建议等待 1~2 分钟后再点击断点重试。",
+			true
 	case strings.Contains(lower, "404") || strings.Contains(lower, "not found"):
-		return "远端资源不存在（404），对应海报或文件可能已失效"
+		return "远端资源不存在（404），对应海报或文件可能已失效",
+			"若不影响正常播放，可直接点「已读清理」。",
+			false
 	case kind == "image":
-		return "下载 TMDB 刮削图片失败（不影响正片 STRM 播放）"
+		return "下载 TMDB 刮削图片失败（不影响正片 STRM 播放）",
+			"可尝试断点重试，或直接点「已读清理」。",
+			true
 	default:
-		return raw
+		return raw, "可展开下方技术详情排查原因，确认无需处理后可点「已读清理」。", true
 	}
 }
 
+func jobSourceLabelCN(src string) string {
+	switch strings.ToLower(strings.TrimSpace(src)) {
+	case "rss", "rss_subscription", "rss_direct":
+		return "RSS 追更自动提交"
+	case "wecom", "wx":
+		return "企业微信提交"
+	case "web", "manual", "ui":
+		return "网页端手动提交"
+	case "subscription", "share_subscription":
+		return "分享订阅巡检"
+	default:
+		if strings.TrimSpace(src) == "" {
+			return ""
+		}
+		return src
+	}
+}
+
+func formatDetailSize(sz int64) string {
+	if sz <= 0 {
+		return ""
+	}
+	const gb = 1024 * 1024 * 1024
+	const mb = 1024 * 1024
+	if sz >= gb {
+		return fmt.Sprintf("%.2f GB", float64(sz)/float64(gb))
+	}
+	if sz >= mb {
+		return fmt.Sprintf("%.1f MB", float64(sz)/float64(mb))
+	}
+	return fmt.Sprintf("%d KB", sz/1024)
+}
+
+func (s *Server) buildExecutionView(ctx context.Context, e store.Execution) executionView {
+	v := buildExecutionView(e)
+	if s == nil || s.Store == nil {
+		return v
+	}
+	if v.JobID != "" {
+		if job, err := s.Store.GetJob(ctx, v.JobID); err == nil && job != nil {
+			if srcLbl := jobSourceLabelCN(job.Source); srcLbl != "" {
+				v.JobSource = srcLbl
+			}
+			if v.Source == "" && strings.TrimSpace(job.ShareURL) != "" {
+				v.Source = strings.TrimSpace(job.ShareURL)
+			}
+			if v.Title == "" && strings.TrimSpace(job.Title) != "" {
+				v.Title = strings.TrimSpace(job.Title)
+			}
+			if strings.TrimSpace(job.ShareURL) != "" {
+				v.DetailLines = append(v.DetailLines, "原始链接："+strings.TrimSpace(job.ShareURL))
+			}
+		}
+	}
+	return v
+}
+
 func buildExecutionView(e store.Execution) executionView {
+	summary, suggestion, retryable := diagnoseExecutionError(e.Kind, e.Error)
 	v := executionView{
 		ID:           e.ID,
 		Kind:         e.Kind,
 		KindLabel:    kindLabelCN(e.Kind),
 		Status:       e.Status,
 		Error:        e.Error,
-		ErrorSummary: summarizeExecutionError(e.Kind, e.Error),
+		ErrorSummary: summary,
+		Suggestion:   suggestion,
+		Retryable:    retryable,
 		UpdatedAt:    e.UpdatedAt,
 	}
 	if len(e.Body) == 0 {
@@ -391,21 +497,50 @@ func buildExecutionView(e store.Execution) executionView {
 		}
 	case "share_receive":
 		var b struct {
-			Files []struct {
+			JobID    string `json:"job_id"`
+			Target   string `json:"target"`
+			Relative string `json:"relative"`
+			Files    []struct {
 				Relative string `json:"relative"`
 				Entry    struct {
 					Name string `json:"name"`
+					Size int64  `json:"size"`
 				} `json:"entry"`
 			} `json:"files"`
 		}
-		if json.Unmarshal(e.Body, &b) == nil && len(b.Files) > 0 {
-			first := b.Files[0].Relative
-			if first == "" {
-				first = b.Files[0].Entry.Name
+		if json.Unmarshal(e.Body, &b) == nil {
+			v.JobID = strings.TrimSpace(b.JobID)
+			if len(b.Files) > 0 {
+				first := b.Files[0].Relative
+				if first == "" {
+					first = b.Files[0].Entry.Name
+				}
+				v.Title = inferMediaTitleFromPath(first)
+				v.TargetPath = first
+				if len(b.Files) == 1 {
+					v.Item = first
+				} else {
+					v.Item = fmt.Sprintf("%s 等共 %d 个文件", filepath.Base(first), len(b.Files))
+				}
+				for idx, f := range b.Files {
+					if idx >= 5 {
+						v.DetailLines = append(v.DetailLines, fmt.Sprintf("… 其余 %d 个文件未展开", len(b.Files)-5))
+						break
+					}
+					fn := f.Relative
+					if fn == "" {
+						fn = f.Entry.Name
+					}
+					if sz := formatDetailSize(f.Entry.Size); sz != "" {
+						v.DetailLines = append(v.DetailLines, fmt.Sprintf("文件：%s（%s）", fn, sz))
+					} else {
+						v.DetailLines = append(v.DetailLines, "文件："+fn)
+					}
+				}
 			}
-			v.Title = inferMediaTitleFromPath(first)
-			v.TargetPath = first
-			v.Item = fmt.Sprintf("分享转存文件（共 %d 个）", len(b.Files))
+			if strings.TrimSpace(b.Target) != "" {
+				v.DetailLines = append(v.DetailLines, "目标 115 目录 CID："+strings.TrimSpace(b.Target))
+			}
 		}
 	}
 	return v
@@ -429,7 +564,7 @@ func (s *Server) executions(w http.ResponseWriter, r *http.Request) {
 	}
 	views := make([]executionView, 0, len(items))
 	for _, item := range items {
-		views = append(views, buildExecutionView(item))
+		views = append(views, s.buildExecutionView(r.Context(), item))
 	}
 	writeJSON(w, 200, map[string]any{"items": views})
 }
@@ -452,6 +587,21 @@ func (s *Server) deleteExecution(w http.ResponseWriter, r *http.Request) {
 	}
 	s.audit(r, "organize", "已清理执行步骤记录："+id)
 	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+func (s *Server) clearExecutions(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []string `json:"ids"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
+	}
+	n, err := s.Store.ClearFailedExecutions(r.Context(), req.IDs)
+	if err != nil {
+		writeInternal(w, err)
+		return
+	}
+	s.audit(r, "organize", fmt.Sprintf("批量已读清理异常执行步骤 %d 条", n))
+	writeJSON(w, 200, map[string]any{"ok": true, "cleared": n})
 }
 func (s *Server) filePreview(w http.ResponseWriter, r *http.Request) {
 	var req organize.FileRequest

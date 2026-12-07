@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
@@ -18,6 +19,38 @@ func Signature(token, timestamp, nonce, encrypted string) string {
 	sort.Strings(parts)
 	sum := sha1.Sum([]byte(strings.Join(parts, "")))
 	return hex.EncodeToString(sum[:])
+}
+
+// Encrypt encrypts plain XML/text using WeCom AES-256-CBC + PKCS7(32) framing.
+func Encrypt(aesKey, corpID string, plain []byte) (string, error) {
+	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(aesKey) + "=")
+	if err != nil || len(key) != 32 {
+		return "", fmt.Errorf("invalid EncodingAESKey")
+	}
+	rand16 := make([]byte, 16)
+	if _, err := rand.Read(rand16); err != nil {
+		return "", err
+	}
+	lenBuf := make([]byte, 4)
+	binary.BigEndian.PutUint32(lenBuf, uint32(len(plain)))
+	buf := make([]byte, 0, 20+len(plain)+len(corpID)+32)
+	buf = append(buf, rand16...)
+	buf = append(buf, lenBuf...)
+	buf = append(buf, plain...)
+	buf = append(buf, []byte(corpID)...)
+	pad := 32 - (len(buf) % 32)
+	if pad == 0 {
+		pad = 32
+	}
+	buf = append(buf, bytes.Repeat([]byte{byte(pad)}, pad)...)
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	encrypted := make([]byte, len(buf))
+	cipher.NewCBCEncrypter(block, key[:aes.BlockSize]).CryptBlocks(encrypted, buf)
+	return base64.StdEncoding.EncodeToString(encrypted), nil
 }
 
 func Decrypt(aesKey, expectedCorpID, encrypted string) ([]byte, error) {

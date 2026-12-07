@@ -180,7 +180,8 @@ func (s *Server) wecomTestAlert(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "wecom_unavailable", "企业微信模块未启动")
 		return
 	}
-	if err := s.WeCom.SendTestAlert(r.Context()); err != nil {
+	appID := decodeOptionalAppID(r)
+	if err := s.WeCom.SendTestAlertForApp(r.Context(), appID); err != nil {
 		writeError(w, 400, "wecom_test_failed", err.Error())
 		return
 	}

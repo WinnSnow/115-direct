@@ -400,3 +400,116 @@ func TestQualityComparisonPrefersHigherFPSAndHDRAndPreservesMovieMultiVersion(t 
 		})
 	}
 }
+
+func TestTVFirstTransferAndFollowUpsAlwaysUnifyIntoSingleShowAndSeasonFolders(t *testing.T) {
+	ctx := context.Background()
+	st := reconcileStore(t)
+	pan := &copyingPan{reconcilePan: &reconcilePan{children: map[string][]pan115.Entry{
+		"inbox": {
+			{ID: "stage-loose", Name: "小城良方 - S01E20.mkv等2个文件 [接收中-job1]", Directory: true},
+			{ID: "stage-messy", Name: "交锋[全40集][臻彩MAXPLUS] [接收中-job2]", Directory: true},
+			{ID: "stage-s2", Name: "小城良方 S02 [接收中-job3]", Directory: true},
+		},
+		// Case 1: Loose videos at staging root, one missing S01 marker.
+		"stage-loose": {
+			{ID: "xc-e19", Name: "第19集.4K.mkv", Size: 100, SHA1: "SHA-XC-19"},
+			{ID: "xc-e20", Name: "小城良方 - S01E20.mkv", Size: 200, SHA1: "SHA-XC-20"},
+		},
+		// Case 2: Messy release wrapper + junk nested subfolder + sidecar subtitle + spam txt.
+		"stage-messy": {{ID: "messy-wrap", Name: "交锋[全40集][臻彩MAXPLUS]", Directory: true}},
+		"messy-wrap":  {{ID: "messy-sub", Name: "臻彩MAXPLUS", Directory: true}},
+		"messy-sub": {
+			{ID: "jf-e01", Name: "交锋.2026.S01E01.2160p.mp4", Size: 300, SHA1: "SHA-JF-01"},
+			{ID: "jf-sub", Name: "交锋.2026.S01E01.2160p.chs.srt", Size: 10, SHA1: "SHA-JF-SUB"},
+			{ID: "jf-txt", Name: "更多资源请扫码.txt", Size: 5, SHA1: "SHA-JF-TXT"},
+		},
+		// Case 3: Follow-up Season 02 share where only child is Season 02 and episode lacks S02 prefix.
+		"stage-s2": {{ID: "s2-dir", Name: "Season 02", Directory: true}},
+		"s2-dir": {
+			{ID: "xc-s2e01", Name: "01.4K.mkv", Size: 400, SHA1: "SHA-XC-S2E01"},
+		},
+	}}}
+
+	s := NewService(st, pan, nil, nil, DirectoryConfig{InboxCID: "inbox", LibraryCID: "library"})
+	cfg := DirectoryConfig{InboxCID: "inbox", LibraryCID: "library"}
+
+	// Transfer 1: Loose 小城良方 files -> 电视剧/国产剧/小城良方 (2026)/Season 01/
+	xcDetails := &tmdb.Details{Kind: "tv", ID: 285625, Title: "小城良方", Year: 2026, OriginalLanguage: "zh"}
+	j1 := &store.TransferJob{ID: "job1", Source: "wecom", Status: "organizing", StageCID: "stage-loose"}
+	placed1, err := s.placeReceived(ctx, cfg, j1, xcDetails)
+	if err != nil {
+		t.Fatalf("job1 failed: %v", err)
+	}
+	if len(placed1) != 2 {
+		t.Fatalf("expected 2 placed files for job1, got %+v", placed1)
+	}
+	for _, f := range placed1 {
+		got := filepath.ToSlash(f.Relative)
+		if !strings.HasPrefix(got, "电视剧/国产剧/小城良方 (2026)/Season 01/") {
+			t.Fatalf("loose TV file escaped unified Season 01 path: %s", got)
+		}
+	}
+
+	// Transfer 2: Follow-up Season 02 for same show -> merges into SAME 小城良方 (2026) under Season 02/
+	j3 := &store.TransferJob{ID: "job3", Source: "rss", Status: "organizing", StageCID: "stage-s2"}
+	placed3, err := s.placeReceived(ctx, cfg, j3, xcDetails)
+	if err != nil {
+		t.Fatalf("job3 failed: %v", err)
+	}
+	if len(placed3) != 1 || filepath.ToSlash(placed3[0].Relative) != "电视剧/国产剧/小城良方 (2026)/Season 02/01.4K.mkv" {
+		t.Fatalf("season 2 did not unify into same show folder: %+v", placed3)
+	}
+
+	// Transfer 3: Messy release wrapper with junk subfolder -> 电视剧/国产剧/交锋 (2026)/Season 01/
+	jfDetails := &tmdb.Details{Kind: "tv", ID: 999001, Title: "交锋", Year: 2026, OriginalLanguage: "zh"}
+	j2 := &store.TransferJob{ID: "job2", Source: "web", Status: "organizing", StageCID: "stage-messy"}
+	placed2, err := s.placeReceived(ctx, cfg, j2, jfDetails)
+	if err != nil {
+		t.Fatalf("job2 failed: %v", err)
+	}
+	if len(placed2) != 2 {
+		t.Fatalf("expected 1 video + 1 sidecar subtitle (excluding spam txt), got %+v", placed2)
+	}
+	for _, f := range placed2 {
+		got := filepath.ToSlash(f.Relative)
+		if !strings.HasPrefix(got, "电视剧/国产剧/交锋 (2026)/Season 01/") {
+			t.Fatalf("messy release escaped canonical path: %s", got)
+		}
+	}
+
+	// Verify 电视剧/国产剧 has ONLY two clean show folders and ZERO loose files or junk dirs.
+	var tvCID, cnCID, xcCID, jfCID string
+	for _, e := range pan.children["library"] {
+		if e.Name == "电视剧" {
+			tvCID = e.ID
+		}
+	}
+	for _, e := range pan.children[tvCID] {
+		if e.Name == "国产剧" {
+			cnCID = e.ID
+		}
+	}
+	cnChildren := pan.children[cnCID]
+	if len(cnChildren) != 2 {
+		t.Fatalf("expected exactly 2 clean show folders under 国产剧, got %+v", cnChildren)
+	}
+	for _, e := range cnChildren {
+		if e.Name == "小城良方 (2026)" {
+			xcCID = e.ID
+		} else if e.Name == "交锋 (2026)" {
+			jfCID = e.ID
+		} else {
+			t.Fatalf("unexpected non-canonical folder under 国产剧: %s", e.Name)
+		}
+	}
+	// Verify 小城良方 (2026) has ONLY Season 01 and Season 02 (zero loose files at root).
+	for _, e := range pan.children[xcCID] {
+		if !e.Directory || (e.Name != "Season 01" && e.Name != "Season 02") {
+			t.Fatalf("unexpected item at 小城良方 root: %+v", e)
+		}
+	}
+	// Verify 交锋 (2026) has ONLY Season 01 (no 臻彩MAXPLUS junk subfolder, no loose files).
+	if len(pan.children[jfCID]) != 1 || !pan.children[jfCID][0].Directory || pan.children[jfCID][0].Name != "Season 01" {
+		t.Fatalf("unexpected structure at 交锋 root: %+v", pan.children[jfCID])
+	}
+}
