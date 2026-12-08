@@ -27,9 +27,10 @@ type RSSSubscription struct {
 	SourceSeason    int        `json:"source_season,omitempty"`
 	Season          int        `json:"season,omitempty"`
 	EpisodeOffset   int        `json:"episode_offset,omitempty"`
-	SkipInLibrary   bool       `json:"skip_in_library"`
-	AllowUpgrade    bool       `json:"allow_upgrade"`
-	AutoOrganize    bool       `json:"auto_organize"`
+	SkipInLibrary      bool       `json:"skip_in_library"`
+	AllowUpgrade       bool       `json:"allow_upgrade"`
+	SkipWatchedUpgrade bool       `json:"skip_watched_upgrade"`
+	AutoOrganize       bool       `json:"auto_organize"`
 	TargetCID       string     `json:"target_cid,omitempty"`
 	DeliveryTarget  string     `json:"delivery_target,omitempty"` // "115" (default) | "cms"
 	IntervalMinutes int        `json:"interval_minutes"`
@@ -100,7 +101,7 @@ const rssSubColumns = `id, name, query, sources, custom_url,
 	include_keywords, exclude_keywords, groups, min_resolution,
 	exclude_batch, include_regex, exclude_regex, tmdb_kind,
 	tmdb_id, tmdb_title, source_season, season, episode_offset,
-	skip_in_library, allow_upgrade, auto_organize, target_cid,
+	skip_in_library, allow_upgrade, skip_watched_upgrade, auto_organize, target_cid,
 	delivery_target, interval_minutes, enabled, last_checked_at, last_new_count,
 	last_status, last_message, created_at, updated_at`
 
@@ -112,6 +113,7 @@ func (s *Store) migrateRSSColumns() error {
 	defer rows.Close()
 	hasSourceSeason := false
 	hasDeliveryTarget := false
+	hasSkipWatchedUpgrade := false
 	for rows.Next() {
 		var cid int
 		var name, ctype string
@@ -126,6 +128,8 @@ func (s *Store) migrateRSSColumns() error {
 			hasSourceSeason = true
 		case "delivery_target":
 			hasDeliveryTarget = true
+		case "skip_watched_upgrade":
+			hasSkipWatchedUpgrade = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -138,6 +142,11 @@ func (s *Store) migrateRSSColumns() error {
 	}
 	if !hasDeliveryTarget {
 		if _, err := s.db.Exec(`ALTER TABLE rss_subscriptions ADD COLUMN delivery_target TEXT NOT NULL DEFAULT '115'`); err != nil {
+			return err
+		}
+	}
+	if !hasSkipWatchedUpgrade {
+		if _, err := s.db.Exec(`ALTER TABLE rss_subscriptions ADD COLUMN skip_watched_upgrade BOOLEAN NOT NULL DEFAULT 1`); err != nil {
 			return err
 		}
 	}
@@ -160,7 +169,7 @@ func (s *Store) PutRSSSubscription(ctx context.Context, sub *RSSSubscription) er
 		sub.DeliveryTarget = "115"
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO rss_subscriptions(`+rssSubColumns+`)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 			name=excluded.name,
 			query=excluded.query,
@@ -181,6 +190,7 @@ func (s *Store) PutRSSSubscription(ctx context.Context, sub *RSSSubscription) er
 			episode_offset=excluded.episode_offset,
 			skip_in_library=excluded.skip_in_library,
 			allow_upgrade=excluded.allow_upgrade,
+			skip_watched_upgrade=excluded.skip_watched_upgrade,
 			auto_organize=excluded.auto_organize,
 			target_cid=excluded.target_cid,
 			delivery_target=excluded.delivery_target,
@@ -195,7 +205,7 @@ func (s *Store) PutRSSSubscription(ctx context.Context, sub *RSSSubscription) er
 		marshalStringSlice(sub.IncludeKeywords), marshalStringSlice(sub.ExcludeKeywords), marshalStringSlice(sub.Groups), sub.MinResolution,
 		sub.ExcludeBatch, sub.IncludeRegex, sub.ExcludeRegex, sub.TMDBKind,
 		sub.TMDBID, sub.TMDBTitle, sub.SourceSeason, sub.Season, sub.EpisodeOffset,
-		sub.SkipInLibrary, sub.AllowUpgrade, sub.AutoOrganize, sub.TargetCID,
+		sub.SkipInLibrary, sub.AllowUpgrade, sub.SkipWatchedUpgrade, sub.AutoOrganize, sub.TargetCID,
 		sub.DeliveryTarget, sub.IntervalMinutes, sub.Enabled, sub.LastCheckedAt, sub.LastNewCount,
 		sub.LastStatus, sub.LastMessage, sub.CreatedAt, sub.UpdatedAt,
 	)
@@ -286,7 +296,7 @@ func scanRSSSubscription(sc subscriptionScanner) (*RSSSubscription, error) {
 		&incRaw, &excRaw, &groupsRaw, &sub.MinResolution,
 		&sub.ExcludeBatch, &sub.IncludeRegex, &sub.ExcludeRegex, &sub.TMDBKind,
 		&sub.TMDBID, &sub.TMDBTitle, &sub.SourceSeason, &sub.Season, &sub.EpisodeOffset,
-		&sub.SkipInLibrary, &sub.AllowUpgrade, &sub.AutoOrganize, &sub.TargetCID,
+		&sub.SkipInLibrary, &sub.AllowUpgrade, &sub.SkipWatchedUpgrade, &sub.AutoOrganize, &sub.TargetCID,
 		&sub.DeliveryTarget, &sub.IntervalMinutes, &sub.Enabled, &checked, &sub.LastNewCount,
 		&sub.LastStatus, &sub.LastMessage, &sub.CreatedAt, &sub.UpdatedAt,
 	); err != nil {
@@ -505,6 +515,25 @@ func (s *Store) RSSFailedEpisodes(ctx context.Context, subID string) (map[int]ma
 func (s *Store) DeleteRSSItem(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM rss_items WHERE id=?`, id)
 	return err
+}
+
+func (s *Store) GetRSSItemByJobID(ctx context.Context, jobID string) (*RSSItem, error) {
+	if strings.TrimSpace(jobID) == "" {
+		return nil, sql.ErrNoRows
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, subscription_id, info_hash, title, magnet, source, season, episode, episode_end, quality_label, status, stage_cid, job_id, error, pub_date, created_at, updated_at FROM rss_items WHERE job_id=? ORDER BY updated_at DESC LIMIT 1`, jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items, err := scanRSSItems(rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, sql.ErrNoRows
+	}
+	return &items[0], nil
 }
 
 func scanRSSItems(rows *sql.Rows) ([]RSSItem, error) {

@@ -30,7 +30,7 @@ type Options struct {
 }
 
 func DefaultOptions() Options {
-	return Options{MovieTemplate: DefaultMovieTemplate, TVTemplate: DefaultTVTemplate, EpisodeRegex: episodeRE.String(), Mode: "copy", VersionPolicy: "coexist", TVVersionPolicy: "keep", MovieVersionPolicy: "quality", DeletePolicy: "output", RetirePolicy: "output", ReceiveCleanupMode: "disabled", ReceiveCleanupDays: 7}
+	return Options{MovieTemplate: DefaultMovieTemplate, TVTemplate: DefaultTVTemplate, EpisodeRegex: episodeRE.String(), Mode: "copy", VersionPolicy: "coexist", TVVersionPolicy: "keep", MovieVersionPolicy: "coexist", DeletePolicy: "output", RetirePolicy: "output", ReceiveCleanupMode: "disabled", ReceiveCleanupDays: 7}
 }
 func (o *Options) Normalize() {
 	d := DefaultOptions()
@@ -53,7 +53,11 @@ func (o *Options) Normalize() {
 		o.TVVersionPolicy = d.TVVersionPolicy
 	}
 	if o.MovieVersionPolicy == "" {
-		o.MovieVersionPolicy = d.MovieVersionPolicy
+		if validVersionPolicy(o.VersionPolicy) {
+			o.MovieVersionPolicy = o.VersionPolicy
+		} else {
+			o.MovieVersionPolicy = d.MovieVersionPolicy
+		}
 	}
 	if o.DeletePolicy == "" {
 		o.DeletePolicy = d.DeletePolicy

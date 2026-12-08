@@ -66,7 +66,7 @@ func TestReceiveCleanupDefaultsAndValidation(t *testing.T) {
 
 func TestIndependentDefaultPoliciesAndBatchSelection(t *testing.T) {
 	o := DefaultOptions()
-	if o.Policy("tv") != "keep" || o.Policy("movie") != "quality" {
+	if o.Policy("tv") != "keep" || o.Policy("movie") != "coexist" {
 		t.Fatalf("%+v", o)
 	}
 	for _, test := range []struct{ kind, policy, winner string }{

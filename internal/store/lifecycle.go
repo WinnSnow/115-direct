@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -16,6 +17,19 @@ type Quality struct {
 	HDR        string `json:"hdr,omitempty"`
 	Codec      string `json:"codec,omitempty"`
 	Audio      string `json:"audio,omitempty"`
+}
+
+// WatchedState summarizes Jellyfin playback completion status for one TMDB movie or TV series
+// so subscription wash/upgrade policies can skip already-watched items.
+type WatchedState struct {
+	Configured  bool
+	Reachable   bool
+	MoviePlayed bool
+	Episodes    map[int]map[int]bool // season -> episode -> played
+}
+
+func (w WatchedState) IsEpisodePlayed(season, ep int) bool {
+	return w.Episodes != nil && w.Episodes[season] != nil && w.Episodes[season][ep]
 }
 
 // Links survive missing sources and explicit deletion. STRM IDs never change on rematch.
@@ -79,6 +93,11 @@ func (s *Store) PutLink(ctx context.Context, link MediaLink) error {
 	return err
 }
 
+func (s *Store) DeleteLink(ctx context.Context, remoteID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM media_links WHERE remote_id=?`, remoteID)
+	return err
+}
+
 func (s *Store) ListLinks(ctx context.Context) ([]MediaLink, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT body FROM media_links ORDER BY remote_id`)
 	if err != nil {
@@ -94,6 +113,36 @@ func (s *Store) ListLinks(ctx context.Context) ([]MediaLink, error) {
 		}
 		if err := json.Unmarshal(raw, &l); err != nil {
 			return nil, err
+		}
+		links = append(links, l)
+	}
+	return links, rows.Err()
+}
+
+// ListLinksByTMDB narrows media_links scanning in SQLite before JSON unmarshaling,
+// avoiding full-table JSON decoding on hot single-work lookups (e.g. Discover detail).
+func (s *Store) ListLinksByTMDB(ctx context.Context, kind string, tmdbID int64) ([]MediaLink, error) {
+	if tmdbID <= 0 {
+		return nil, nil
+	}
+	pattern := `%"tmdb_id":` + strconv.FormatInt(tmdbID, 10) + `%`
+	rows, err := s.db.QueryContext(ctx, `SELECT body FROM media_links WHERE CAST(body AS TEXT) LIKE ? ORDER BY remote_id`, pattern)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	links := []MediaLink{}
+	for rows.Next() {
+		var raw []byte
+		var l MediaLink
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &l); err != nil {
+			return nil, err
+		}
+		if l.TMDBID != tmdbID || (kind != "" && l.Kind != kind) {
+			continue
 		}
 		links = append(links, l)
 	}

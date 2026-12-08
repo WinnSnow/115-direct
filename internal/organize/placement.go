@@ -149,7 +149,7 @@ func subtitleEpisodeKey(name string, epRe *regexp.Regexp) string {
 	return ""
 }
 
-func matchingSidecarSubtitles(sourceFiles, selectedVideos []sourceFile, epRe *regexp.Regexp) []sourceFile {
+func matchingSidecarSubtitles(sourceFiles, selectedVideos []sourceFile, epRe *regexp.Regexp, isMovie bool) []sourceFile {
 	if len(selectedVideos) == 0 {
 		return nil
 	}
@@ -169,15 +169,20 @@ func matchingSidecarSubtitles(sourceFiles, selectedVideos []sourceFile, epRe *re
 		if classify(f.Entry.Name) != Subtitle {
 			continue
 		}
+		// For single-video movie releases, all sidecar subtitles in the share belong to that version.
+		if isMovie && len(selectedVideos) == 1 {
+			subs = append(subs, f)
+			continue
+		}
 		subStem := strings.ToLower(strings.TrimSuffix(f.Entry.Name, filepath.Ext(f.Entry.Name)))
 		matched := false
 		for vStem := range selectedStems {
-			if subStem == vStem || strings.HasPrefix(subStem, vStem+".") || strings.HasPrefix(subStem, vStem+"_") || strings.HasPrefix(subStem, vStem+"-") {
+			if subStem == vStem || strings.HasPrefix(subStem, vStem+".") || strings.HasPrefix(subStem, vStem+"_") || strings.HasPrefix(subStem, vStem+"-") || strings.HasPrefix(subStem, vStem+" ") {
 				matched = true
 				break
 			}
 		}
-		if !matched {
+		if !matched && !isMovie {
 			if key := subtitleEpisodeKey(f.Entry.Name, epRe); key != "" && selectedEps[key] {
 				matched = true
 			}
@@ -187,6 +192,21 @@ func matchingSidecarSubtitles(sourceFiles, selectedVideos []sourceFile, epRe *re
 		}
 	}
 	return subs
+}
+
+// canonicalMovieVersionFolderName builds a clean per-version subfolder name inside a movie's
+// unified directory (e.g. "怒之杀 (2026) - 2160P WEB-DL H265" or "怒之杀 (2026) - UHD BLURAY REMUX HDR HEVC TRUEHD ATMOS")
+// so multi-version releases stay cleanly separated under one movie root folder.
+func canonicalMovieVersionFolderName(details *tmdb.Details, videoName, sourceName string) string {
+	base := canonicalWorkDirName(details, sourceName)
+	label := technicalLabel(videoName)
+	if label == "" {
+		label = technicalLabel(sourceName)
+	}
+	if label == "" {
+		return base
+	}
+	return safeName(base + " - " + label)
 }
 
 func placementInventory(files []sourceFile) []placementFile {
@@ -298,7 +318,25 @@ func (s *Service) waitSelectivePlacedFiles(ctx context.Context, saved placement)
 // lose under TVVersionPolicy (e.g. "keep" or lower/equal quality under
 // "quality"), so follow-up packs only copy genuinely new or higher-quality
 // episodes into the library.
+type jobUpgradeHint struct {
+	AllowUpgrade       bool `json:"allow_upgrade"`
+	SkipWatchedUpgrade bool `json:"skip_watched_upgrade"`
+}
+
+func (s *Service) readJobUpgradeHint(ctx context.Context, job *store.TransferJob) jobUpgradeHint {
+	if s == nil || s.Store == nil || job == nil || strings.TrimSpace(job.ID) == "" {
+		return jobUpgradeHint{}
+	}
+	var h jobUpgradeHint
+	_ = s.Store.GetSetting(ctx, "rss_job_hint:"+job.ID, &h)
+	return h
+}
+
 func (s *Service) filterReceivedForPlacement(ctx context.Context, details *tmdb.Details, sourceFiles []sourceFile) (selected []sourceFile, skipped []sourceFile, err error) {
+	return s.filterReceivedForPlacementWithUpgrade(ctx, details, sourceFiles, jobUpgradeHint{})
+}
+
+func (s *Service) filterReceivedForPlacementWithUpgrade(ctx context.Context, details *tmdb.Details, sourceFiles []sourceFile, upgrade jobUpgradeHint) (selected []sourceFile, skipped []sourceFile, err error) {
 	videos := make([]sourceFile, 0, len(sourceFiles))
 	for _, f := range sourceFiles {
 		if classify(f.Entry.Name) == Video {
@@ -325,6 +363,7 @@ func (s *Service) filterReceivedForPlacement(ctx context.Context, details *tmdb.
 	publishedSHA1 := map[string]bool{}
 	activeByGroup := map[string][]store.MediaLink{}
 	activeTVLinks := []store.MediaLink{}
+	activeMovieLinks := []store.MediaLink{}
 	for _, l := range links {
 		if l.Deleted != "" || l.OutputPath == "" || l.Kind != details.Kind || l.TMDBID != details.ID {
 			continue
@@ -339,27 +378,53 @@ func (s *Service) filterReceivedForPlacement(ctx context.Context, details *tmdb.
 		}
 		if details.Kind == "tv" {
 			activeTVLinks = append(activeTVLinks, l)
+		} else if details.Kind == "movie" {
+			activeMovieLinks = append(activeMovieLinks, l)
 		}
 	}
-	if len(publishedSHA1) == 0 && len(activeByGroup) == 0 {
+	if len(publishedSHA1) == 0 && len(activeByGroup) == 0 && len(activeMovieLinks) == 0 {
 		return videos, nil, nil
 	}
 
-	// Movies: preserve multi-version coexistence (DV/HDR/60fps) and quality
-	// wash completely; only skip byte-identical (same SHA1) published files.
+	var watched store.WatchedState
+	if upgrade.AllowUpgrade && upgrade.SkipWatchedUpgrade && s.Watched != nil {
+		watched = s.Watched(ctx, details.Kind, details.ID)
+	}
+
+	// Movies: when per-subscription upgrade wash is enabled, only copy strictly higher-quality
+	// unwatched upgrades; otherwise preserve global multi-version / quality-wash behavior (only skip SHA1 dups).
 	if details.Kind == "movie" {
+		now := time.Now().UTC()
 		for _, f := range videos {
 			if sha := strings.ToUpper(strings.TrimSpace(f.Entry.SHA1)); sha != "" && publishedSHA1[sha] {
 				skipped = append(skipped, f)
 				continue
+			}
+			if upgrade.AllowUpgrade && len(activeMovieLinks) > 0 {
+				if upgrade.SkipWatchedUpgrade && watched.Configured && (!watched.Reachable || watched.MoviePlayed) {
+					skipped = append(skipped, f)
+					continue
+				}
+				incoming := store.MediaLink{Quality: ParseQuality(f.Entry.Name), IngestedAt: now}
+				beatsAll := true
+				for _, old := range activeMovieLinks {
+					if !preferStrictUpgrade(incoming, old) {
+						beatsAll = false
+						break
+					}
+				}
+				if !beatsAll {
+					skipped = append(skipped, f)
+					continue
+				}
 			}
 			selected = append(selected, f)
 		}
 		return selected, skipped, nil
 	}
 
-	// TV series with coexist policy: also only skip exact SHA1 duplicates.
-	if versionPolicy == "coexist" {
+	// TV series with coexist policy (and no explicit per-subscription wash): only skip exact SHA1 duplicates.
+	if versionPolicy == "coexist" && !upgrade.AllowUpgrade {
 		for _, f := range videos {
 			if sha := strings.ToUpper(strings.TrimSpace(f.Entry.SHA1)); sha != "" && publishedSHA1[sha] {
 				skipped = append(skipped, f)
@@ -419,6 +484,38 @@ func (s *Service) filterReceivedForPlacement(ctx context.Context, details *tmdb.
 			continue
 		}
 		incoming := store.MediaLink{Quality: ParseQuality(f.Entry.Name), IngestedAt: now}
+		if upgrade.AllowUpgrade {
+			if upgrade.SkipWatchedUpgrade && watched.Configured {
+				if !watched.Reachable {
+					skipped = append(skipped, f)
+					continue
+				}
+				played := false
+				for e := ep.Start; e <= ep.End; e++ {
+					if watched.IsEpisodePlayed(ep.Season, e) {
+						played = true
+						break
+					}
+				}
+				if played {
+					skipped = append(skipped, f)
+					continue
+				}
+			}
+			beatsAll := true
+			for _, old := range existing {
+				if !preferStrictUpgrade(incoming, old) {
+					beatsAll = false
+					break
+				}
+			}
+			if !beatsAll {
+				skipped = append(skipped, f)
+				continue
+			}
+			selected = append(selected, f)
+			continue
+		}
 		beatsAll := true
 		for _, old := range existing {
 			if !preferVersion(versionPolicy, incoming, old) {
@@ -489,7 +586,15 @@ func (s *Service) findExistingLibraryWorkDir(ctx context.Context, subcategoryCID
 		}
 	}
 	isClean := func(name string) bool {
-		return !strings.Contains(name, "[v-") && !strings.Contains(name, "[接收中-")
+		if strings.Contains(name, "[v-") || strings.Contains(name, "[接收中-") {
+			return false
+		}
+		// For movies, never treat an old single-release scene folder (e.g. "[怒之杀 2026]...2160p.WEB-DL")
+		// as the parent work directory; prefer or create the clean canonical "Title (Year)" folder.
+		if details != nil && details.Kind == "movie" && canonicalName != "" && name != canonicalName && technicalLabel(name) != "" {
+			return false
+		}
+		return true
 	}
 	_, sourceIsSeasonOnly := parseSeasonFolderNumber(sourceName)
 	var fallback *pan115.Entry
@@ -497,6 +602,9 @@ func (s *Service) findExistingLibraryWorkDir(ctx context.Context, subcategoryCID
 		e := &entries[i]
 		if !e.Directory {
 			continue
+		}
+		if canonicalName != "" && e.Name == canonicalName {
+			return e.ID, filepath.Join(category, subcategory, e.Name)
 		}
 		matches := (!sourceIsSeasonOnly && e.Name == sourceName) || knownNames[e.Name]
 		if !matches && details != nil && details.ID > 0 {
@@ -509,6 +617,9 @@ func (s *Service) findExistingLibraryWorkDir(ctx context.Context, subcategoryCID
 		}
 		if isClean(e.Name) {
 			return e.ID, filepath.Join(category, subcategory, e.Name)
+		}
+		if details != nil && details.Kind == "movie" && canonicalName != "" {
+			continue
 		}
 		if fallback == nil {
 			fallback = e
@@ -569,7 +680,7 @@ func (s *Service) resolveSelectiveDestDir(ctx context.Context, showCID, showPath
 
 func (s *Service) placeSelectedFiles(ctx context.Context, key string, job *store.TransferJob, subcategoryCID, category, subcategory, sourceName string, details *tmdb.Details, selected []sourceFile, skippedCount int) ([]sourceFile, error) {
 	dirName := sourceName
-	if details != nil && details.Kind == "tv" && strings.TrimSpace(details.Title) != "" {
+	if details != nil && (details.Kind == "tv" || details.Kind == "movie") && strings.TrimSpace(details.Title) != "" {
 		dirName = canonicalWorkDirName(details, sourceName)
 	} else if job != nil && (isTemporaryStageName(sourceName, job.ID) || strings.Contains(sourceName, "[接收中-")) {
 		dirName = canonicalWorkDirName(details, sourceName)
@@ -616,6 +727,70 @@ func (s *Service) placeSelectedFiles(ctx context.Context, key string, job *store
 		}
 	}
 
+	// For movies: give each version its own cleanly named subfolder inside the single canonical
+	// movie directory (e.g. "怒之杀 (2026)/怒之杀 (2026) - 2160P WEB-DL H265/" and
+	// "怒之杀 (2026)/怒之杀 (2026) - UHD BLURAY REMUX HDR HEVC TRUEHD ATMOS/") and co-locate
+	// sidecar subtitles with their matching video version.
+	movieVideoDest := map[string]seasonDirTarget{}
+	var soleMovieDest *seasonDirTarget
+	if details != nil && details.Kind == "movie" && strings.TrimSpace(details.Title) != "" {
+		existingSubdirs := map[string]string{}
+		if children, err := s.Pan.List(ctx, showCID); err == nil {
+			for _, child := range children {
+				if child.Directory {
+					existingSubdirs[child.Name] = child.ID
+				}
+			}
+		}
+		videoFiles := []sourceFile{}
+		for _, f := range selected {
+			if classify(f.Entry.Name) == Video {
+				videoFiles = append(videoFiles, f)
+			}
+		}
+		usedFolderNames := map[string]bool{}
+		for _, vf := range videoFiles {
+			folderName := canonicalMovieVersionFolderName(details, vf.Entry.Name, sourceName)
+			// Avoid mixing two distinct releases that share identical tech labels into the same subfolder.
+			if existingCID, exists := existingSubdirs[folderName]; exists {
+				if subEntries, err := s.Pan.List(ctx, existingCID); err == nil && len(subEntries) > 0 {
+					sameFile := false
+					for _, se := range subEntries {
+						if !se.Directory && (se.Name == vf.Entry.Name || (vf.Entry.SHA1 != "" && strings.EqualFold(se.SHA1, vf.Entry.SHA1))) {
+							sameFile = true
+							break
+						}
+					}
+					if !sameFile {
+						suffix := stableSuffix(vf.Entry.ID)
+						if job != nil && job.ID != "" {
+							suffix = stableSuffix(job.ID + ":" + vf.Entry.ID)
+						}
+						folderName = safeName(folderName + " [" + suffix + "]")
+					}
+				}
+			}
+			if usedFolderNames[folderName] {
+				folderName = safeName(folderName + " [" + stableSuffix(vf.Entry.ID) + "]")
+			}
+			usedFolderNames[folderName] = true
+			verCID, err := s.ensureDir(ctx, showCID, folderName)
+			if err != nil {
+				return nil, err
+			}
+			target := seasonDirTarget{cid: verCID, relPath: filepath.Join(showPath, folderName), priority: 3}
+			vStem := strings.ToLower(strings.TrimSuffix(vf.Entry.Name, filepath.Ext(vf.Entry.Name)))
+			movieVideoDest[vf.Entry.ID] = target
+			if vStem != "" {
+				movieVideoDest["stem:"+vStem] = target
+			}
+			if len(videoFiles) == 1 {
+				cp := target
+				soleMovieDest = &cp
+			}
+		}
+	}
+
 	type destBucket struct {
 		cid     string
 		relPath string
@@ -624,9 +799,32 @@ func (s *Service) placeSelectedFiles(ctx context.Context, key string, job *store
 	buckets := map[string]*destBucket{}
 	order := []string{}
 	for _, f := range selected {
-		destCID, destPath, err := s.resolveSelectiveDestDir(ctx, showCID, showPath, sourceName, f, details, epRe, overrideSeason, seasonCache)
-		if err != nil {
-			return nil, err
+		var destCID, destPath string
+		var err error
+		if details != nil && details.Kind == "movie" && len(movieVideoDest) > 0 {
+			if t, ok := movieVideoDest[f.Entry.ID]; ok {
+				destCID, destPath = t.cid, t.relPath
+			} else if soleMovieDest != nil {
+				destCID, destPath = soleMovieDest.cid, soleMovieDest.relPath
+			} else {
+				subStem := strings.ToLower(strings.TrimSuffix(f.Entry.Name, filepath.Ext(f.Entry.Name)))
+				for k, t := range movieVideoDest {
+					if !strings.HasPrefix(k, "stem:") {
+						continue
+					}
+					vStem := strings.TrimPrefix(k, "stem:")
+					if subStem == vStem || strings.HasPrefix(subStem, vStem+".") || strings.HasPrefix(subStem, vStem+"_") || strings.HasPrefix(subStem, vStem+"-") || strings.HasPrefix(subStem, vStem+" ") {
+						destCID, destPath = t.cid, t.relPath
+						break
+					}
+				}
+			}
+		}
+		if destCID == "" {
+			destCID, destPath, err = s.resolveSelectiveDestDir(ctx, showCID, showPath, sourceName, f, details, epRe, overrideSeason, seasonCache)
+			if err != nil {
+				return nil, err
+			}
 		}
 		b, ok := buckets[destCID]
 		if !ok {
@@ -821,7 +1019,7 @@ func (s *Service) placeReceived(ctx context.Context, cfg DirectoryConfig, job *s
 	}
 
 	if !saved.Pending {
-		selected, skipped, filterErr := s.filterReceivedForPlacement(ctx, details, sourceFiles)
+		selected, skipped, filterErr := s.filterReceivedForPlacementWithUpgrade(ctx, details, sourceFiles, s.readJobUpgradeHint(ctx, job))
 		if filterErr != nil {
 			return nil, filterErr
 		}
@@ -844,11 +1042,11 @@ func (s *Service) placeReceived(ctx context.Context, cfg DirectoryConfig, job *s
 		if details != nil && details.Kind == "tv" && details.ID > 0 {
 			existingTVDir, _ = s.findExistingLibraryWorkDir(ctx, targetCID, category, subcategory, source.Name, details)
 		}
-		unifiedTV := details != nil && details.Kind == "tv" && strings.TrimSpace(details.Title) != ""
-		if len(skipped) > 0 || existingTVDir != "" || unifiedTV || (isTemporaryStageName(source.Name, job.ID) && details != nil && strings.TrimSpace(details.Title) != "") {
+		unifiedWork := details != nil && (details.Kind == "tv" || details.Kind == "movie") && strings.TrimSpace(details.Title) != ""
+		if len(skipped) > 0 || existingTVDir != "" || unifiedWork || (isTemporaryStageName(source.Name, job.ID) && details != nil && strings.TrimSpace(details.Title) != "") {
 			epRe, _ := regexp.Compile(o.EpisodeRegex)
 			toPlace := append([]sourceFile(nil), selected...)
-			toPlace = append(toPlace, matchingSidecarSubtitles(sourceFiles, selected, epRe)...)
+			toPlace = append(toPlace, matchingSidecarSubtitles(sourceFiles, selected, epRe, details != nil && details.Kind == "movie")...)
 			return s.placeSelectedFiles(ctx, key, job, targetCID, category, subcategory, source.Name, details, toPlace, len(skipped))
 		}
 	}

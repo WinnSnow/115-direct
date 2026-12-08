@@ -28,9 +28,11 @@ type OrganizeRequest struct {
 	Episode      *int     `json:"episode,omitempty"`
 	EpisodeEnd   *int     `json:"episode_end,omitempty"`
 	Offset       int      `json:"offset"`
-	AllowSpecial bool     `json:"allow_special"`
-	AllowMulti   bool     `json:"allow_multi"`
-	Manual       bool     `json:"manual"`
+	AllowSpecial       bool     `json:"allow_special"`
+	AllowMulti         bool     `json:"allow_multi"`
+	AllowUpgrade       bool     `json:"allow_upgrade,omitempty"`
+	SkipWatchedUpgrade bool     `json:"skip_watched_upgrade,omitempty"`
+	Manual             bool     `json:"manual"`
 	Digest       string   `json:"digest,omitempty"`
 }
 type PlanItem struct {
@@ -117,6 +119,10 @@ func (s *Service) buildPlan(ctx context.Context, c DirectoryConfig, r OrganizeRe
 		}
 	}
 	plan := &OrganizePlan{Items: []PlanItem{}, Details: d, Request: r, RetirePolicy: o.RetirePolicy}
+	var watched store.WatchedState
+	if r.AllowUpgrade && r.SkipWatchedUpgrade && s.Watched != nil && d != nil && d.ID > 0 {
+		watched = s.Watched(ctx, d.Kind, d.ID)
+	}
 	seen := map[string]bool{}
 	for _, id := range r.IDs {
 		if seen[id] {
@@ -233,7 +239,7 @@ func (s *Service) buildPlan(ctx context.Context, c DirectoryConfig, r OrganizeRe
 		if r.Target != "" {
 			prefix = r.Target
 		}
-		if versionPolicy == "coexist" {
+		if versionPolicy == "coexist" && !r.AllowUpgrade {
 			label := qualityLabel(ParseQuality(m.Name))
 			rel = strings.TrimSuffix(rel, ".strm") + " - " + label + " [v-" + stableSuffix(id) + "].strm"
 		}
@@ -296,6 +302,35 @@ func (s *Service) buildPlan(ctx context.Context, c DirectoryConfig, r OrganizeRe
 			}
 			if m.SHA1 != "" && strings.EqualFold(m.SHA1, oldMedia.SHA1) {
 				item.Skip = "SHA1 与现有版本相同"
+				continue
+			}
+			if r.AllowUpgrade {
+				if r.SkipWatchedUpgrade && watched.Configured {
+					if !watched.Reachable {
+						item.Skip = "Jellyfin 暂不可达，保守跳过洗版"
+						continue
+					}
+					isPlayed := false
+					if d.Kind == "movie" {
+						isPlayed = watched.MoviePlayed
+					} else {
+						for e := ep.Start; e <= ep.End; e++ {
+							if watched.IsEpisodePlayed(ep.Season, e) {
+								isPlayed = true
+								break
+							}
+						}
+					}
+					if isPlayed {
+						item.Skip = "已观看，跳过洗版"
+						continue
+					}
+				}
+				if !preferStrictUpgrade(newLink, old) {
+					item.Skip = "现有版本画质已满足，跳过洗版"
+				} else {
+					item.Retire = append(item.Retire, old.RemoteID)
+				}
 				continue
 			}
 			if versionPolicy == "coexist" {
@@ -422,6 +457,12 @@ func compareQuality(a, b store.Quality) int {
 		return -1
 	}
 	return 0
+}
+
+// preferStrictUpgrade allows per-subscription wash ONLY when incoming has strictly
+// higher quality than existing (never overwriting equal or lower quality versions).
+func preferStrictUpgrade(incoming, existing store.MediaLink) bool {
+	return compareQuality(incoming.Quality, existing.Quality) > 0
 }
 
 func preferVersion(policy string, incoming, existing store.MediaLink) bool {
@@ -958,7 +999,9 @@ func (s *Service) registerSources(ctx context.Context, c DirectoryConfig, files 
 		m.SHA1 = f.Entry.SHA1
 		m.RemotePath = f.Relative
 		l, err := s.Store.MediaLink(ctx, id)
+		isNewLink := false
 		if errors.Is(err, sql.ErrNoRows) {
+			isNewLink = true
 			l = &store.MediaLink{RemoteID: id, InboxID: inboxID, IngestedAt: time.Now().UTC(), SourcePath: filepath.Join(c.PendingPath, strings.TrimSuffix(f.Relative, filepath.Ext(f.Relative))+".strm")}
 		} else if err != nil {
 			return nil, err
@@ -980,7 +1023,26 @@ func (s *Service) registerSources(ctx context.Context, c DirectoryConfig, files 
 		} else if err != nil {
 			return nil, err
 		} else if string(existing) != content {
-			return nil, fmt.Errorf("待整理文件冲突")
+			if !isNewLink {
+				return nil, fmt.Errorf("待整理文件冲突")
+			}
+			// Different cloud files (e.g. multiple episodes named "【mtcang.com】视频.mp4")
+			// can collide on the same pending STRM path once an earlier episode is renamed
+			// on 115. Disambiguate cleanly with a stable per-remote-ID suffix.
+			altPath := filepath.Join(filepath.Dir(l.SourcePath), versionedName(filepath.Base(l.SourcePath), stableSuffix(id)))
+			if !within(c.PendingPath, altPath) {
+				return nil, fmt.Errorf("待整理路径越界")
+			}
+			if altExisting, altErr := os.ReadFile(altPath); os.IsNotExist(altErr) {
+				if err := writeAtomic(altPath, []byte(content)); err != nil {
+					return nil, err
+				}
+			} else if altErr != nil {
+				return nil, altErr
+			} else if string(altExisting) != content {
+				return nil, fmt.Errorf("待整理文件冲突")
+			}
+			l.SourcePath = altPath
 		}
 		m.STRMPath = l.OutputPath
 		if m.STRMPath == "" {

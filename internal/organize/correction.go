@@ -15,13 +15,18 @@ import (
 )
 
 type CorrectionRequest struct {
-	JobID    string `json:"job_id,omitempty"`
-	RecordID string `json:"record_id,omitempty"`
-	Kind     string `json:"kind"`
-	TMDBID   int64  `json:"tmdb_id"`
-	Scope    string `json:"scope"`
-	Season   *int   `json:"season,omitempty"`
-	Digest   string `json:"digest,omitempty"`
+	JobID          string `json:"job_id,omitempty"`
+	RecordID       string `json:"record_id,omitempty"`
+	Kind           string `json:"kind"`
+	TMDBID         int64  `json:"tmdb_id"`
+	Scope          string `json:"scope"`
+	Season         *int   `json:"season,omitempty"`
+	OverrideSeason *int   `json:"override_season,omitempty"`
+	Episode        *int   `json:"episode,omitempty"`
+	EpisodeEnd     *int   `json:"episode_end,omitempty"`
+	AllowSpecial   bool   `json:"allow_special,omitempty"`
+	AllowMulti     bool   `json:"allow_multi,omitempty"`
+	Digest         string `json:"digest,omitempty"`
 }
 type CorrectionItem struct {
 	RemoteID string `json:"remote_id"`
@@ -206,7 +211,18 @@ func (s *Service) correctionPlan(ctx context.Context, r CorrectionRequest) (*Org
 	if err != nil {
 		return nil, nil, err
 	}
-	p, err := s.buildPlan(ctx, s.Directories(ctx), OrganizeRequest{IDs: ids, Kind: r.Kind, TMDBID: r.TMDBID, Manual: true}, d)
+	orgReq := OrganizeRequest{
+		IDs:          ids,
+		Kind:         r.Kind,
+		TMDBID:       r.TMDBID,
+		Season:       r.OverrideSeason,
+		Episode:      r.Episode,
+		EpisodeEnd:   r.EpisodeEnd,
+		AllowSpecial: r.AllowSpecial,
+		AllowMulti:   r.AllowMulti,
+		Manual:       true,
+	}
+	p, err := s.buildPlan(ctx, s.Directories(ctx), orgReq, d)
 	if err != nil {
 		return nil, nil, err
 	}

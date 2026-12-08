@@ -11,7 +11,7 @@ import (
 
 var (
 	episodeRE  = regexp.MustCompile(`(?i)S(\d{1,2})E(\d{1,3})\b(?:\s*[-~]\s*E?(\d{1,3})\b)?`)
-	qualityRE  = regexp.MustCompile(`(?i)(2160p|1080p|720p|4K|UHD|BluRay|WEB[- .]?DL|WEBRip|HDTV|REMUX|HDR10\+?|HDR|DV|DoVi|x26[45]|H\.26[45]|HEVC|AVC|Atmos|DTS(?:-HD)?|AAC)`)
+	qualityRE  = regexp.MustCompile(`(?i)(2160p|1080p|720p|4K|UHD|BluRay|WEB[- .]?DL|WEBRip|HDTV|REMUX|HDR10\+?|HDR|DV|DoVi|x26[45]|H\.26[45]|HEVC|AVC|TrueHD|Atmos|DTS(?:-HD)?|AAC)`)
 	languageRE = regexp.MustCompile(`(?i)(zh[-_.]?(?:cn|hans|hant)|chs|cht|eng|jpn|kor|forced|sdh)`)
 )
 

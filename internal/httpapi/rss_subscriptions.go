@@ -227,9 +227,10 @@ func (s *Server) updateRSSSubscription(w http.ResponseWriter, r *http.Request) {
 		SourceSeason    *int     `json:"source_season"`
 		Season          *int     `json:"season"`
 		EpisodeOffset   *int     `json:"episode_offset"`
-		SkipInLibrary   *bool    `json:"skip_in_library"`
-		AllowUpgrade    *bool    `json:"allow_upgrade"`
-		AutoOrganize    *bool    `json:"auto_organize"`
+		SkipInLibrary      *bool    `json:"skip_in_library"`
+		AllowUpgrade       *bool    `json:"allow_upgrade"`
+		SkipWatchedUpgrade *bool    `json:"skip_watched_upgrade"`
+		AutoOrganize       *bool    `json:"auto_organize"`
 		TargetCID       *string  `json:"target_cid"`
 		DeliveryTarget  *string  `json:"delivery_target"`
 		IntervalMinutes *int     `json:"interval_minutes"`
@@ -304,6 +305,9 @@ func (s *Server) updateRSSSubscription(w http.ResponseWriter, r *http.Request) {
 	}
 	if input.AllowUpgrade != nil {
 		sub.AllowUpgrade = *input.AllowUpgrade
+	}
+	if input.SkipWatchedUpgrade != nil {
+		sub.SkipWatchedUpgrade = *input.SkipWatchedUpgrade
 	}
 	if input.AutoOrganize != nil {
 		sub.AutoOrganize = *input.AutoOrganize

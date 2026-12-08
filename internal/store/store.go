@@ -172,6 +172,7 @@ func (s *Store) migrate() error {
 			source_season INTEGER NOT NULL DEFAULT 0,
 			season INTEGER NOT NULL DEFAULT 0, episode_offset INTEGER NOT NULL DEFAULT 0,
 			skip_in_library BOOLEAN NOT NULL DEFAULT 1, allow_upgrade BOOLEAN NOT NULL DEFAULT 0,
+			skip_watched_upgrade BOOLEAN NOT NULL DEFAULT 1,
 			auto_organize BOOLEAN NOT NULL DEFAULT 1, target_cid TEXT NOT NULL DEFAULT '',
 			delivery_target TEXT NOT NULL DEFAULT '115',
 			interval_minutes INTEGER NOT NULL DEFAULT 60, enabled BOOLEAN NOT NULL DEFAULT 1,

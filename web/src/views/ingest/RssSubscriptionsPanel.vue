@@ -85,7 +85,16 @@ const workbench = reactive({
   episode_offset: 0,
   skip_in_library: true,
   allow_upgrade: false,
+  skip_watched_upgrade: true,
   auto_organize: true,
+})
+
+const workbenchWashMode = computed<'none' | 'unwatched' | 'always'>({
+  get: () => (!workbench.allow_upgrade ? 'none' : workbench.skip_watched_upgrade ? 'unwatched' : 'always'),
+  set: v => {
+    workbench.allow_upgrade = v !== 'none'
+    workbench.skip_watched_upgrade = v !== 'always'
+  },
 })
 
 // External sources config (PanSou + public TG channels + CMS Open API push target + custom ad block words)
@@ -257,7 +266,30 @@ function loadMoreDiscover() {
   void loadDiscover(true)
 }
 
+let prefetchTimer: ReturnType<typeof setTimeout> | null = null
+
+function scheduleDiscoverPrefetch(item: DiscoverMediaItem) {
+  cancelDiscoverPrefetch()
+  prefetchTimer = setTimeout(() => {
+    rssApi.prefetchDiscoverDetail({
+      kind: item.kind,
+      id: item.tmdb_id,
+      douban_id: item.douban_id,
+      title: item.title,
+      year: item.year,
+    })
+  }, 150)
+}
+
+function cancelDiscoverPrefetch() {
+  if (prefetchTimer) {
+    clearTimeout(prefetchTimer)
+    prefetchTimer = null
+  }
+}
+
 function openDiscoverDetail(item: DiscoverMediaItem) {
+  cancelDiscoverPrefetch()
   subscribeModalTarget.value = item
 }
 
@@ -527,6 +559,7 @@ function onKeydown(e: KeyboardEvent) {
 }
 
 onUnmounted(() => {
+  cancelDiscoverPrefetch()
   window.removeEventListener('keydown', onKeydown)
   if (pollTimer !== null) {
     window.clearInterval(pollTimer)
@@ -660,19 +693,40 @@ const evaluatedItems = computed<RSSSearchItem[]>(() => {
       matched = false
       reason = workbench.channel_filter === 'share115' ? '仅看 115 秒转存' : '仅看磁力离线'
     }
-    if (matched && workbench.exclude_batch && item.parsed.is_batch) {
+    const allow115SeasonPack =
+      itemKind === 'share115' &&
+      Boolean(item.parsed.is_season_pack) &&
+      !item.parsed.is_non_video &&
+      workbench.tmdb_kind !== 'movie'
+    let deferredResProbe = false
+
+    if (matched && workbench.exclude_batch && item.parsed.is_non_video) {
+      matched = false
+      reason = '已排除非正片音频/OST'
+    }
+    if (matched && workbench.exclude_batch && item.parsed.is_batch && !allow115SeasonPack) {
       matched = false
       reason = '已排除合集/非正片'
     }
-    if (matched && workbench.exclude_batch && workbench.tmdb_kind === 'tv' && workbench.tmdb_id > 0 && !item.parsed.has_episode) {
+    if (matched && workbench.exclude_batch && workbench.tmdb_kind === 'tv' && workbench.tmdb_id > 0 && !item.parsed.has_episode && !allow115SeasonPack) {
       matched = false
       reason = '未识别有效集号（疑似合集/OST/番外）'
     }
     if (matched && workbench.min_resolution > 0) {
-      const res = item.parsed.quality?.resolution || 0
+      const probedRes = shareSt?.alive && (shareSt.detected_resolution || 0) > 0 ? shareSt.detected_resolution || 0 : 0
+      const titleRes = item.parsed.quality?.resolution || 0
+      const res = titleRes || probedRes || 0
       if (res < workbench.min_resolution) {
-        matched = false
-        reason = res ? `清晰度 ${res}P 低于 ${workbench.min_resolution}P` : `未识别清晰度（要求 ≥ ${workbench.min_resolution}P）`
+        if (res === 0 && allow115SeasonPack) {
+          deferredResProbe = true
+        } else {
+          matched = false
+          reason = res
+            ? !titleRes && probedRes
+              ? `115 分享实测清晰度 ${res}P 低于 ${workbench.min_resolution}P`
+              : `清晰度 ${res}P 低于 ${workbench.min_resolution}P`
+            : `未识别清晰度（要求 ≥ ${workbench.min_resolution}P）`
+        }
       }
     }
     if (matched && groups.length > 0) {
@@ -686,6 +740,19 @@ const evaluatedItems = computed<RSSSearchItem[]>(() => {
     if (matched && workbench.source_season > 0 && item.parsed.has_episode && item.parsed.raw_season && item.parsed.raw_season !== workbench.source_season) {
       matched = false
       reason = `源季号 S${String(item.parsed.raw_season).padStart(2, '0')} 与筛选源季 S${String(workbench.source_season).padStart(2, '0')} 不符`
+    }
+    if (matched && item.parsed.is_season_pack && item.parsed.raw_season) {
+      const sStart = item.parsed.raw_season
+      const sEnd = Math.max(item.parsed.season_end || sStart, sStart)
+      const wantSeason = workbench.source_season > 0 ? workbench.source_season : workbench.season > 0 ? workbench.season : 0
+      const wantLabel = workbench.source_season > 0 ? '筛选源季' : '目标季'
+      if (wantSeason > 0 && (wantSeason < sStart || wantSeason > sEnd)) {
+        matched = false
+        reason =
+          sEnd > sStart
+            ? `季范围 S${String(sStart).padStart(2, '0')}-S${String(sEnd).padStart(2, '0')} 与${wantLabel} S${String(wantSeason).padStart(2, '0')} 不符`
+            : `季号 S${String(sStart).padStart(2, '0')} 与${wantLabel} S${String(wantSeason).padStart(2, '0')} 不符`
+      }
     }
     if (matched) {
       for (const kw of incKws) {
@@ -731,6 +798,10 @@ const evaluatedItems = computed<RSSSearchItem[]>(() => {
       : item.library_status === 'in_library'
         ? 'new'
         : item.library_status
+    const libNote =
+      matched && libStatus === 'new' && deferredResProbe
+        ? `提交前自动探测 ≥ ${workbench.min_resolution}P`
+        : item.library_note
     const actionable = matched && (libStatus === 'new' || libStatus === 'upgrade')
 
     return {
@@ -738,6 +809,7 @@ const evaluatedItems = computed<RSSSearchItem[]>(() => {
       matched,
       filter_reason: reason,
       library_status: libStatus,
+      library_note: libNote,
       actionable,
     }
   })
@@ -1145,6 +1217,7 @@ async function runSearch() {
       episode_offset: workbench.episode_offset,
       skip_in_library: workbench.skip_in_library,
       allow_upgrade: workbench.allow_upgrade,
+      skip_watched_upgrade: workbench.skip_watched_upgrade,
       auto_match_tmdb: autoMatch,
       subscription_id: editingSubId.value || undefined,
     })
@@ -1350,6 +1423,7 @@ async function saveSubscription() {
         episode_offset: workbench.episode_offset,
         skip_in_library: workbench.skip_in_library,
         allow_upgrade: workbench.allow_upgrade,
+        skip_watched_upgrade: workbench.skip_watched_upgrade,
         auto_organize: workbench.auto_organize,
         delivery_target: saveForm.delivery_target,
         interval_minutes: saveForm.interval_minutes,
@@ -1376,6 +1450,7 @@ async function saveSubscription() {
         episode_offset: workbench.episode_offset,
         skip_in_library: workbench.skip_in_library,
         allow_upgrade: workbench.allow_upgrade,
+        skip_watched_upgrade: workbench.skip_watched_upgrade,
         auto_organize: workbench.auto_organize,
         delivery_target: saveForm.delivery_target,
         interval_minutes: saveForm.interval_minutes,
@@ -1436,6 +1511,7 @@ async function loadSubIntoWorkbench(sub: RSSSubscription) {
   workbench.episode_offset = sub.episode_offset || 0
   workbench.skip_in_library = sub.skip_in_library
   workbench.allow_upgrade = sub.allow_upgrade
+  workbench.skip_watched_upgrade = sub.skip_watched_upgrade ?? true
   workbench.auto_organize = sub.auto_organize
   lastSearchedQuery.value = sub.query || ''
   saveForm.name = sub.name
@@ -1777,6 +1853,8 @@ onMounted(() => {
             v-for="item in discoverItems"
             :key="discoverItemKey(item)"
             class="discover-card"
+            @mouseenter="scheduleDiscoverPrefetch(item)"
+            @mouseleave="cancelDiscoverPrefetch"
             @click="openDiscoverDetail(item)"
           >
             <div class="discover-poster-wrap">
@@ -2283,13 +2361,18 @@ onMounted(() => {
               <input v-model="workbench.skip_in_library" type="checkbox" />
               跳过库中已有集
             </label>
-            <label class="check-inline" title="当库中已有该集但 RSS 出现更高分辨率/HDR/帧率时仍触发离线">
-              <input
-                v-model="workbench.allow_upgrade"
-                type="checkbox"
+            <label class="check-inline" title="按订阅独立决定洗版策略（默认不覆盖；开启后仅在画质严格更高时替换旧版）">
+              <span style="white-space: nowrap">洗版策略</span>
+              <select
+                v-model="workbenchWashMode"
+                class="select"
+                style="height: 28px; padding: 0 24px 0 8px; font-size: 12px; width: auto"
                 @change="searchResult && workbench.tmdb_id > 0 && runSearch()"
-              />
-              允许高画质洗版
+              >
+                <option value="none">不洗版（默认）</option>
+                <option value="unwatched">仅未看高画质洗版</option>
+                <option value="always">始终高画质洗版</option>
+              </select>
             </label>
           </div>
         </div>
@@ -2471,7 +2554,8 @@ onMounted(() => {
                 <span v-else-if="item.parsed.episode_label" class="chip accent mono">{{ item.parsed.episode_label }}</span>
                 <span v-if="item.parsed.quality_label" class="chip mono">{{ item.parsed.quality_label }}</span>
                 <span v-if="item.parsed.group" class="chip">{{ item.parsed.group }}</span>
-                <span v-if="item.parsed.is_batch" class="chip warn-chip">合集</span>
+                <span v-if="item.parsed.is_season_pack" class="chip ok-chip">全季包</span>
+                <span v-else-if="item.parsed.is_batch" class="chip warn-chip">合集</span>
                 <span v-for="sn in item.source_names" :key="sn" class="chip subtle-chip">{{ sn }}</span>
                 <span v-if="item.pub_date" class="pub-time">{{ formatDateTime(item.pub_date) }}</span>
               </div>
@@ -2486,7 +2570,9 @@ onMounted(() => {
               <span v-else-if="item.library_status === 'upgrade'" class="status-tag upgrade">{{ item.library_note || '可洗版' }}</span>
               <span v-else-if="item.library_status === 'in_library'" class="status-tag inlib">{{ item.library_note || '库中已有' }}</span>
               <span v-else-if="item.library_status === 'seen_hash'" class="status-tag seen">{{ item.library_note || '已处理' }}</span>
-              <span v-else class="status-tag ready">{{ item.kind === 'share115' ? '新资源可秒存' : '新集可离线' }}</span>
+              <span v-else class="status-tag ready" :title="item.library_note || ''">
+                {{ item.library_note || (item.kind === 'share115' ? '新资源可秒存' : '新集可离线') }}
+              </span>
 
               <button
                 v-if="item.kind === 'share115' ? item.share_url : item.magnet"

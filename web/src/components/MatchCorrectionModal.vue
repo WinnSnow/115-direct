@@ -1,15 +1,17 @@
 <script setup lang="ts">
-import { Check, Film, ImageOff, RefreshCw, Search, Tv, X } from 'lucide-vue-next'
+import { AlertTriangle, Check, ExternalLink, FileVideo, Film, FolderOpen, ImageOff, RefreshCw, Search, Trash2, Tv, X } from 'lucide-vue-next'
 import { computed, reactive, ref, watch } from 'vue'
 import { ingestApi, organizeApi } from '../api/endpoints'
 import type {
   CorrectionPreviewResponse,
+  JobContext,
   OrganizePlanResponse,
   TMDBCandidate,
   TMDBDetails,
   TMDBSeasonDetails,
 } from '../api/types'
 import { pushToast, reportError } from '../stores/app'
+import { formatBytes, sourceLabel } from '../utils/format'
 
 export interface MatchModalTarget {
   mode: 'confirm-job' | 'correction' | 'manual-single' | 'batch-records'
@@ -73,6 +75,15 @@ let correctionSeq = 0
 
 const submitting = ref(false)
 
+// Job real-file context & safe dismiss state
+const jobCtx = ref<JobContext | null>(null)
+const jobCtxLoading = ref(false)
+let jobCtxSeq = 0
+const showDismissConfirm = ref(false)
+const dismissDeleteLibrary = ref(true)
+const dismissDeleteInbox = ref(false)
+const dismissing = ref(false)
+
 const selectedEpisodeObj = computed(() => {
   const epNum = Number(manual.episode)
   if (!seasonDetails.value || !Number.isInteger(epNum) || epNum <= 0) return null
@@ -104,6 +115,7 @@ function parseSeasonEpisodeFromText(text?: string): { season?: number; episode?:
 function resetState(t: MatchModalTarget | null) {
   manualSeq++
   correctionSeq++
+  jobCtxSeq++
   candidates.value = []
   details.value = null
   seasonDetails.value = null
@@ -113,6 +125,12 @@ function resetState(t: MatchModalTarget | null) {
   manualPlan.value = null
   correctionPreview.value = null
   correctionError.value = ''
+  jobCtx.value = null
+  jobCtxLoading.value = false
+  showDismissConfirm.value = false
+  dismissDeleteLibrary.value = true
+  dismissDeleteInbox.value = false
+  dismissing.value = false
   if (!t) return
 
   kind.value = t.initialKind || 'movie'
@@ -132,10 +150,77 @@ function resetState(t: MatchModalTarget | null) {
   correctionScope.value = t.recordId && !t.jobId ? 'file' : 'work'
   correctionSeason.value = initS && initS > 0 ? initS : 1
 
+  if (t.jobId) {
+    void loadJobContext(t.jobId)
+  }
+
   if (t.initialTmdbId && t.initialTmdbId > 0) {
     void loadDetailsById()
   } else if (t.mode === 'confirm-job' && query.value.trim()) {
     void searchCandidates()
+  }
+}
+
+async function loadJobContext(jobId: string) {
+  const seq = ++jobCtxSeq
+  jobCtxLoading.value = true
+  try {
+    const res = await ingestApi.jobContext(jobId)
+    if (seq !== jobCtxSeq) return
+    jobCtx.value = res
+    dismissDeleteLibrary.value = Boolean(res.diagnosis?.can_delete_library_files)
+    // Auto-prefill season/episode from RSS context if filenames lack SxxExx
+    if (res.rss && res.job.tmdb_kind === 'tv') {
+      if (manual.season === '' && res.rss.season && res.rss.season > 0) {
+        manual.season = String(res.rss.season)
+      }
+      if (manual.episode === '' && res.rss.episode && res.rss.episode > 0) {
+        manual.episode = String(res.rss.episode)
+      }
+    }
+  } catch {
+    if (seq === jobCtxSeq) jobCtx.value = null
+  } finally {
+    if (seq === jobCtxSeq) jobCtxLoading.value = false
+  }
+}
+
+function searchByActualFile() {
+  const diag = jobCtx.value?.diagnosis
+  if (!diag?.suggested_query) return
+  if (diag.suggested_kind === 'movie' || diag.suggested_kind === 'tv') {
+    kind.value = diag.suggested_kind
+  }
+  tmdbIdInput.value = ''
+  query.value = diag.suggested_query
+  void searchCandidates()
+}
+
+async function confirmDismissJob() {
+  const jobId = props.target?.jobId
+  if (!jobId || dismissing.value) return
+  dismissing.value = true
+  try {
+    const res = await ingestApi.dismissJob(jobId, {
+      delete_library_files: dismissDeleteLibrary.value,
+      delete_inbox: dismissDeleteInbox.value,
+      reason:
+        jobCtx.value?.diagnosis?.category === 'possible_mismatch'
+          ? '疑似错链资源，已人工废弃并清理'
+          : '已人工废弃',
+    })
+    const r = res.result
+    const parts: string[] = ['已废弃该任务']
+    if (r && r.deleted_cloud_files > 0) parts.push(`清理 115 误归档 ${r.deleted_cloud_files} 个文件`)
+    if (r && r.deleted_empty_dirs > 0) parts.push(`移除空季目录 ${r.deleted_empty_dirs} 个`)
+    if (r && r.deleted_inbox_folder) parts.push('已删除接收目录原件')
+    pushToast(parts.join('，'), 'ok')
+    emit('done')
+    emit('close')
+  } catch (err) {
+    reportError(err, '废弃任务失败')
+  } finally {
+    dismissing.value = false
   }
 }
 
@@ -324,7 +409,14 @@ async function submit() {
       }
       pushToast(`已为 ${t.batchItems.length} 条记录提交批量纠错`, 'ok')
     } else if (t.jobId) {
-      await ingestApi.confirmJob(t.jobId, details.value.kind, details.value.id)
+      const opts: { season?: number; episode?: number; allow_special?: boolean; allow_multi?: boolean } = {}
+      if (details.value.kind === 'tv') {
+        if (manual.season !== '') opts.season = Number(manual.season)
+        if (manual.episode !== '') opts.episode = Number(manual.episode)
+        if (manual.allowSpecial) opts.allow_special = true
+        if (manual.allowMulti) opts.allow_multi = true
+      }
+      await ingestApi.confirmJob(t.jobId, details.value.kind, details.value.id, opts)
       pushToast('已确认 TMDB 匹配并继续整理', 'ok')
     } else if (t.recordId) {
       await organizeApi.retryRecord(t.recordId, { kind: details.value.kind, id: details.value.id })
@@ -355,6 +447,78 @@ async function submit() {
       </div>
 
       <div class="modal-body">
+        <!-- Step 0: Actual Job Resource Context & Diagnosis (eliminates guesswork!) -->
+        <div v-if="target.jobId" class="job-ctx-box" :class="jobCtx?.diagnosis?.category === 'possible_mismatch' ? 'is-mismatch' : ''">
+          <div class="job-ctx-head">
+            <div class="job-ctx-title-row">
+              <AlertTriangle
+                v-if="jobCtx?.diagnosis?.category === 'possible_mismatch' || jobCtx?.diagnosis?.category === 'error'"
+                :size="15"
+                style="color: var(--status-danger); flex-shrink: 0"
+              />
+              <FolderOpen v-else :size="15" style="color: var(--accent); flex-shrink: 0" />
+              <strong>实际接收资源核对</strong>
+              <span v-if="jobCtx?.rss?.subscription_name" class="chip accent">
+                追更：{{ jobCtx.rss.subscription_name }}
+              </span>
+              <span v-else-if="jobCtx?.job?.source" class="chip">{{ sourceLabel(jobCtx.job.source) }}</span>
+              <a
+                v-if="jobCtx?.job?.share_url"
+                :href="jobCtx.job.share_url"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="job-ctx-link"
+              >
+                原分享链接 <ExternalLink :size="11" />
+              </a>
+            </div>
+            <button
+              v-if="jobCtx?.diagnosis?.suggested_query && jobCtx.diagnosis.suggested_query !== query"
+              type="button"
+              class="btn btn-sm"
+              @click="searchByActualFile"
+            >
+              <Search :size="12" /> 按实际文件名搜 TMDB（{{ jobCtx.diagnosis.suggested_query }}）
+            </button>
+          </div>
+
+          <div v-if="jobCtxLoading && !jobCtx" class="field-help">正在读取实际接收的文件列表与云端位置…</div>
+          <template v-else-if="jobCtx">
+            <p class="job-ctx-summary" :class="jobCtx.diagnosis.category === 'possible_mismatch' ? 'danger' : ''">
+              {{ jobCtx.diagnosis.summary }}
+            </p>
+
+            <div v-if="jobCtx.rss?.item_title" class="job-ctx-meta-line">
+              <span class="job-ctx-k">原帖子标题</span>
+              <span class="job-ctx-v">{{ jobCtx.rss.item_title }}</span>
+            </div>
+
+            <div v-if="jobCtx.stage_items.length" class="job-ctx-meta-line">
+              <span class="job-ctx-k">实际接收目录</span>
+              <span class="job-ctx-v mono">
+                <template v-for="(si, idx) in jobCtx.stage_items" :key="si.id || idx">
+                  {{ idx > 0 ? '；' : '' }}{{ si.name }}<template v-if="si.size"> ({{ formatBytes(si.size) }})</template>
+                </template>
+              </span>
+            </div>
+
+            <div v-if="jobCtx.files.length" class="job-ctx-files">
+              <div v-for="(f, idx) in jobCtx.files.slice(0, 6)" :key="f.remote_id || idx" class="job-ctx-file-row">
+                <FileVideo :size="13" style="flex-shrink: 0; color: var(--accent)" />
+                <div class="job-ctx-file-main">
+                  <div class="mono job-ctx-file-name">{{ f.name }}</div>
+                  <div v-if="f.remote_path" class="field-help mono" style="overflow-wrap: anywhere">
+                    当前 115 位置：{{ f.remote_path }}
+                  </div>
+                </div>
+                <span v-if="f.size" class="chip mono">{{ formatBytes(f.size) }}</span>
+                <span class="badge" :class="f.published ? 'ok' : 'warn'">{{ f.published ? '已入库' : '未入库' }}</span>
+              </div>
+              <div v-if="jobCtx.files.length > 6" class="field-help">其余 {{ jobCtx.files.length - 6 }} 个文件已折叠</div>
+            </div>
+          </template>
+        </div>
+
         <!-- Step 1: Search or Direct TMDB ID -->
         <div class="match-query-grid">
           <label class="field">
@@ -466,6 +630,67 @@ async function submit() {
               />
               <span v-else class="field-help">背景图加载失败</span>
             </details>
+          </div>
+        </div>
+
+        <!-- Step 3A-Job: Optional Season / Episode Override for confirm-job TV mode -->
+        <div v-if="target.mode === 'confirm-job' && details && details.kind === 'tv'" class="sub-panel">
+          <div class="sub-panel-head">
+            <strong>指定季 / 集（可选，文件名缺少 SxxExx 时必填）</strong>
+            <span class="field-help">若文件名自带标准 S01E01 可留空；若报错「季集不明确」，在此直接指定即可入库</span>
+          </div>
+          <div class="form-grid">
+            <label v-if="details.seasons?.length" class="field">
+              <span class="field-label">选择季</span>
+              <select :value="manual.season" class="select" aria-label="选择季" @change="onSeasonPickerChange">
+                <option value="">自动识别</option>
+                <option v-for="s in details.seasons" :key="s.season_number" :value="String(s.season_number)">
+                  {{ s.season_number === 0 ? '特别篇 (Season 00)' : `第 ${s.season_number} 季` }}
+                  {{ s.name ? `· ${s.name}` : '' }} ({{ s.episode_count || 0 }} 集)
+                </option>
+              </select>
+            </label>
+            <label v-if="seasonDetails?.episodes?.length" class="field">
+              <span class="field-label">选择集 {{ seasonLoading ? '(加载中…)' : '' }}</span>
+              <select :value="manual.episode" class="select" aria-label="选择集" @change="onEpisodePickerChange">
+                <option value="">自动识别 / 多集留空</option>
+                <option v-for="ep in seasonDetails.episodes" :key="ep.episode_number" :value="String(ep.episode_number)">
+                  第 {{ ep.episode_number }} 集{{ ep.name ? ` · ${ep.name}` : '' }}
+                </option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">季号（手填覆盖）</span>
+              <input v-model="manual.season" class="input mono" type="number" min="0" max="99" placeholder="留空自动" />
+            </label>
+            <label class="field">
+              <span class="field-label">集号（手填覆盖）</span>
+              <input v-model="manual.episode" class="input mono" type="number" min="1" max="9999" placeholder="留空自动" />
+            </label>
+          </div>
+          <div v-if="selectedEpisodeObj" class="episode-preview">
+            <img
+              v-if="selectedEpisodeObj.still_path && !stillFailed"
+              class="episode-still"
+              :src="organizeApi.tmdbImageURL(selectedEpisodeObj.still_path)"
+              :alt="`${selectedEpisodeObj.name}剧照`"
+              @error="stillFailed = true"
+            />
+            <div>
+              <strong>第 {{ selectedEpisodeObj.episode_number }} 集 · {{ selectedEpisodeObj.name || '未命名' }}</strong>
+              <small v-if="selectedEpisodeObj.air_date">首播：{{ selectedEpisodeObj.air_date }}</small>
+              <p v-if="selectedEpisodeObj.overview">{{ selectedEpisodeObj.overview }}</p>
+            </div>
+          </div>
+          <div class="check-inline-row">
+            <label class="check-label">
+              <input v-model="manual.allowSpecial" type="checkbox" />
+              确认归入特别篇（Season 00）
+            </label>
+            <label class="check-label">
+              <input v-model="manual.allowMulti" type="checkbox" />
+              确认多集合集范围文件
+            </label>
           </div>
         </div>
 
@@ -617,11 +842,45 @@ async function submit() {
         </div>
       </div>
 
-      <div class="modal-footer">
-        <button type="button" class="btn" :disabled="submitting" @click="emit('close')">取消</button>
-        <button type="button" class="btn btn-primary" :disabled="!canSubmit" @click="submit">
-          <Check :size="15" /> {{ submitting ? '提交中…' : target.mode === 'manual-single' ? '确认整理' : '确认并提交' }}
-        </button>
+      <!-- Inline Safe Dismiss Confirmation Bar -->
+      <div v-if="showDismissConfirm && target.jobId" class="dismiss-bar">
+        <div class="dismiss-bar-checks">
+          <strong>确认废弃此任务？</strong>
+          <label class="check-label">
+            <input v-model="dismissDeleteLibrary" type="checkbox" />
+            同步清理 115 误归档文件与本地待整理残留（仅删未入库脏文件，不影响已入库剧集）
+          </label>
+          <label class="check-label">
+            <input v-model="dismissDeleteInbox" type="checkbox" />
+            同时删除 115 接收目录（Inbox）中的原件
+          </label>
+        </div>
+        <div class="dismiss-bar-actions">
+          <button type="button" class="btn btn-sm" :disabled="dismissing" @click="showDismissConfirm = false">取消</button>
+          <button type="button" class="btn btn-danger btn-sm" :disabled="dismissing" @click="confirmDismissJob">
+            <Trash2 :size="13" /> {{ dismissing ? '清理中…' : '确认废弃并清理' }}
+          </button>
+        </div>
+      </div>
+
+      <div class="modal-footer mcm-footer">
+        <div class="mcm-footer-left">
+          <button
+            v-if="target.jobId && target.mode === 'confirm-job'"
+            type="button"
+            class="btn btn-danger btn-sm"
+            :disabled="submitting || dismissing"
+            @click="showDismissConfirm = !showDismissConfirm"
+          >
+            <Trash2 :size="14" /> 错链 / 废弃此任务
+          </button>
+        </div>
+        <div class="mcm-footer-right">
+          <button type="button" class="btn" :disabled="submitting || dismissing" @click="emit('close')">取消</button>
+          <button type="button" class="btn btn-primary" :disabled="!canSubmit || dismissing" @click="submit">
+            <Check :size="15" /> {{ submitting ? '提交中…' : target.mode === 'manual-single' ? '确认整理' : '确认并提交' }}
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -867,6 +1126,152 @@ async function submit() {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+}
+
+.job-ctx-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+}
+
+.job-ctx-box.is-mismatch {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.06);
+}
+
+.job-ctx-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.job-ctx-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.job-ctx-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.job-ctx-link:hover {
+  text-decoration: underline;
+}
+
+.job-ctx-summary {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.job-ctx-summary.danger {
+  color: var(--status-danger);
+  font-weight: 500;
+}
+
+.job-ctx-meta-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.job-ctx-k {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.job-ctx-v {
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.job-ctx-files {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.job-ctx-file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.job-ctx-file-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.job-ctx-file-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.dismiss-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 18px;
+  border-top: 1px solid rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.dismiss-bar-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+.dismiss-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mcm-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mcm-footer-left,
+.mcm-footer-right {
+  display: flex;
+  align-items: center;
   gap: 8px;
 }
 

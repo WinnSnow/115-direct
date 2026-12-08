@@ -378,7 +378,9 @@ func (s *Service) releaseAssets(ctx context.Context, c DirectoryConfig, id, keep
 		if keepOutput != "" {
 			base := filepath.Base(a.Path)
 			shared := base == "movie.nfo" || base == "tvshow.nfo" || base == "season.nfo" || base == "poster.jpg" || base == "fanart.jpg"
-			if a.Path == strings.TrimSuffix(keepOutput, filepath.Ext(keepOutput))+".nfo" || (shared && (filepath.Dir(a.Path) == filepath.Dir(keepOutput) || filepath.Dir(a.Path) == filepath.Dir(filepath.Dir(keepOutput)))) {
+			if a.Path == strings.TrimSuffix(keepOutput, filepath.Ext(keepOutput))+".nfo" ||
+				a.Path == strings.TrimSuffix(keepOutput, filepath.Ext(keepOutput))+"-thumb.jpg" ||
+				(shared && (filepath.Dir(a.Path) == filepath.Dir(keepOutput) || filepath.Dir(a.Path) == filepath.Dir(filepath.Dir(keepOutput)))) {
 				continue
 			}
 		}

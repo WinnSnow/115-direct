@@ -1211,12 +1211,12 @@ onBeforeUnmount(() => {
               :key="job.id"
               type="button"
               class="warn-item"
-              @click="navigateTo('ingest', 'transfers')"
+              @click="navigateTo('ingest', 'transfers', { job: job.id })"
             >
               <AlertTriangle :size="14" />
-              <div>
+              <div style="min-width: 0; flex: 1">
                 <strong>{{ job.title || job.id }}</strong>
-                <small>待确认 TMDB 匹配候选</small>
+                <small style="overflow-wrap: anywhere">{{ job.error || '待确认 TMDB 匹配候选' }}</small>
               </div>
               <span>处理 →</span>
             </button>

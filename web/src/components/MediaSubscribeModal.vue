@@ -70,10 +70,18 @@ const form = reactive({
   seed_mode: 'download_all' as 'download_all' | 'skip_existing' | 'download_latest',
   query: '',
   interval_minutes: 60,
-  allow_upgrade: false,
+  wash_mode: 'none' as 'none' | 'unwatched' | 'always',
   include_text: '',
   exclude_text: '',
 })
+
+const washChoices: Array<{ value: 'none' | 'unwatched' | 'always'; label: string; hint: string }> = [
+  { value: 'none', label: '不洗版（默认）', hint: '已有资源不覆盖，遵循全局版本策略（电影多版本共存 / 剧集同集跳过）' },
+  { value: 'unwatched', label: '未看高画质洗版', hint: '仅当 Jellyfin 未观看且出现严格更高画质时自动替换旧版' },
+  { value: 'always', label: '始终高画质洗版', hint: '无论是否观看，出现严格更高画质即自动替换旧版（同画质不重复覆盖）' },
+]
+
+const currentWashHint = computed(() => washChoices.find(c => c.value === form.wash_mode)?.hint || '')
 
 const resolutionChoices = [
   { label: '画质不限', value: 0 },
@@ -166,15 +174,21 @@ function pickSmartSeedMode() {
   }
 }
 
+let loadSeq = 0
+
 watch(
   () => props.target,
   async item => {
+    const seq = ++loadSeq
     detail.value = null
     loadErr.value = ''
     previewResult.value = null
     showAdvanced.value = false
     brokenPoster.value = false
-    if (!item) return
+    if (!item) {
+      loading.value = false
+      return
+    }
 
     form.min_resolution = readSavedRes()
     form.delivery_target = readSavedTarget()
@@ -182,8 +196,9 @@ watch(
     form.season = 0
     form.include_text = ''
     form.exclude_text = ''
-    form.allow_upgrade = false
+    form.wash_mode = 'none'
     form.interval_minutes = 60
+    form.seed_mode = item.kind === 'movie' && item.library_in_lib ? 'skip_existing' : 'download_all'
 
     loading.value = true
     try {
@@ -194,6 +209,7 @@ watch(
         title: item.title,
         year: item.year,
       })
+      if (seq !== loadSeq) return
       detail.value = res
       form.query = res.suggested_query || res.title || item.title
       if (res.kind === 'tv') {
@@ -210,9 +226,12 @@ watch(
       }
       pickSmartSeedMode()
     } catch (err) {
+      if (seq !== loadSeq) return
       loadErr.value = err instanceof Error ? err.message : '加载作品详情失败'
     } finally {
-      loading.value = false
+      if (seq === loadSeq) {
+        loading.value = false
+      }
     }
   },
   { immediate: true },
@@ -249,7 +268,8 @@ async function runQuickPreview() {
       tmdb_id: d?.tmdb_resolved ? d.tmdb_id : undefined,
       season: d?.kind === 'tv' ? form.season : 0,
       skip_in_library: true,
-      allow_upgrade: form.allow_upgrade,
+      allow_upgrade: form.wash_mode !== 'none',
+      skip_watched_upgrade: form.wash_mode !== 'always',
     })
   } catch (err) {
     reportError(err, '试搜可用资源失败')
@@ -299,7 +319,8 @@ async function submitSubscribe() {
       tmdb_title: d?.title || item.title,
       season: displayKind.value === 'tv' ? form.season : 0,
       skip_in_library: true,
-      allow_upgrade: form.allow_upgrade,
+      allow_upgrade: form.wash_mode !== 'none',
+      skip_watched_upgrade: form.wash_mode !== 'always',
       auto_organize: true,
       delivery_target: props.cmsEnabled ? form.delivery_target : '115',
       interval_minutes: form.interval_minutes,
@@ -389,8 +410,13 @@ function openManualSearch() {
                   <ExternalLink :size="10" />
                 </a>
                 <span v-if="tmdbStatusLabel" class="msm-pill status">{{ tmdbStatusLabel }}</span>
-                <span v-if="detail?.library_in_lib" class="msm-pill lib">
-                  {{ detail.kind === 'movie' ? '本地库已有' : `本地库已有 ${detail.library_total_episodes} 集` }}
+                <span v-else-if="target.episodes_info" class="msm-pill status">{{ target.episodes_info }}</span>
+                <span v-if="detail?.library_in_lib || target.library_in_lib" class="msm-pill lib">
+                  {{
+                    displayKind === 'movie'
+                      ? '本地库已有'
+                      : `本地库已有 ${detail?.library_total_episodes ?? target.library_episodes ?? 0} 集`
+                  }}
                 </span>
               </div>
 
@@ -402,27 +428,25 @@ function openManualSearch() {
           </div>
         </div>
 
-        <!-- Body -->
+        <!-- Body (progressive render: options are immediately interactive while TMDB/Douban seasons sync) -->
         <div class="msm-body">
-          <div v-if="loading" class="msm-loading">
-            <RefreshCw :size="16" class="spin" />
-            <span>正在从 TMDB / 豆瓣获取剧集详情与本地媒体库状态…</span>
+          <div v-if="loading" class="msm-sync-strip">
+            <RefreshCw :size="13" class="spin" />
+            <span>正在同步 TMDB 分季与本地库状态…（下方偏好可直接先选）</span>
+          </div>
+          <div v-else-if="loadErr" class="msm-warn-banner">
+            {{ loadErr }}（仍可按片名直接创建订阅）
+          </div>
+          <div v-else-if="detail && !detail.tmdb_resolved" class="msm-warn-banner">
+            暂未自动匹配到 TMDB 条目（可能是超新待播剧），将按片名「{{ form.query }}」直接开启全网追更，后续可随时绑定 TMDB。
           </div>
 
-          <template v-else>
-            <div v-if="loadErr" class="msm-warn-banner">
-              {{ loadErr }}（仍可按片名直接创建订阅）
-            </div>
-            <div v-else-if="detail && !detail.tmdb_resolved" class="msm-warn-banner">
-              暂未自动匹配到 TMDB 条目（可能是超新待播剧），将按片名「{{ form.query }}」直接开启全网追更，后续可随时绑定 TMDB。
-            </div>
+          <p v-if="detail?.overview || target.overview" class="msm-overview">
+            {{ detail?.overview || target.overview }}
+          </p>
 
-            <p v-if="detail?.overview || target.overview" class="msm-overview">
-              {{ detail?.overview || target.overview }}
-            </p>
-
-            <!-- Season Picker (TV shows) -->
-            <div v-if="displayKind === 'tv' && (detail?.seasons?.length || 0) > 0" class="msm-section">
+          <!-- Season Picker (TV shows) -->
+          <div v-if="displayKind === 'tv' && (detail?.seasons?.length || 0) > 0" class="msm-section">
               <div class="msm-sec-label">选择订阅季</div>
               <div class="msm-season-grid">
                 <button
@@ -496,6 +520,24 @@ function openManualSearch() {
               </div>
             </div>
 
+            <!-- Per-Subscription Wash / Upgrade Policy (Movies & TV, default: no overwrite) -->
+            <div class="msm-section">
+              <div class="msm-sec-label">洗版策略（默认不覆盖）</div>
+              <div class="pill-group">
+                <button
+                  v-for="opt in washChoices"
+                  :key="opt.value"
+                  type="button"
+                  class="filter-pill"
+                  :class="{ active: form.wash_mode === opt.value }"
+                  @click="form.wash_mode = opt.value"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+              <div class="muted-hint" style="font-size: 12px; margin-top: 6px">{{ currentWashHint }}</div>
+            </div>
+
             <!-- Initial Catch-up Strategy -->
             <div class="msm-section">
               <div class="msm-sec-label">首次搜源策略（保存后立即在后台自动搜索并补齐）</div>
@@ -546,7 +588,7 @@ function openManualSearch() {
             <!-- Collapsible Advanced Options -->
             <div class="msm-adv-wrap">
               <button type="button" class="msm-adv-toggle" @click="showAdvanced = !showAdvanced">
-                <span>高级规则（搜索词 / 巡检周期 / 包含排除词 / 洗版）</span>
+                <span>高级规则（搜索词 / 巡检周期 / 包含排除词）</span>
                 <ChevronUp v-if="showAdvanced" :size="14" />
                 <ChevronDown v-else :size="14" />
               </button>
@@ -569,13 +611,8 @@ function openManualSearch() {
                   <span class="field-label">排除关键词（逗号分隔，可选）</span>
                   <input v-model="form.exclude_text" class="input" placeholder="例如：抢先, 枪版, 预告" />
                 </label>
-                <label class="check-inline" style="grid-column: 1 / -1">
-                  <input v-model="form.allow_upgrade" type="checkbox" />
-                  允许更高画质洗版升级（开启后，入库后若出现更高分辨率将自动替换）
-                </label>
               </div>
             </div>
-          </template>
         </div>
 
         <!-- Footer -->
@@ -584,7 +621,7 @@ function openManualSearch() {
             <button
               type="button"
               class="btn btn-sm"
-              :disabled="loading || previewBusy"
+              :disabled="previewBusy"
               title="可选：订阅前先快速看一眼当前网上有多少可抓资源"
               @click="runQuickPreview"
             >
@@ -592,7 +629,7 @@ function openManualSearch() {
               <Search v-else :size="13" />
               {{ previewBusy ? '试搜中…' : '试搜可用资源' }}
             </button>
-            <button type="button" class="btn btn-ghost btn-sm" :disabled="loading" @click="openManualSearch">
+            <button type="button" class="btn btn-ghost btn-sm" @click="openManualSearch">
               去资源直搜
             </button>
           </div>
@@ -613,9 +650,9 @@ function openManualSearch() {
               :disabled="!canWrite || loading || submitting"
               @click="submitSubscribe"
             >
-              <RefreshCw v-if="submitting" :size="14" class="spin" />
+              <RefreshCw v-if="submitting || loading" :size="14" class="spin" />
               <Plus v-else :size="14" />
-              {{ submitting ? '提交中…' : '确认订阅并后台搜源' }}
+              {{ submitting ? '提交中…' : loading ? '同步详情中…' : '确认订阅并后台搜源' }}
             </button>
           </div>
         </div>
@@ -794,14 +831,16 @@ function openManualSearch() {
   gap: 14px;
 }
 
-.msm-loading {
+.msm-sync-strip {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 36px 0;
-  font-size: 13px;
-  color: var(--text-secondary);
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: var(--radius-sm);
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(59, 130, 246, 0.24);
+  font-size: 12px;
+  color: var(--accent);
 }
 
 .msm-warn-banner {

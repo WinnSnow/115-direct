@@ -108,6 +108,7 @@ func main() {
 	jellyClient.HTTP.Transport = netproxy.New(st, "jellyfin")
 	jobs := organize.NewService(st, pan, tmdbClient, secret, organize.DirectoryConfig{STRMPath: cfg.STRMPath(), PendingPath: cfg.PendingDir, GatewayURL: cfg.PublicURL})
 	jobs.Refresh = jellyClient.Refresh
+	jobs.Watched = jellyClient.WatchedByTMDB
 	wecomLoader := func(ctx context.Context) (wecom.Config, error) {
 		var value wecom.Config
 		err := st.GetSetting(ctx, "wecom", &value)
@@ -138,6 +139,7 @@ func main() {
 	rssService := rsssub.NewService(st, pan, jobs, &http.Client{Transport: netproxy.New(st, "tmdb"), Timeout: 15 * time.Second})
 	rssService.TMDB = tmdbClient
 	rssService.Alert = wecomHandler.NotifyAlert
+	rssService.Watched = jellyClient.WatchedByTMDB
 	cmsConfig := jellyfin.DefaultCMSConfig()
 	if err := st.GetSetting(context.Background(), "cms", &cmsConfig); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		panic(err)

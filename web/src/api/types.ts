@@ -832,11 +832,14 @@ export interface RSSParsedRelease {
   raw_episode_end?: number
   raw_episode_label?: string
   season?: number
+  season_end?: number
   episode?: number
   episode_end?: number
   mapped?: boolean
   has_episode: boolean
   is_batch: boolean
+  is_season_pack?: boolean
+  is_non_video?: boolean
   episode_label?: string
   quality: MediaQuality
   quality_label?: string
@@ -899,6 +902,8 @@ export interface RSSShareCheckStatus {
   alive: boolean
   reason?: string
   title?: string
+  detected_resolution?: number
+  children_probed?: boolean
   checked_at: string
 }
 
@@ -1055,6 +1060,7 @@ export interface RSSSubscription {
   episode_offset?: number
   skip_in_library: boolean
   allow_upgrade: boolean
+  skip_watched_upgrade?: boolean
   auto_organize: boolean
   target_cid?: string
   delivery_target?: '115' | 'cms'
@@ -1232,4 +1238,59 @@ export interface DiscoverMediaDetail {
   suggested_query: string
   suggested_season?: number
   tmdb_resolved: boolean
+}
+
+export interface JobContextStageItem {
+  id?: string
+  name: string
+  directory: boolean
+  size?: number
+}
+
+export interface JobContextFile {
+  remote_id?: string
+  name: string
+  size?: number
+  remote_path?: string
+  source_path?: string
+  output_path?: string
+  season?: number
+  episode?: number
+  published: boolean
+}
+
+export interface JobContextRSS {
+  subscription_id?: string
+  subscription_name?: string
+  item_id?: string
+  item_title?: string
+  season?: number
+  episode?: number
+}
+
+export interface JobContextDiagnosis {
+  category: 'possible_mismatch' | 'missing_episode' | 'pending_conflict' | 'match_ambiguous' | 'error'
+  summary: string
+  suggested_query?: string
+  suggested_kind?: string
+  can_delete_library_files: boolean
+  unorganized_file_count: number
+}
+
+export interface JobContext {
+  job: TransferJob
+  stage_items: JobContextStageItem[]
+  files: JobContextFile[]
+  placement_path?: string
+  rss?: JobContextRSS
+  diagnosis: JobContextDiagnosis
+}
+
+export interface DismissJobResult {
+  job?: TransferJob
+  deleted_cloud_files: number
+  deleted_local_strms: number
+  deleted_empty_dirs: number
+  deleted_inbox_folder: boolean
+  updated_rss_item: boolean
 }

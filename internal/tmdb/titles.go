@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -54,7 +55,9 @@ func (c *Client) preferChineseTitle(ctx context.Context, kind string, id int64, 
 			Titles  []alternativeTitle `json:"titles"`
 		} `json:"alternative_titles"`
 	}
-	err := c.get(ctx, path, params, &response)
+	tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	err := c.get(tCtx, path, params, &response)
 	if err != nil || response.ID != id {
 		if c.Cache != nil {
 			if err == nil {

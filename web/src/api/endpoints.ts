@@ -15,10 +15,12 @@ import type {
   DeletePreviewResponse,
   DeletionReview,
   DirectorySettings,
+  DismissJobResult,
   ExecutionStep,
   FilePreviewResponse,
   IngestWebhookSettings,
   JellyfinSettings,
+  JobContext,
   JobPreviewResponse,
   LibraryHealthReport,
   LocalFileEntry,
@@ -124,10 +126,21 @@ export const ingestApi = {
   createJob: (payload: { url: string; code?: string; tmdb_kind?: string; tmdb_id?: number }) =>
     apiRequest<TransferJob>('/api/v1/transfers', { method: 'POST', body: JSON.stringify(payload) }),
   jobPreview: (id: string) => apiRequest<JobPreviewResponse>(`/api/v1/organize/jobs/${encodeURIComponent(id)}/preview`),
-  confirmJob: (id: string, kind: string, tmdbID: number) =>
+  jobContext: (id: string) => apiRequest<JobContext>(`/api/v1/organize/jobs/${encodeURIComponent(id)}/context`),
+  confirmJob: (
+    id: string,
+    kind: string,
+    tmdbID: number,
+    opts?: { season?: number; episode?: number; episode_end?: number; allow_special?: boolean; allow_multi?: boolean },
+  ) =>
     apiRequest<{ ok: boolean; job?: TransferJob }>(`/api/v1/organize/jobs/${encodeURIComponent(id)}/confirm`, {
       method: 'POST',
-      body: JSON.stringify({ kind, id: tmdbID }),
+      body: JSON.stringify({ kind, id: tmdbID, ...(opts || {}) }),
+    }),
+  dismissJob: (id: string, opts?: { delete_library_files?: boolean; delete_inbox?: boolean; reason?: string }) =>
+    apiRequest<{ ok: boolean; result?: DismissJobResult }>(`/api/v1/organize/jobs/${encodeURIComponent(id)}/dismiss`, {
+      method: 'POST',
+      body: JSON.stringify(opts || {}),
     }),
   retryJob: (id: string) => apiRequest<{ ok: boolean }>(`/api/v1/organize/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST', body: '{}' }),
   organizeReceived: (full: boolean) =>
@@ -452,22 +465,71 @@ export const backupApi = {
     }),
 }
 
+type DiscoverDetailParams = { kind?: string; id?: number; douban_id?: string; title?: string; year?: number }
+const DISCOVER_DETAIL_TTL_MS = 3 * 60 * 1000
+const discoverDetailCache = new Map<string, { data: DiscoverMediaDetail; ts: number }>()
+const discoverDetailInFlight = new Map<string, Promise<DiscoverMediaDetail>>()
+
+function discoverDetailCacheKey(params: DiscoverDetailParams): string {
+  return `${params.kind || ''}|${params.id || 0}|${params.douban_id || ''}|${params.title || ''}|${params.year || 0}`
+}
+
+function clearDiscoverDetailCache() {
+  discoverDetailCache.clear()
+}
+
+function fetchDiscoverDetailCached(params: DiscoverDetailParams, force = false): Promise<DiscoverMediaDetail> {
+  const key = discoverDetailCacheKey(params)
+  if (!force) {
+    const cached = discoverDetailCache.get(key)
+    if (cached && Date.now() - cached.ts < DISCOVER_DETAIL_TTL_MS) {
+      return Promise.resolve(cached.data)
+    }
+    const pending = discoverDetailInFlight.get(key)
+    if (pending) return pending
+  }
+  const url = `/api/v1/rss/discover/detail${qs({
+    kind: params.kind,
+    id: params.id || undefined,
+    douban_id: params.douban_id || undefined,
+    title: params.title || undefined,
+    year: params.year || undefined,
+  })}`
+  const req = apiRequest<DiscoverMediaDetail>(url)
+    .then(data => {
+      if (discoverDetailCache.size >= 80) {
+        const firstKey = discoverDetailCache.keys().next().value
+        if (firstKey !== undefined) discoverDetailCache.delete(firstKey)
+      }
+      discoverDetailCache.set(key, { data, ts: Date.now() })
+      return data
+    })
+    .finally(() => {
+      discoverDetailInFlight.delete(key)
+    })
+  discoverDetailInFlight.set(key, req)
+  return req
+}
+
 export const rssApi = {
   sources: () => apiRequest<{ sources: RSSSourceMeta[]; external?: RSSExternalSourcesConfig }>('/api/v1/rss/sources'),
   discover: (params: { source?: string; q?: string; kind?: string; page?: number }) =>
     apiRequest<DiscoverMediaResponse>(
       `/api/v1/rss/discover${qs({ source: params.source, q: params.q, kind: params.kind, page: params.page })}`,
     ),
-  discoverDetail: (params: { kind?: string; id?: number; douban_id?: string; title?: string; year?: number }) =>
-    apiRequest<DiscoverMediaDetail>(
-      `/api/v1/rss/discover/detail${qs({
-        kind: params.kind,
-        id: params.id || undefined,
-        douban_id: params.douban_id || undefined,
-        title: params.title || undefined,
-        year: params.year || undefined,
-      })}`,
-    ),
+  discoverDetail: (params: DiscoverDetailParams, opts?: { force?: boolean }) =>
+    fetchDiscoverDetailCached(params, Boolean(opts?.force)),
+  prefetchDiscoverDetail: (params: DiscoverDetailParams) => {
+    const key = discoverDetailCacheKey(params)
+    const cached = discoverDetailCache.get(key)
+    if ((cached && Date.now() - cached.ts < DISCOVER_DETAIL_TTL_MS) || discoverDetailInFlight.has(key)) {
+      return
+    }
+    void fetchDiscoverDetailCached(params, false).catch(() => {
+      // ignore silent hover prefetch errors
+    })
+  },
+  clearDiscoverDetailCache,
   getConfig: () => apiRequest<RSSExternalSourcesConfig>('/api/v1/rss/config'),
   saveConfig: (payload: RSSExternalSourcesConfig) =>
     apiRequest<RSSExternalSourcesConfig>('/api/v1/rss/config', {
@@ -515,6 +577,7 @@ export const rssApi = {
     episode_offset?: number
     skip_in_library?: boolean
     allow_upgrade?: boolean
+    skip_watched_upgrade?: boolean
     auto_match_tmdb?: boolean
     subscription_id?: string
   }) =>
@@ -573,6 +636,7 @@ export const rssApi = {
     episode_offset?: number
     skip_in_library?: boolean
     allow_upgrade?: boolean
+    skip_watched_upgrade?: boolean
     auto_organize?: boolean
     target_cid?: string
     delivery_target?: '115' | 'cms'
@@ -586,6 +650,9 @@ export const rssApi = {
     apiRequest<{ item: RSSSubscription; summary?: RSSCheckSummary }>('/api/v1/rss/subscriptions', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }).then(res => {
+      clearDiscoverDetailCache()
+      return res
     }),
   updateSubscription: (
     id: string,
@@ -600,11 +667,17 @@ export const rssApi = {
     apiRequest<{ item: RSSSubscription }>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
+    }).then(res => {
+      clearDiscoverDetailCache()
+      return res
     }),
   deleteSubscription: (id: string) =>
     apiRequest<{ ok: boolean }>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       body: '{}',
+    }).then(res => {
+      clearDiscoverDetailCache()
+      return res
     }),
   checkSubscription: (id: string) =>
     apiRequest<RSSCheckSummary>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}/check`, {

@@ -26,7 +26,7 @@ const activeTab = computed<PoliciesTab>(() => {
 
 const options = reactive<OrganizationOptions>({
   mode: 'copy',
-  movie_version_policy: 'quality',
+  movie_version_policy: 'coexist',
   tv_version_policy: 'keep',
   delete_policy: 'output',
   retire_policy: 'output',
@@ -336,15 +336,15 @@ onMounted(() => void loadAll())
           <div class="card-header">
             <div>
               <h2 class="card-title">版本冲突与删除联动</h2>
-              <p class="card-desc">分别控制电影/剧集重复入库策略以及明确删除/版本淘汰范围</p>
+              <p class="card-desc">默认全局策略（电影默认多版本共存、剧集默认同集跳过）；单条追更订阅可在订阅时独立开启洗版策略</p>
             </div>
           </div>
           <div class="form-grid">
             <label class="field">
               <span class="field-label">电影版本策略</span>
               <select v-model="options.movie_version_policy" class="select" aria-label="电影版本策略" :disabled="!isAdmin">
-                <option value="quality">清晰度优先</option>
                 <option value="coexist">多版本共存</option>
+                <option value="quality">清晰度优先</option>
                 <option value="keep">存在则跳过</option>
                 <option value="overwrite">覆盖旧版</option>
                 <option value="newest">首次入库时间优先</option>

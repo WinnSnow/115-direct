@@ -513,3 +513,171 @@ func TestTVFirstTransferAndFollowUpsAlwaysUnifyIntoSingleShowAndSeasonFolders(t 
 		t.Fatalf("unexpected structure at 交锋 root: %+v", pan.children[jfCID])
 	}
 }
+
+func TestPerSubscriptionUpgradeAndWatchedProtection(t *testing.T) {
+	ctx := context.Background()
+	st := reconcileStore(t)
+
+	// Default options: Movie=coexist, TV=keep
+	opts := DefaultOptions()
+	if opts.MovieVersionPolicy != "coexist" || opts.TVVersionPolicy != "keep" {
+		t.Fatalf("expected defaults movie=coexist tv=keep, got %+v", opts)
+	}
+	if err := st.PutSetting(ctx, "organization", opts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed existing TV episodes: S04E06 (0P mtcang, unwatched), S04E07 (1080P, WATCHED), S04E08 (2160P, unwatched)
+	oldTime := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for _, seed := range []struct {
+		id   string
+		ep   int
+		name string
+	}{
+		{"old-e06", 6, "mtcang.mp4"},
+		{"old-e07", 7, "Tulsa.King.S04E07.1080p.mkv"},
+		{"old-e08", 8, "Tulsa.King.S04E08.2160p.WEB-DL.H.265.mkv"},
+	} {
+		_ = st.PutMedia(ctx, store.MediaEntry{ID: "m-" + seed.id, RemoteID: seed.id, Name: seed.name, SHA1: "SHA-" + seed.id})
+		_ = st.PutLink(ctx, store.MediaLink{
+			RemoteID: seed.id, OutputPath: "/strm/tv/S04E0" + string(rune('0'+seed.ep)) + ".strm",
+			Kind: "tv", TMDBID: 153312, Season: 4, Episode: seed.ep, EpisodeEnd: seed.ep,
+			VersionGroup: "tv:153312:4:" + string(rune('0'+seed.ep)) + "-" + string(rune('0'+seed.ep)) + ":",
+			Quality:      ParseQuality(seed.name), IngestedAt: oldTime,
+		})
+	}
+	// Seed existing Movie: 1080p
+	_ = st.PutMedia(ctx, store.MediaEntry{ID: "m-mov", RemoteID: "old-mov", Name: "Dune.2021.1080p.mkv", SHA1: "SHA-MOV"})
+	_ = st.PutLink(ctx, store.MediaLink{
+		RemoteID: "old-mov", OutputPath: "/strm/movie/Dune.strm",
+		Kind: "movie", TMDBID: 438631, VersionGroup: "movie:438631:0:0-0:",
+		Quality: ParseQuality("Dune.2021.1080p.mkv"), IngestedAt: oldTime,
+	})
+
+	s := NewService(st, nil, nil, nil, DirectoryConfig{})
+	s.Watched = func(_ context.Context, kind string, tmdbID int64) store.WatchedState {
+		if kind == "tv" && tmdbID == 153312 {
+			return store.WatchedState{
+				Configured: true, Reachable: true,
+				Episodes: map[int]map[int]bool{4: {7: true}}, // E07 watched, E06 & E08 unwatched
+			}
+		}
+		if kind == "movie" && tmdbID == 438631 {
+			return store.WatchedState{Configured: true, Reachable: true, MoviePlayed: true}
+		}
+		return store.WatchedState{Configured: true, Reachable: true}
+	}
+
+	tvDetails := &tmdb.Details{Kind: "tv", ID: 153312, Title: "塔尔萨之王"}
+	tvIncoming := []sourceFile{
+		{Entry: pan115.Entry{ID: "new-e06", Name: "Tulsa.King.S04E06.2160p.Atmos.H.265.mkv", SHA1: "SHA-NEW-6"}},
+		{Entry: pan115.Entry{ID: "new-e07", Name: "Tulsa.King.S04E07.2160p.Atmos.H.265.mkv", SHA1: "SHA-NEW-7"}},
+		{Entry: pan115.Entry{ID: "new-e08", Name: "Tulsa.King.S04E08.2160p.WEB-DL.H.265.mkv", SHA1: "SHA-NEW-8"}},
+	}
+
+	// 1. Default (AllowUpgrade=false): TV policy is "keep" -> ALL 3 skipped!
+	sel0, skip0, err := s.filterReceivedForPlacementWithUpgrade(ctx, tvDetails, tvIncoming, jobUpgradeHint{})
+	if err != nil || len(sel0) != 0 || len(skip0) != 3 {
+		t.Fatalf("expected default keep to skip all 3, got sel=%d skip=%d err=%v", len(sel0), len(skip0), err)
+	}
+
+	// 2. Per-subscription AllowUpgrade=true, SkipWatchedUpgrade=true:
+	//    - E06 (0P -> 2160P Atmos, unwatched) -> SELECTED!
+	//    - E07 (1080P -> 2160P Atmos, WATCHED) -> SKIPPED!
+	//    - E08 (2160P -> equal 2160P, unwatched) -> SKIPPED (strictly higher only)!
+	sel1, skip1, err := s.filterReceivedForPlacementWithUpgrade(ctx, tvDetails, tvIncoming, jobUpgradeHint{AllowUpgrade: true, SkipWatchedUpgrade: true})
+	if err != nil || len(sel1) != 1 || sel1[0].Entry.ID != "new-e06" || len(skip1) != 2 {
+		t.Fatalf("expected ONLY unwatched strictly-higher E06 selected, got sel=%+v skip=%+v err=%v", sel1, skip1, err)
+	}
+
+	// 3. Per-subscription AllowUpgrade=true, SkipWatchedUpgrade=false:
+	//    - E06 & E07 selected; equal-quality E08 STILL skipped!
+	sel2, skip2, err := s.filterReceivedForPlacementWithUpgrade(ctx, tvDetails, tvIncoming, jobUpgradeHint{AllowUpgrade: true, SkipWatchedUpgrade: false})
+	if err != nil || len(sel2) != 2 || len(skip2) != 1 || skip2[0].Entry.ID != "new-e08" {
+		t.Fatalf("expected E06 & E07 selected and equal E08 skipped, got sel=%+v skip=%+v err=%v", sel2, skip2, err)
+	}
+
+	// 4. Movie: watched movie with SkipWatchedUpgrade=true -> SKIPPED; with SkipWatchedUpgrade=false -> SELECTED!
+	movDetails := &tmdb.Details{Kind: "movie", ID: 438631, Title: "Dune"}
+	movIncoming := []sourceFile{{Entry: pan115.Entry{ID: "new-mov", Name: "Dune.2021.2160p.HDR.mkv", SHA1: "SHA-NEW-MOV"}}}
+	msel1, _, _ := s.filterReceivedForPlacementWithUpgrade(ctx, movDetails, movIncoming, jobUpgradeHint{AllowUpgrade: true, SkipWatchedUpgrade: true})
+	if len(msel1) != 0 {
+		t.Fatalf("expected watched movie upgrade skipped, got %+v", msel1)
+	}
+	msel2, _, _ := s.filterReceivedForPlacementWithUpgrade(ctx, movDetails, movIncoming, jobUpgradeHint{AllowUpgrade: true, SkipWatchedUpgrade: false})
+	if len(msel2) != 1 {
+		t.Fatalf("expected unwatched-ignore movie upgrade selected, got %+v", msel2)
+	}
+}
+
+func TestMovieVersionsUnifyIntoSingleMovieDirWithNamedVersionSubfolders(t *testing.T) {
+	ctx := context.Background()
+	st := reconcileStore(t)
+	pan := &copyingPan{reconcilePan: &reconcilePan{children: map[string][]pan115.Entry{
+		"inbox": {
+			{ID: "stage-web", Name: "[怒之杀 2026][外挂中字].Mutiny.2026.2160p.AMZN.WEB-DL [接收中-m1]", Directory: true},
+			{ID: "stage-remux", Name: "Mutiny.2026.UHD.BluRay.REMUX.HDR.HEVC.TrueHD.7.1.Atmos原盘中字老K [接收中-m2]", Directory: true},
+		},
+		"stage-web": {
+			{ID: "m1-vid", Name: "Mutiny.2026.2160p.AMZN.WEB-DL.DDP5.1.H.265-TRB.mkv", Size: 1800, SHA1: "SHA-WEB"},
+			{ID: "m1-sub1", Name: "Mutiny.2026.2160p.AMZN.WEB-DL.DDP5.1.H.265-TRB.srt", Size: 10, SHA1: "SHA-S1"},
+			{ID: "m1-sub2", Name: "Mutiny.2026.2160p.AMZN.WEB-DL.DDP5.1.H.265-TRB TWENG.srt", Size: 11, SHA1: "SHA-S2"},
+		},
+		"stage-remux": {
+			{ID: "m2-vid", Name: "Mutiny.2026.UHD.BluRay.REMUX.HDR.HEVC.TrueHD.7.1.Atmos-老K.mkv", Size: 5000, SHA1: "SHA-REMUX"},
+		},
+	}}}
+
+	s := NewService(st, pan, nil, nil, DirectoryConfig{InboxCID: "inbox", LibraryCID: "library"})
+	cfg := DirectoryConfig{InboxCID: "inbox", LibraryCID: "library"}
+	det := &tmdb.Details{Kind: "movie", ID: 1288445, Title: "怒之杀", Year: 2026, OriginalLanguage: "en"}
+
+	// Transfer 1: WEB-DL + 2 subtitles
+	p1, err := s.placeReceived(ctx, cfg, &store.TransferJob{ID: "m1", Source: "wecom", StageCID: "stage-web"}, det)
+	if err != nil {
+		t.Fatalf("WEB-DL placement failed: %v", err)
+	}
+	if len(p1) != 3 {
+		t.Fatalf("expected 1 video + 2 sidecar subtitles placed, got %+v", p1)
+	}
+	wantWebRel := "电影/欧美电影/怒之杀 (2026)/怒之杀 (2026) - 2160P WEB-DL H265/Mutiny.2026.2160p.AMZN.WEB-DL.DDP5.1.H.265-TRB.mkv"
+	foundWeb := false
+	for _, f := range p1 {
+		if filepath.ToSlash(f.Relative) == wantWebRel {
+			foundWeb = true
+		}
+	}
+	if !foundWeb {
+		t.Fatalf("expected WEB-DL under %q, got %+v", wantWebRel, p1)
+	}
+
+	// Transfer 2: UHD BluRay REMUX TrueHD Atmos -> MUST go under the SAME "怒之杀 (2026)" folder in its own version subfolder!
+	p2, err := s.placeReceived(ctx, cfg, &store.TransferJob{ID: "m2", Source: "wecom", StageCID: "stage-remux"}, det)
+	if err != nil {
+		t.Fatalf("REMUX placement failed: %v", err)
+	}
+	wantRemuxRel := "电影/欧美电影/怒之杀 (2026)/怒之杀 (2026) - UHD BLURAY REMUX HDR HEVC TRUEHD ATMOS/Mutiny.2026.UHD.BluRay.REMUX.HDR.HEVC.TrueHD.7.1.Atmos-老K.mkv"
+	if len(p2) != 1 || filepath.ToSlash(p2[0].Relative) != wantRemuxRel {
+		t.Fatalf("expected REMUX under %q, got %+v", wantRemuxRel, p2)
+	}
+
+	// Verify 欧美电影 has ONLY ONE movie folder "怒之杀 (2026)" containing TWO cleanly named version subfolders!
+	var movieCatCID, euCID, workCID string
+	for _, e := range pan.children["library"] {
+		if e.Name == "电影" {
+			movieCatCID = e.ID
+		}
+	}
+	for _, e := range pan.children[movieCatCID] {
+		if e.Name == "欧美电影" {
+			euCID = e.ID
+		}
+	}
+	if len(pan.children[euCID]) != 1 || pan.children[euCID][0].Name != "怒之杀 (2026)" {
+		t.Fatalf("expected single unified folder '怒之杀 (2026)' under 欧美电影, got %+v", pan.children[euCID])
+	}
+	workCID = pan.children[euCID][0].ID
+	if len(pan.children[workCID]) != 2 {
+		t.Fatalf("expected 2 version subfolders inside 怒之杀 (2026), got %+v", pan.children[workCID])
+	}
+}

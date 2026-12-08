@@ -130,10 +130,28 @@ type doubanCacheEntry struct {
 	fetchedAt time.Time
 }
 
+type doubanSubjectCacheEntry struct {
+	subject   *doubanSubject
+	fetchedAt time.Time
+}
+
+type doubanTMDBMapEntry struct {
+	kind      string
+	tmdbID    int64
+	fetchedAt time.Time
+}
+
+type discoverMetaCacheEntry struct {
+	detail    DiscoverDetailResponse
+	fetchedAt time.Time
+}
+
 var (
-	doubanCacheMu sync.RWMutex
-	doubanCache   = map[string]doubanCacheEntry{}
-	doubanHTTP    = &http.Client{Timeout: 8 * time.Second}
+	doubanCacheMu        sync.RWMutex
+	doubanCache          = map[string]doubanCacheEntry{}
+	doubanSubjectCacheMu sync.RWMutex
+	doubanSubjectCache   = map[string]doubanSubjectCacheEntry{}
+	doubanHTTP           = &http.Client{Timeout: 8 * time.Second}
 )
 
 type doubanSubject struct {
@@ -200,7 +218,7 @@ func (s *Service) DiscoverMedia(ctx context.Context, req DiscoverRequest) (*Disc
 
 	// 1. Direct Douban URL or douban:<id> paste -> fetch Douban subject + resolve TMDB!
 	if dbID := extractDoubanID(query); dbID != "" {
-		sub, err := fetchDoubanSubject(ctx, dbID)
+		sub, err := fetchDoubanSubject(ctx, dbID, kindFilter)
 		if err != nil {
 			return nil, fmt.Errorf("解析豆瓣条目失败：%w", err)
 		}
@@ -597,6 +615,89 @@ func (s *Service) enrichDiscoverItems(ctx context.Context, items []DiscoverItem)
 	}
 }
 
+func cloneDiscoverDetailMeta(src DiscoverDetailResponse) *DiscoverDetailResponse {
+	cp := src
+	if src.Genres != nil {
+		cp.Genres = append([]string(nil), src.Genres...)
+	}
+	if src.Aka != nil {
+		cp.Aka = append([]string(nil), src.Aka...)
+	}
+	if src.Seasons != nil {
+		cp.Seasons = append([]tmdb.SeasonSummary(nil), src.Seasons...)
+	}
+	if src.LastEpisode != nil {
+		ep := *src.LastEpisode
+		cp.LastEpisode = &ep
+	}
+	if src.NextEpisode != nil {
+		ep := *src.NextEpisode
+		cp.NextEpisode = &ep
+	}
+	cp.LibraryBySeason = map[int]int{}
+	cp.LibraryTotalEpisodes = 0
+	cp.LibraryInLib = false
+	cp.ExistingSubscriptions = nil
+	return &cp
+}
+
+func (s *Service) getCachedDetailMeta(key string) (*DiscoverDetailResponse, bool) {
+	if s == nil || key == "" {
+		return nil, false
+	}
+	s.detailMetaMu.RLock()
+	ent, ok := s.detailMetaCache[key]
+	s.detailMetaMu.RUnlock()
+	if !ok || time.Since(ent.fetchedAt) >= 15*time.Minute {
+		return nil, false
+	}
+	return cloneDiscoverDetailMeta(ent.detail), true
+}
+
+func (s *Service) putCachedDetailMeta(key string, detail DiscoverDetailResponse) {
+	if s == nil || key == "" {
+		return
+	}
+	clean := cloneDiscoverDetailMeta(detail)
+	s.detailMetaMu.Lock()
+	if s.detailMetaCache == nil {
+		s.detailMetaCache = map[string]discoverMetaCacheEntry{}
+	}
+	if len(s.detailMetaCache) >= 512 {
+		s.detailMetaCache = map[string]discoverMetaCacheEntry{}
+	}
+	s.detailMetaCache[key] = discoverMetaCacheEntry{detail: *clean, fetchedAt: time.Now()}
+	s.detailMetaMu.Unlock()
+}
+
+func (s *Service) getCachedDoubanTMDB(doubanID string) (string, int64, bool) {
+	if s == nil || doubanID == "" {
+		return "", 0, false
+	}
+	s.detailMetaMu.RLock()
+	ent, ok := s.doubanTMDBCache[doubanID]
+	s.detailMetaMu.RUnlock()
+	if !ok || ent.tmdbID <= 0 || time.Since(ent.fetchedAt) >= 30*time.Minute {
+		return "", 0, false
+	}
+	return ent.kind, ent.tmdbID, true
+}
+
+func (s *Service) putCachedDoubanTMDB(doubanID, kind string, tmdbID int64) {
+	if s == nil || doubanID == "" || tmdbID <= 0 || (kind != "tv" && kind != "movie") {
+		return
+	}
+	s.detailMetaMu.Lock()
+	if s.doubanTMDBCache == nil {
+		s.doubanTMDBCache = map[string]doubanTMDBMapEntry{}
+	}
+	if len(s.doubanTMDBCache) >= 512 {
+		s.doubanTMDBCache = map[string]doubanTMDBMapEntry{}
+	}
+	s.doubanTMDBCache[doubanID] = doubanTMDBMapEntry{kind: kind, tmdbID: tmdbID, fetchedAt: time.Now()}
+	s.detailMetaMu.Unlock()
+}
+
 func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailRequest) (*DiscoverDetailResponse, error) {
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	if kind != "tv" && kind != "movie" {
@@ -604,103 +705,175 @@ func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailReque
 	}
 	tmdbID := req.TMDBID
 	doubanID := strings.TrimSpace(req.DoubanID)
+	reqTitle := strings.TrimSpace(req.Title)
 
-	var dbSub *doubanSubject
-	if doubanID != "" {
-		if sub, err := fetchDoubanSubject(ctx, doubanID); err == nil && sub != nil {
-			dbSub = sub
-			if kind == "" && (sub.Type == "tv" || sub.Type == "movie") {
-				kind = sub.Type
-			}
-		}
+	cacheKey := fmt.Sprintf("%s:%d:%s:%s:%d", kind, tmdbID, doubanID, reqTitle, req.Year)
+	var out *DiscoverDetailResponse
+	if cached, ok := s.getCachedDetailMeta(cacheKey); ok {
+		out = cached
 	}
 
-	// Resolve Douban item -> authoritative TMDB ID
-	if tmdbID <= 0 && s.TMDB != nil {
-		title := strings.TrimSpace(req.Title)
-		orig := ""
-		var aka []string
-		year := req.Year
+	if out == nil {
+		var dbSub *doubanSubject
+		var tmdbDet *tmdb.Details
+		var preCand *tmdb.Candidate
+		preScore := -1.0
+
+		// Check if doubanID -> TMDB ID mapping is already cached from an earlier view.
+		if tmdbID <= 0 && doubanID != "" {
+			if cKind, cID, ok := s.getCachedDoubanTMDB(doubanID); ok {
+				kind = cKind
+				tmdbID = cID
+			}
+		}
+
+		// Stage 1: Fetch Douban subject AND TMDB search/details IN PARALLEL!
+		// Previously Douban -> TMDB Search (up to 4x serial) -> TMDB Details ran sequentially (~1.5-2.3s).
+		var wg sync.WaitGroup
+		if doubanID != "" {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if sub, err := fetchDoubanSubject(ctx, doubanID, kind); err == nil && sub != nil {
+					dbSub = sub
+				}
+			}()
+		}
+		if s.TMDB != nil {
+			if tmdbID > 0 && (kind == "tv" || kind == "movie") {
+				wg.Add(1)
+				go func(k string, id int64) {
+					defer wg.Done()
+					if det, err := s.TMDB.Details(ctx, k, id); err == nil && det != nil {
+						tmdbDet = det
+					}
+				}(kind, tmdbID)
+			} else if tmdbID <= 0 && reqTitle != "" {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					cand, score := s.searchBestTMDBForQuery(ctx, reqTitle, reqTitle, "", req.Year, kind, true)
+					preCand = cand
+					preScore = score
+					// Confident match right away (e.g. exact title + kind = 90, or exact title + exact year = 85):
+					// immediately fetch TMDB details without waiting for Douban to finish!
+					if cand != nil && score >= 85 {
+						if det, err := s.TMDB.Details(ctx, cand.Kind, cand.ID); err == nil && det != nil {
+							tmdbDet = det
+						}
+					}
+				}()
+			}
+		}
+		wg.Wait()
+
+		if dbSub != nil && kind == "" && (dbSub.Type == "tv" || dbSub.Type == "movie") {
+			kind = dbSub.Type
+		}
+		if tmdbDet != nil {
+			tmdbID = tmdbDet.ID
+			kind = tmdbDet.Kind
+		}
+
+		// Stage 2: Only if Stage 1 did not already resolve TMDB details, refine using Douban's
+		// full title / original_title / aka / year (searching remaining aliases concurrently).
+		if tmdbDet == nil && s.TMDB != nil {
+			if tmdbID <= 0 {
+				title := reqTitle
+				orig := ""
+				var aka []string
+				year := req.Year
+				if dbSub != nil {
+					if dbSub.Title != "" {
+						title = dbSub.Title
+					}
+					orig = dbSub.OriginalTitle
+					aka = dbSub.Aka
+					if y := parseIntSafe(dbSub.Year); y > 0 {
+						year = y
+					}
+				}
+				if preCand != nil && preScore >= 85 && (kind == "" || preCand.Kind == kind) {
+					tmdbID = preCand.ID
+					kind = preCand.Kind
+				} else if title != "" {
+					if cand := s.resolveDoubanToTMDBWithSeed(ctx, title, orig, aka, year, kind, reqTitle, preCand, preScore); cand != nil {
+						tmdbID = cand.ID
+						kind = cand.Kind
+					}
+				}
+			}
+			if tmdbID > 0 && (kind == "tv" || kind == "movie") {
+				if det, err := s.TMDB.Details(ctx, kind, tmdbID); err == nil && det != nil {
+					tmdbDet = det
+				}
+			}
+		}
+
+		if doubanID != "" && tmdbID > 0 && (kind == "tv" || kind == "movie") {
+			s.putCachedDoubanTMDB(doubanID, kind, tmdbID)
+		}
+
+		out = &DiscoverDetailResponse{
+			Kind:            kind,
+			TMDBID:          tmdbID,
+			DoubanID:        doubanID,
+			LibraryBySeason: map[int]int{},
+		}
+		if doubanID != "" {
+			out.DoubanURL = "https://movie.douban.com/subject/" + doubanID + "/"
+		}
 		if dbSub != nil {
-			if dbSub.Title != "" {
-				title = dbSub.Title
-			}
-			orig = dbSub.OriginalTitle
-			aka = dbSub.Aka
-			if y := parseIntSafe(dbSub.Year); y > 0 {
-				year = y
-			}
+			out.Title = dbSub.Title
+			out.OriginalTitle = dbSub.OriginalTitle
+			out.Year = parseIntSafe(dbSub.Year)
+			out.Date = dbSub.PubDate
+			out.DoubanRating = dbSub.Rating
+			out.Overview = dbSub.Intro
+			out.Aka = dbSub.Aka
+			out.Genres = dbSub.Genres
+			out.EpisodeCount = dbSub.EpisodesCount
+			out.PosterURL = doubanPosterProxyURL(dbSub.PosterRawURL)
 		}
-		if title != "" {
-			if cand := s.resolveDoubanToTMDB(ctx, title, orig, aka, year, kind); cand != nil {
-				tmdbID = cand.ID
-				kind = cand.Kind
-			}
-		}
-	}
 
-	out := &DiscoverDetailResponse{
-		Kind:            kind,
-		TMDBID:          tmdbID,
-		DoubanID:        doubanID,
-		LibraryBySeason: map[int]int{},
-	}
-	if doubanID != "" {
-		out.DoubanURL = "https://movie.douban.com/subject/" + doubanID + "/"
-	}
-	if dbSub != nil {
-		out.Title = dbSub.Title
-		out.OriginalTitle = dbSub.OriginalTitle
-		out.Year = parseIntSafe(dbSub.Year)
-		out.Date = dbSub.PubDate
-		out.DoubanRating = dbSub.Rating
-		out.Overview = dbSub.Intro
-		out.Aka = dbSub.Aka
-		out.Genres = dbSub.Genres
-		out.EpisodeCount = dbSub.EpisodesCount
-		out.PosterURL = doubanPosterProxyURL(dbSub.PosterRawURL)
-	}
-
-	// Fetch authoritative TMDB details if resolved
-	if tmdbID > 0 && (kind == "tv" || kind == "movie") && s.TMDB != nil {
-		if det, err := s.TMDB.Details(ctx, kind, tmdbID); err == nil && det != nil {
+		if tmdbDet != nil {
 			out.TMDBResolved = true
-			out.Kind = det.Kind
-			out.TMDBID = det.ID
-			out.Title = det.Title
-			if det.OriginalTitle != "" {
-				out.OriginalTitle = det.OriginalTitle
+			out.Kind = tmdbDet.Kind
+			out.TMDBID = tmdbDet.ID
+			out.Title = tmdbDet.Title
+			if tmdbDet.OriginalTitle != "" {
+				out.OriginalTitle = tmdbDet.OriginalTitle
 			}
-			if det.Year > 0 {
-				out.Year = det.Year
+			if tmdbDet.Year > 0 {
+				out.Year = tmdbDet.Year
 			}
-			if det.Date != "" {
-				out.Date = det.Date
+			if tmdbDet.Date != "" {
+				out.Date = tmdbDet.Date
 			}
-			out.Rating = det.Rating
-			out.Runtime = det.Runtime
-			if len(det.Genres) > 0 {
-				out.Genres = det.Genres
+			out.Rating = tmdbDet.Rating
+			out.Runtime = tmdbDet.Runtime
+			if len(tmdbDet.Genres) > 0 {
+				out.Genres = tmdbDet.Genres
 			}
-			if strings.TrimSpace(det.Overview) != "" {
-				out.Overview = det.Overview
+			if strings.TrimSpace(tmdbDet.Overview) != "" {
+				out.Overview = tmdbDet.Overview
 			}
-			if det.PosterPath != "" {
-				out.PosterURL = tmdbPosterProxyURL(det.PosterPath)
+			if tmdbDet.PosterPath != "" {
+				out.PosterURL = tmdbPosterProxyURL(tmdbDet.PosterPath)
 			}
-			if det.BackdropPath != "" {
-				out.BackdropURL = tmdbPosterProxyURL(det.BackdropPath)
+			if tmdbDet.BackdropPath != "" {
+				out.BackdropURL = tmdbPosterProxyURL(tmdbDet.BackdropPath)
 			}
-			out.Status = det.Status
-			out.TMDBEnded = isTMDBEnded(det)
-			out.InProduction = det.InProduction
-			out.EpisodeCount = det.EpisodeCount
-			out.LastEpisode = det.LastEpisode
-			out.NextEpisode = det.NextEpisode
+			out.Status = tmdbDet.Status
+			out.TMDBEnded = isTMDBEnded(tmdbDet)
+			out.InProduction = tmdbDet.InProduction
+			out.EpisodeCount = tmdbDet.EpisodeCount
+			out.LastEpisode = tmdbDet.LastEpisode
+			out.NextEpisode = tmdbDet.NextEpisode
 
 			// Filter out Season 0 specials from primary season picker unless only Season 0 exists
 			var regular []tmdb.SeasonSummary
-			for _, sd := range det.Seasons {
+			for _, sd := range tmdbDet.Seasons {
 				if sd.Number > 0 {
 					regular = append(regular, sd)
 				}
@@ -708,25 +881,44 @@ func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailReque
 			if len(regular) > 0 {
 				out.Seasons = regular
 			} else {
-				out.Seasons = det.Seasons
+				out.Seasons = tmdbDet.Seasons
 			}
+		}
+
+		if out.Title == "" {
+			out.Title = reqTitle
+		}
+		if out.Kind == "" {
+			out.Kind = "tv"
+		}
+		if out.Title == "" && !out.TMDBResolved {
+			return nil, fmt.Errorf("未找到对应的作品详情")
+		}
+
+		// Pick best default season: latest aired / next airing season, else last regular season
+		if out.Kind == "tv" && len(out.Seasons) > 0 {
+			if out.NextEpisode != nil && out.NextEpisode.Season > 0 {
+				out.SuggestedSeason = out.NextEpisode.Season
+			} else if out.LastEpisode != nil && out.LastEpisode.Season > 0 {
+				out.SuggestedSeason = out.LastEpisode.Season
+			} else {
+				out.SuggestedSeason = out.Seasons[len(out.Seasons)-1].Number
+			}
+			if len(out.Seasons) == 1 {
+				out.SuggestedSeason = out.Seasons[0].Number
+			}
+		}
+		out.SuggestedQuery = cleanSearchTitle(out.Title)
+
+		if out.TMDBResolved || dbSub != nil {
+			s.putCachedDetailMeta(cacheKey, *out)
 		}
 	}
 
-	if out.Title == "" {
-		out.Title = strings.TrimSpace(req.Title)
-	}
-	if out.Kind == "" {
-		out.Kind = "tv"
-	}
-	if out.Title == "" && !out.TMDBResolved {
-		return nil, fmt.Errorf("未找到对应的作品详情")
-	}
-
-	// Cross-check local library per season & existing subscriptions
+	// Always cross-check live local library (targeted SQL lookup) & existing subscriptions
 	if s.Store != nil {
-		links, _ := s.Store.ListLinks(ctx)
 		if out.TMDBID > 0 {
+			links, _ := s.Store.ListLinksByTMDB(ctx, out.Kind, out.TMDBID)
 			seenBySeason := map[int]map[int]bool{}
 			for _, l := range links {
 				if l.Deleted != "" || l.Unavailable || l.Suppressed != "" || l.TMDBID != out.TMDBID || l.Kind != out.Kind {
@@ -787,31 +979,82 @@ func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailReque
 		}
 	}
 
-	// Pick best default season: latest aired / next airing season, else last regular season
-	if out.Kind == "tv" && len(out.Seasons) > 0 {
-		if out.NextEpisode != nil && out.NextEpisode.Season > 0 {
-			out.SuggestedSeason = out.NextEpisode.Season
-		} else if out.LastEpisode != nil && out.LastEpisode.Season > 0 {
-			out.SuggestedSeason = out.LastEpisode.Season
-		} else {
-			out.SuggestedSeason = out.Seasons[len(out.Seasons)-1].Number
-		}
-		// Single-season show -> 0 (match all / S01 seamlessly) or explicit 1
-		if len(out.Seasons) == 1 {
-			out.SuggestedSeason = out.Seasons[0].Number
-		}
-	}
-	out.SuggestedQuery = cleanSearchTitle(out.Title)
 	return out, nil
 }
 
 func cleanSearchTitle(title string) string {
 	t := strings.TrimSpace(title)
-	// Strip trailing "第X季" when searching multi-season shows if needed? Keep full title if short, strip redundant whitespace.
 	return strings.Join(strings.Fields(t), " ")
 }
 
+func scoreTMDBCandidate(c tmdb.Candidate, normTarget, normOrig string, year int, preferredKind string, isPrimaryTop bool) float64 {
+	score := 0.0
+	if preferredKind != "" {
+		if c.Kind == preferredKind {
+			score += 35
+		} else {
+			score -= 10
+		}
+	}
+	nc := normalizeMediaKey(c.Title)
+	no := normalizeMediaKey(c.OriginalTitle)
+	if nc == normTarget || (normOrig != "" && (no == normOrig || nc == normOrig)) {
+		score += 55
+	} else if normTarget != "" && (strings.Contains(nc, normTarget) || strings.Contains(normTarget, nc)) {
+		score += 30
+	}
+	if year > 0 && c.Year > 0 {
+		diff := c.Year - year
+		if diff < 0 {
+			diff = -diff
+		}
+		switch {
+		case diff == 0:
+			score += 30
+		case diff == 1:
+			score += 18
+		case diff <= 2:
+			score += 8
+		default:
+			score -= 15
+		}
+	}
+	if isPrimaryTop {
+		score += 5
+	}
+	return score
+}
+
+func (s *Service) searchBestTMDBForQuery(ctx context.Context, query, targetTitle, origTitle string, year int, preferredKind string, isPrimary bool) (*tmdb.Candidate, float64) {
+	if s == nil || s.TMDB == nil || strings.TrimSpace(query) == "" {
+		return nil, -1
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	cands, err := s.TMDB.Search(tCtx, query)
+	cancel()
+	if err != nil || len(cands) == 0 {
+		return nil, -1
+	}
+	normTarget := normalizeMediaKey(targetTitle)
+	normOrig := normalizeMediaKey(origTitle)
+	var best *tmdb.Candidate
+	bestScore := -1.0
+	for i := range cands {
+		sc := scoreTMDBCandidate(cands[i], normTarget, normOrig, year, preferredKind, isPrimary && i == 0)
+		if sc > bestScore {
+			cp := cands[i]
+			best = &cp
+			bestScore = sc
+		}
+	}
+	return best, bestScore
+}
+
 func (s *Service) resolveDoubanToTMDB(ctx context.Context, title, origTitle string, aka []string, year int, preferredKind string) *tmdb.Candidate {
+	return s.resolveDoubanToTMDBWithSeed(ctx, title, origTitle, aka, year, preferredKind, "", nil, -1)
+}
+
+func (s *Service) resolveDoubanToTMDBWithSeed(ctx context.Context, title, origTitle string, aka []string, year int, preferredKind, alreadySearched string, seedCand *tmdb.Candidate, seedScore float64) *tmdb.Candidate {
 	if s == nil || s.TMDB == nil {
 		return nil
 	}
@@ -819,6 +1062,9 @@ func (s *Service) resolveDoubanToTMDB(ctx context.Context, title, origTitle stri
 	addQ := func(v string) {
 		v = strings.TrimSpace(v)
 		if v == "" {
+			return
+		}
+		if alreadySearched != "" && strings.EqualFold(v, alreadySearched) {
 			return
 		}
 		for _, ex := range queries {
@@ -829,7 +1075,6 @@ func (s *Service) resolveDoubanToTMDB(ctx context.Context, title, origTitle stri
 		queries = append(queries, v)
 	}
 	addQ(title)
-	// Also strip Chinese season suffix like "某某 第二季" for TMDB show lookup
 	if idx := strings.Index(title, " 第"); idx > 0 {
 		addQ(title[:idx])
 	}
@@ -841,64 +1086,52 @@ func (s *Service) resolveDoubanToTMDB(ctx context.Context, title, origTitle stri
 		addQ(a)
 	}
 
-	var best *tmdb.Candidate
-	bestScore := -1.0
-	normTarget := normalizeMediaKey(title)
-	normOrig := normalizeMediaKey(origTitle)
+	best := seedCand
+	bestScore := seedScore
+	if bestScore >= 85 {
+		return best
+	}
 
-	for qi, q := range queries {
-		tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		cands, err := s.TMDB.Search(tCtx, q)
-		cancel()
-		if err != nil || len(cands) == 0 {
-			continue
+	// Run the primary title query first (if not already run in Stage 1); if confident (>= 85),
+	// return immediately without spawning alias queries.
+	startIdx := 0
+	if alreadySearched == "" && len(queries) > 0 {
+		if c, sc := s.searchBestTMDBForQuery(ctx, queries[0], title, origTitle, year, preferredKind, true); sc > bestScore {
+			best = c
+			bestScore = sc
 		}
-		for i := range cands {
-			c := cands[i]
-			score := 0.0
-			if preferredKind != "" {
-				if c.Kind == preferredKind {
-					score += 35
-				} else {
-					score -= 10
-				}
-			}
-			nc := normalizeMediaKey(c.Title)
-			no := normalizeMediaKey(c.OriginalTitle)
-			if nc == normTarget || (normOrig != "" && (no == normOrig || nc == normOrig)) {
-				score += 55
-			} else if strings.Contains(nc, normTarget) || strings.Contains(normTarget, nc) {
-				score += 30
-			}
-			if year > 0 && c.Year > 0 {
-				diff := c.Year - year
-				if diff < 0 {
-					diff = -diff
-				}
-				switch {
-				case diff == 0:
-					score += 30
-				case diff == 1:
-					score += 18
-				case diff <= 2:
-					score += 8
-				default:
-					score -= 15
-				}
-			}
-			if qi == 0 && i == 0 {
-				score += 5
-			}
-			if score > bestScore {
-				cp := c
-				best = &cp
-				bestScore = score
-			}
-		}
-		if bestScore >= 95 {
-			break
+		startIdx = 1
+		if bestScore >= 85 {
+			return best
 		}
 	}
+
+	// Run remaining fallback queries (stripped season, original title, aka) IN PARALLEL!
+	rem := queries[startIdx:]
+	if len(rem) > 0 {
+		type qRes struct {
+			cand  *tmdb.Candidate
+			score float64
+		}
+		results := make([]qRes, len(rem))
+		var wg sync.WaitGroup
+		for idx, q := range rem {
+			wg.Add(1)
+			go func(slot int, query string) {
+				defer wg.Done()
+				c, sc := s.searchBestTMDBForQuery(ctx, query, title, origTitle, year, preferredKind, false)
+				results[slot] = qRes{cand: c, score: sc}
+			}(idx, q)
+		}
+		wg.Wait()
+		for _, r := range results {
+			if r.score > bestScore {
+				best = r.cand
+				bestScore = r.score
+			}
+		}
+	}
+
 	if bestScore < 40 {
 		return nil
 	}
@@ -1080,16 +1313,30 @@ func searchDoubanSuggest(ctx context.Context, query string) ([]DiscoverItem, err
 	return out, nil
 }
 
-func fetchDoubanSubject(ctx context.Context, id string) (*doubanSubject, error) {
+func fetchDoubanSubject(ctx context.Context, id string, preferredKind ...string) (*doubanSubject, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, fmt.Errorf("empty douban id")
 	}
+	doubanSubjectCacheMu.RLock()
+	if ent, ok := doubanSubjectCache[id]; ok && ent.subject != nil && time.Since(ent.fetchedAt) < 30*time.Minute {
+		cp := *ent.subject
+		doubanSubjectCacheMu.RUnlock()
+		return &cp, nil
+	}
+	doubanSubjectCacheMu.RUnlock()
+
+	order := []string{"tv", "movie"}
+	if len(preferredKind) > 0 && strings.EqualFold(strings.TrimSpace(preferredKind[0]), "movie") {
+		order = []string{"movie", "tv"}
+	}
 	var lastErr error
-	for _, endpointKind := range []string{"tv", "movie"} {
+	for _, endpointKind := range order {
 		u := fmt.Sprintf("https://m.douban.com/rexxar/api/v2/%s/%s", endpointKind, url.PathEscape(id))
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		rCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		req, err := http.NewRequestWithContext(rCtx, http.MethodGet, u, nil)
 		if err != nil {
+			cancel()
 			lastErr = err
 			continue
 		}
@@ -1098,11 +1345,13 @@ func fetchDoubanSubject(ctx context.Context, id string) (*doubanSubject, error) 
 		req.Header.Set("Accept", "application/json")
 		resp, err := doubanHTTP.Do(req)
 		if err != nil {
+			cancel()
 			lastErr = err
 			continue
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		resp.Body.Close()
+		cancel()
 		if readErr != nil || resp.StatusCode != http.StatusOK {
 			lastErr = fmt.Errorf("douban subject HTTP %d", resp.StatusCode)
 			continue
@@ -1142,7 +1391,7 @@ func fetchDoubanSubject(ctx context.Context, id string) (*doubanSubject, error) 
 		if kind != "tv" && kind != "movie" {
 			kind = endpointKind
 		}
-		return &doubanSubject{
+		sub := &doubanSubject{
 			ID:            raw.ID,
 			Title:         strings.TrimSpace(raw.Title),
 			OriginalTitle: strings.TrimSpace(raw.OriginalTitle),
@@ -1155,7 +1404,15 @@ func fetchDoubanSubject(ctx context.Context, id string) (*doubanSubject, error) 
 			Aka:           raw.Aka,
 			PubDate:       pub,
 			Genres:        raw.Genres,
-		}, nil
+		}
+		doubanSubjectCacheMu.Lock()
+		if len(doubanSubjectCache) >= 512 {
+			doubanSubjectCache = map[string]doubanSubjectCacheEntry{}
+		}
+		cp := *sub
+		doubanSubjectCache[id] = doubanSubjectCacheEntry{subject: &cp, fetchedAt: time.Now()}
+		doubanSubjectCacheMu.Unlock()
+		return sub, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("douban subject not found")

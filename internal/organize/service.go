@@ -45,6 +45,7 @@ type Service struct {
 	Secret        []byte
 	Defaults      DirectoryConfig
 	Refresh       func(context.Context) error
+	Watched       func(ctx context.Context, kind string, tmdbID int64) store.WatchedState
 	Notify        func(context.Context, string, string)
 	Alert         func(ctx context.Context, category, dedupKey, title, body string)
 	queue         chan string
@@ -111,18 +112,43 @@ func (s *Service) Submit(ctx context.Context, source, sender, shareURL, shareCod
 	return job, nil
 }
 
+type ConfirmMatchOptions struct {
+	Kind         string `json:"kind"`
+	ID           int64  `json:"id"`
+	Season       *int   `json:"season,omitempty"`
+	Episode      *int   `json:"episode,omitempty"`
+	EpisodeEnd   *int   `json:"episode_end,omitempty"`
+	AllowSpecial bool   `json:"allow_special,omitempty"`
+	AllowMulti   bool   `json:"allow_multi,omitempty"`
+}
+
 func (s *Service) Confirm(ctx context.Context, id, kind string, tmdbID int64) error {
 	_, err := s.ConfirmMatch(ctx, id, kind, tmdbID)
 	return err
 }
 
 func (s *Service) ConfirmMatch(ctx context.Context, id, kind string, tmdbID int64) (*store.TransferJob, error) {
+	return s.ConfirmMatchWithOptions(ctx, id, ConfirmMatchOptions{Kind: kind, ID: tmdbID})
+}
+
+func (s *Service) ConfirmMatchWithOptions(ctx context.Context, id string, opts ConfirmMatchOptions) (*store.TransferJob, error) {
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
+	kind, tmdbID := opts.Kind, opts.ID
 	if (kind != "movie" && kind != "tv") || tmdbID <= 0 {
 		return nil, fmt.Errorf("请输入有效的媒体类型和 TMDB ID")
 	}
-	r := CorrectionRequest{JobID: id, Kind: kind, TMDBID: tmdbID, Scope: "work"}
+	r := CorrectionRequest{
+		JobID:          id,
+		Kind:           kind,
+		TMDBID:         tmdbID,
+		Scope:          "work",
+		OverrideSeason: opts.Season,
+		Episode:        opts.Episode,
+		EpisodeEnd:     opts.EpisodeEnd,
+		AllowSpecial:   opts.AllowSpecial,
+		AllowMulti:     opts.AllowMulti,
+	}
 	ids, job, _, err := s.correctionSelection(ctx, r)
 	if err != nil {
 		return nil, err
@@ -140,6 +166,26 @@ func (s *Service) ConfirmMatch(ctx context.Context, id, kind string, tmdbID int6
 	}
 	hint := tmdb.ExtractHint(job.Title)
 	_ = s.Store.GetSetting(ctx, "recognition-hint:"+job.ID, &hint)
+	if kind == "tv" && (opts.Season != nil || opts.Episode != nil || opts.AllowMulti) {
+		jobHint := struct {
+			Season     int  `json:"season"`
+			Episode    int  `json:"episode"`
+			EpisodeEnd int  `json:"episode_end"`
+			AllowMulti bool `json:"allow_multi"`
+			Force      bool `json:"force"`
+		}{AllowMulti: opts.AllowMulti, Force: true}
+		if opts.Season != nil {
+			jobHint.Season = *opts.Season
+		}
+		if opts.Episode != nil {
+			jobHint.Episode = *opts.Episode
+			jobHint.EpisodeEnd = *opts.Episode
+		}
+		if opts.EpisodeEnd != nil && *opts.EpisodeEnd >= jobHint.Episode {
+			jobHint.EpisodeEnd = *opts.EpisodeEnd
+		}
+		_ = s.Store.PutSetting(ctx, "rss_job_hint:"+job.ID, jobHint)
+	}
 	job.TMDBKind, job.TMDBID, job.Status, job.Error = kind, tmdbID, "received", ""
 	if err := s.Store.UpdateJob(ctx, job); err != nil {
 		return nil, err
@@ -570,15 +616,21 @@ func (s *Service) process(ctx context.Context, id string) error {
 			return fail(err)
 		}
 		req := OrganizeRequest{IDs: ids, Kind: details.Kind, TMDBID: details.ID}
-		if job.Source == "rss" {
-			var hint struct {
-				Season     int  `json:"season"`
-				Episode    int  `json:"episode"`
-				EpisodeEnd int  `json:"episode_end"`
-				AllowMulti bool `json:"allow_multi"`
-				Force      bool `json:"force"`
+		var hint struct {
+			Season             int  `json:"season"`
+			Episode            int  `json:"episode"`
+			EpisodeEnd         int  `json:"episode_end"`
+			AllowMulti         bool `json:"allow_multi"`
+			Force              bool `json:"force"`
+			AllowUpgrade       bool `json:"allow_upgrade"`
+			SkipWatchedUpgrade bool `json:"skip_watched_upgrade"`
+		}
+		if s.Store.GetSetting(ctx, "rss_job_hint:"+job.ID, &hint) == nil {
+			if hint.AllowUpgrade {
+				req.AllowUpgrade = true
+				req.SkipWatchedUpgrade = hint.SkipWatchedUpgrade
 			}
-			if s.Store.GetSetting(ctx, "rss_job_hint:"+job.ID, &hint) == nil {
+			if job.Source == "rss" {
 				if hint.AllowMulti {
 					req.AllowMulti = true
 				}

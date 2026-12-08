@@ -66,7 +66,7 @@ func TestFeatureDefaultsRecordsAndCacheConfirmation(t *testing.T) {
 	}
 	w := call("GET", "/api/v1/settings/organization", "", true)
 	var o organize.Options
-	if err := json.Unmarshal(w.Body.Bytes(), &o); err != nil || o.Policy("movie") != "quality" || o.Policy("tv") != "keep" {
+	if err := json.Unmarshal(w.Body.Bytes(), &o); err != nil || o.Policy("movie") != "coexist" || o.Policy("tv") != "keep" {
 		t.Fatalf("%s %v", w.Body.String(), err)
 	}
 }

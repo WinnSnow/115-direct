@@ -28,16 +28,20 @@ type Service struct {
 	Pan     pan115.Provider
 	Jobs    *organize.Service
 	TMDB    TMDBClient
-	HTTP    *http.Client
+	HTTP       *http.Client
 	Alert      AlertFunc
+	Watched    func(ctx context.Context, kind string, tmdbID int64) store.WatchedState
 	tgCache    *telegraphCache
 	shareCache *shareCheckCache
 
-	syncMu        sync.Mutex
-	offlineSnapMu sync.RWMutex
-	offlineSnapAt time.Time
-	offlineByHash map[string]pan115.OfflineTask
-	offlineByURL  map[string]pan115.OfflineTask
+	syncMu          sync.Mutex
+	offlineSnapMu   sync.RWMutex
+	offlineSnapAt   time.Time
+	offlineByHash   map[string]pan115.OfflineTask
+	offlineByURL    map[string]pan115.OfflineTask
+	detailMetaMu    sync.RWMutex
+	detailMetaCache map[string]discoverMetaCacheEntry
+	doubanTMDBCache map[string]doubanTMDBMapEntry
 }
 
 func NewService(st *store.Store, pan pan115.Provider, jobs *organize.Service, httpClient *http.Client) *Service {
@@ -284,9 +288,10 @@ type SearchRequest struct {
 	SourceSeason    int      `json:"source_season"`
 	Season          int      `json:"season"`
 	EpisodeOffset   int      `json:"episode_offset"`
-	SkipInLibrary   bool     `json:"skip_in_library"`
-	AllowUpgrade    bool     `json:"allow_upgrade"`
-	AutoMatchTMDB   bool     `json:"auto_match_tmdb,omitempty"`
+	SkipInLibrary      bool     `json:"skip_in_library"`
+	AllowUpgrade       bool     `json:"allow_upgrade"`
+	SkipWatchedUpgrade *bool    `json:"skip_watched_upgrade,omitempty"`
+	AutoMatchTMDB      bool     `json:"auto_match_tmdb,omitempty"`
 	SubscriptionID  string   `json:"subscription_id,omitempty"`
 }
 
@@ -343,9 +348,10 @@ type CreateSubscriptionRequest struct {
 	SourceSeason    int      `json:"source_season"`
 	Season          int      `json:"season"`
 	EpisodeOffset   int      `json:"episode_offset"`
-	SkipInLibrary   *bool    `json:"skip_in_library"`
-	AllowUpgrade    bool     `json:"allow_upgrade"`
-	AutoOrganize    *bool    `json:"auto_organize"`
+	SkipInLibrary      *bool    `json:"skip_in_library"`
+	AllowUpgrade       bool     `json:"allow_upgrade"`
+	SkipWatchedUpgrade *bool    `json:"skip_watched_upgrade"`
+	AutoOrganize       *bool    `json:"auto_organize"`
 	TargetCID       string   `json:"target_cid"`
 	DeliveryTarget  string   `json:"delivery_target"` // "115" (default) | "cms"
 	IntervalMinutes int      `json:"interval_minutes"`
@@ -445,21 +451,26 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		sources = DefaultSourceIDs()
 	}
 
+	skipWatched := true
+	if req.SkipWatchedUpgrade != nil {
+		skipWatched = *req.SkipWatchedUpgrade
+	}
 	spec := FilterSpec{
-		IncludeKeywords: req.IncludeKeywords,
-		ExcludeKeywords: req.ExcludeKeywords,
-		Groups:          req.Groups,
-		MinResolution:   req.MinResolution,
-		ExcludeBatch:    req.ExcludeBatch,
-		IncludeRegex:    req.IncludeRegex,
-		ExcludeRegex:    req.ExcludeRegex,
-		TMDBKind:        strings.TrimSpace(req.TMDBKind),
-		TMDBID:          req.TMDBID,
-		SourceSeason:    req.SourceSeason,
-		Season:          req.Season,
-		EpisodeOffset:   req.EpisodeOffset,
-		SkipInLibrary:   req.SkipInLibrary,
-		AllowUpgrade:    req.AllowUpgrade,
+		IncludeKeywords:    req.IncludeKeywords,
+		ExcludeKeywords:    req.ExcludeKeywords,
+		Groups:             req.Groups,
+		MinResolution:      req.MinResolution,
+		ExcludeBatch:       req.ExcludeBatch,
+		IncludeRegex:       req.IncludeRegex,
+		ExcludeRegex:       req.ExcludeRegex,
+		TMDBKind:           strings.TrimSpace(req.TMDBKind),
+		TMDBID:             req.TMDBID,
+		SourceSeason:       req.SourceSeason,
+		Season:             req.Season,
+		EpisodeOffset:      req.EpisodeOffset,
+		SkipInLibrary:      req.SkipInLibrary,
+		AllowUpgrade:       req.AllowUpgrade,
+		SkipWatchedUpgrade: skipWatched,
 	}
 	cf, err := compileFilter(spec)
 	if err != nil {
@@ -708,6 +719,33 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			libIdx = idx
 		}
 	}
+	if libIdx != nil && spec.AllowUpgrade && spec.SkipWatchedUpgrade && s.Watched != nil {
+		ws := s.Watched(ctx, spec.TMDBKind, spec.TMDBID)
+		libIdx.Watched = &ws
+	}
+	// Populate TMDB per-season episode totals only when library already has episodes AND
+	// search results include a whole-season pack (cached in TMDB client, 0 extra HTTP for normal searches).
+	if libIdx != nil && libIdx.Kind == "tv" && len(libIdx.Episodes) > 0 && s.TMDB != nil {
+		hasSeasonPack := false
+		for _, h := range order {
+			if byHash[h].Parsed.IsSeasonPack {
+				hasSeasonPack = true
+				break
+			}
+		}
+		if hasSeasonPack {
+			tCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			if det, dErr := s.TMDB.Details(tCtx, "tv", spec.TMDBID); dErr == nil && det != nil && len(det.Seasons) > 0 {
+				libIdx.SeasonTotals = make(map[int]int, len(det.Seasons))
+				for _, sd := range det.Seasons {
+					if sd.Number > 0 && sd.EpisodeCount > 0 {
+						libIdx.SeasonTotals[sd.Number] = sd.EpisodeCount
+					}
+				}
+			}
+			cancel()
+		}
+	}
 	// Automatic TMDB air-date season/episode alignment when manual Season/Offset are unset (0).
 	var autoAlign []AutoAlignMapping
 	var tmdbSeasons []int
@@ -854,6 +892,10 @@ func (s *Service) CreateSubscription(ctx context.Context, req CreateSubscription
 	if req.SkipInLibrary != nil {
 		skipInLib = *req.SkipInLibrary
 	}
+	skipWatchedUpgrade := true
+	if req.SkipWatchedUpgrade != nil {
+		skipWatchedUpgrade = *req.SkipWatchedUpgrade
+	}
 	autoOrg := true
 	if req.AutoOrganize != nil {
 		autoOrg = *req.AutoOrganize
@@ -910,9 +952,10 @@ func (s *Service) CreateSubscription(ctx context.Context, req CreateSubscription
 		SourceSeason:    req.SourceSeason,
 		Season:          req.Season,
 		EpisodeOffset:   req.EpisodeOffset,
-		SkipInLibrary:   skipInLib,
-		AllowUpgrade:    req.AllowUpgrade,
-		AutoOrganize:    autoOrg,
+		SkipInLibrary:      skipInLib,
+		AllowUpgrade:       req.AllowUpgrade,
+		SkipWatchedUpgrade: skipWatchedUpgrade,
+		AutoOrganize:       autoOrg,
 		TargetCID:       strings.TrimSpace(req.TargetCID),
 		DeliveryTarget:  deliveryTarget,
 		IntervalMinutes: interval,
@@ -998,9 +1041,26 @@ func (s *Service) seedInitialSubscription(ctx context.Context, sub *store.RSSSub
 	})
 
 	claimedEp := map[string]bool{}
+	claimedSeasons := map[int]bool{}
 	isItemAlreadyClaimed := func(it SearchItem) bool {
+		if it.Parsed.IsSeasonPack && it.Parsed.RawSeason > 0 {
+			sStart := it.Parsed.RawSeason
+			sEnd := it.Parsed.SeasonEnd
+			if sEnd < sStart {
+				sEnd = sStart
+			}
+			for s := sStart; s <= sEnd; s++ {
+				if !claimedSeasons[s] {
+					return false
+				}
+			}
+			return true
+		}
 		if !it.Parsed.HasEpisode || it.Parsed.Season <= 0 || it.Parsed.Episode <= 0 {
 			return false
+		}
+		if claimedSeasons[it.Parsed.Season] {
+			return true
 		}
 		end := it.Parsed.EpisodeEnd
 		if end < it.Parsed.Episode {
@@ -1013,7 +1073,28 @@ func (s *Service) seedInitialSubscription(ctx context.Context, sub *store.RSSSub
 		}
 		return true
 	}
-	markItemClaimed := func(it SearchItem) {
+	markItemClaimed := func(it SearchItem, rec *store.RSSItem) {
+		if rec != nil && rec.Season > 0 && rec.Episode > 0 {
+			end := rec.EpisodeEnd
+			if end < rec.Episode || end-rec.Episode > 200 {
+				end = rec.Episode
+			}
+			for ep := rec.Episode; ep <= end; ep++ {
+				claimedEp[fmt.Sprintf("S%02dE%02d", rec.Season, ep)] = true
+			}
+			return
+		}
+		if it.Parsed.IsSeasonPack && it.Parsed.RawSeason > 0 {
+			sStart := it.Parsed.RawSeason
+			sEnd := it.Parsed.SeasonEnd
+			if sEnd < sStart {
+				sEnd = sStart
+			}
+			for s := sStart; s <= sEnd; s++ {
+				claimedSeasons[s] = true
+			}
+			return
+		}
 		if !it.Parsed.HasEpisode || it.Parsed.Season <= 0 || it.Parsed.Episode <= 0 {
 			return
 		}
@@ -1156,10 +1237,12 @@ func (s *Service) seedInitialSubscription(ctx context.Context, sub *store.RSSSub
 		case "selected":
 			if selectedSet[it.InfoHash] {
 				rec, subErr := s.submitSearchItemOffline(ctx, sub.ID, it, sub.TargetCID, sub.TMDBKind, sub.TMDBID, sub.AutoOrganize, sub.DeliveryTarget)
-				if subErr != nil {
+				if errors.Is(subErr, errShareAlreadyCovered) {
+					sum.SkippedSeen++
+				} else if subErr != nil {
 					sum.Failed++
 				} else {
-					markItemClaimed(it)
+					markItemClaimed(it, rec)
 					sum.Submitted++
 					sum.Items = append(sum.Items, *rec)
 				}
@@ -1167,13 +1250,15 @@ func (s *Service) seedInitialSubscription(ctx context.Context, sub *store.RSSSub
 				toSkip = append(toSkip, it)
 			}
 		case "download_latest":
-			if it.Actionable && sum.Submitted < latestCount && !isItemAlreadyClaimed(it) {
+			if it.Actionable && !it.Parsed.IsSeasonPack && sum.Submitted < latestCount && !isItemAlreadyClaimed(it) {
 				rec, subErr := s.submitSearchItemOffline(ctx, sub.ID, it, sub.TargetCID, sub.TMDBKind, sub.TMDBID, sub.AutoOrganize, sub.DeliveryTarget)
-				if subErr != nil {
+				if errors.Is(subErr, errShareAlreadyCovered) {
+					sum.SkippedSeen++
+				} else if subErr != nil {
 					// Primary candidate failed (e.g. expired 115 share): keep episode unclaimed so fallback magnet/share runs!
 					sum.Failed++
 				} else {
-					markItemClaimed(it)
+					markItemClaimed(it, rec)
 					sum.Submitted++
 					sum.Items = append(sum.Items, *rec)
 				}
@@ -1197,12 +1282,16 @@ func (s *Service) seedInitialSubscription(ctx context.Context, sub *store.RSSSub
 				continue
 			}
 			rec, subErr := s.submitSearchItemOffline(ctx, sub.ID, it, sub.TargetCID, sub.TMDBKind, sub.TMDBID, sub.AutoOrganize, sub.DeliveryTarget)
+			if errors.Is(subErr, errShareAlreadyCovered) {
+				sum.SkippedSeen++
+				continue
+			}
 			if subErr != nil {
 				// Dead 115 share -> immediately leave episode unclaimed so alternate 115 share or magnet runs next!
 				sum.Failed++
 				continue
 			}
-			markItemClaimed(it)
+			markItemClaimed(it, rec)
 			sum.Submitted++
 			sum.Items = append(sum.Items, *rec)
 		default:
@@ -1296,8 +1385,9 @@ func (s *Service) checkSubscriptionWithLimit(ctx context.Context, id string, max
 	sort.SliceStable(orderedItems, func(i, j int) bool {
 		return candidateTierRank(orderedItems[i]) > candidateTierRank(orderedItems[j])
 	})
-	// Track episodes already queued in this same pass so duplicate groups for the same episode don't both fire.
+	// Track episodes and whole seasons already queued in this same pass so duplicate groups/packs don't both fire.
 	claimedEp := map[string]bool{}
+	claimedSeasons := map[int]bool{}
 	for _, it := range orderedItems {
 		if !it.Matched {
 			continue
@@ -1329,7 +1419,28 @@ func (s *Service) checkSubscriptionWithLimit(ctx context.Context, id string, max
 		if !it.Actionable {
 			continue
 		}
-		if it.Parsed.HasEpisode && it.Parsed.Season > 0 && it.Parsed.Episode > 0 {
+		if it.Parsed.IsSeasonPack && it.Parsed.RawSeason > 0 {
+			sStart := it.Parsed.RawSeason
+			sEnd := it.Parsed.SeasonEnd
+			if sEnd < sStart {
+				sEnd = sStart
+			}
+			allClaimed := true
+			for s := sStart; s <= sEnd; s++ {
+				if !claimedSeasons[s] {
+					allClaimed = false
+					break
+				}
+			}
+			if allClaimed {
+				sum.SkippedSeen++
+				continue
+			}
+		} else if it.Parsed.HasEpisode && it.Parsed.Season > 0 && it.Parsed.Episode > 0 {
+			if claimedSeasons[it.Parsed.Season] {
+				sum.SkippedSeen++
+				continue
+			}
 			end := it.Parsed.EpisodeEnd
 			if end < it.Parsed.Episode {
 				end = it.Parsed.Episode
@@ -1350,13 +1461,34 @@ func (s *Service) checkSubscriptionWithLimit(ctx context.Context, id string, max
 			break
 		}
 		rec, subErr := s.submitSearchItemOffline(ctx, sub.ID, it, sub.TargetCID, sub.TMDBKind, sub.TMDBID, sub.AutoOrganize, sub.DeliveryTarget)
+		if errors.Is(subErr, errShareAlreadyCovered) {
+			sum.SkippedSeen++
+			continue
+		}
 		if subErr != nil {
-			// Primary candidate failed (e.g. expired 115 share): keep episode UNCLAIMED so fallback candidate runs next!
+			// Primary candidate failed (e.g. expired 115 share or below min resolution): keep episode/season UNCLAIMED so fallback candidate runs next!
 			sum.Failed++
 			s.Store.Log(ctx, "subscription", "warning", fmt.Sprintf("追更候选失效，自动尝试兜底：%s · %s", it.Title, subErr.Error()))
 			continue
 		}
-		if it.Parsed.HasEpisode && it.Parsed.Season > 0 && it.Parsed.Episode > 0 {
+		if rec != nil && rec.Season > 0 && rec.Episode > 0 {
+			end := rec.EpisodeEnd
+			if end < rec.Episode || end-rec.Episode > 200 {
+				end = rec.Episode
+			}
+			for ep := rec.Episode; ep <= end; ep++ {
+				claimedEp[fmt.Sprintf("S%02dE%02d", rec.Season, ep)] = true
+			}
+		} else if it.Parsed.IsSeasonPack && it.Parsed.RawSeason > 0 {
+			sStart := it.Parsed.RawSeason
+			sEnd := it.Parsed.SeasonEnd
+			if sEnd < sStart {
+				sEnd = sStart
+			}
+			for s := sStart; s <= sEnd; s++ {
+				claimedSeasons[s] = true
+			}
+		} else if it.Parsed.HasEpisode && it.Parsed.Season > 0 && it.Parsed.Episode > 0 {
 			end := it.Parsed.EpisodeEnd
 			if end < it.Parsed.Episode {
 				end = it.Parsed.Episode
@@ -1586,15 +1718,156 @@ func (s *Service) recordFailedRSSItem(ctx context.Context, subID string, item Se
 	})
 }
 
+var errShareAlreadyCovered = errors.New("share episodes already covered")
+
+func (s *Service) recordSkippedRSSItem(ctx context.Context, subID string, item SearchItem, note string) {
+	if s.Store == nil || subID == "" || subID == "manual" || item.InfoHash == "" {
+		return
+	}
+	_ = s.Store.PutRSSItem(ctx, &store.RSSItem{
+		ID:             "ri-" + randomHexID(6),
+		SubscriptionID: subID,
+		InfoHash:       item.InfoHash,
+		Title:          item.Title,
+		Magnet:         nonEmpty(item.ShareURL, item.Magnet),
+		Source:         strings.Join(item.Sources, ","),
+		Season:         item.Parsed.Season,
+		Episode:        item.Parsed.Episode,
+		EpisodeEnd:     item.Parsed.EpisodeEnd,
+		QualityLabel:   item.Parsed.QualityLabel,
+		Status:         "skipped",
+		Error:          note,
+		PubDate:        item.PubDate,
+	})
+}
+
 func (s *Service) submitSearchItemOffline(ctx context.Context, subID string, item SearchItem, targetCID, tmdbKind string, tmdbID int64, autoOrganize bool, deliveryTarget string) (*store.RSSItem, error) {
+	var sub *store.RSSSubscription
+	if subID != "" && subID != "manual" && s.Store != nil {
+		if fetched, sErr := s.Store.GetRSSSubscription(ctx, subID); sErr == nil && fetched != nil {
+			sub = fetched
+		}
+	}
+
 	// Pre-flight check for ALL 115 share links (both CMS & 115 direct):
 	// catch expired (share_state=7), cancelled (errno=4100010), or empty shares BEFORE
 	// creating doomed transfer jobs or pushing dead links to CMS, and record them as failed
 	// so the caller immediately falls back to the next live share or magnet!
 	if item.Kind == "share115" && strings.TrimSpace(item.ShareURL) != "" {
-		if err := s.verify115ShareBeforeSubmit(ctx, item); err != nil {
+		st, err := s.probe115ShareBeforeSubmit(ctx, item)
+		if err != nil {
 			s.recordFailedRSSItem(ctx, subID, item, err.Error())
 			return nil, err
+		}
+		// Lazy 1-level pre-submit probe (ONLY for chosen candidate about to be submitted —
+		// zero overhead during Search!): verifies real resolution AND leaf-level episodes
+		// so redundant older shares on rolling telegra.ph pages are skipped before transfer.
+		if sub != nil && st.Alive && (item.Parsed.IsSeasonPack || (sub.MinResolution > 0 && item.Parsed.Quality.Resolution == 0)) {
+			st = s.probe115ShareResolution(ctx, item, st)
+			if st.DetectedResolution > 0 {
+				if item.Parsed.Quality.Resolution == 0 {
+					item.Parsed.Quality.Resolution = st.DetectedResolution
+				}
+				if item.Parsed.QualityLabel == "" {
+					item.Parsed.QualityLabel = formatQualitySummary(item.Parsed.Quality)
+				}
+				if sub.MinResolution > 0 && st.DetectedResolution < sub.MinResolution {
+					msg := fmt.Sprintf("115 分享实测清晰度为 %dP，低于订阅要求 ≥ %dP，已自动跳过", st.DetectedResolution, sub.MinResolution)
+					s.recordFailedRSSItem(ctx, subID, item, msg)
+					if s.Store != nil {
+						s.Store.Log(ctx, "subscription", "info", fmt.Sprintf("%s：%s", item.Title, msg))
+					}
+					return nil, fmt.Errorf("%s", msg)
+				}
+			}
+			if st.ProbedEpisodesComplete && len(st.ProbedEpisodes) > 0 && s.Store != nil {
+				// Enrich Season/Episode/EpisodeEnd when all leaf files belong to one season.
+				sameSeason := st.ProbedEpisodes[0].Season
+				minEp, maxEp := st.ProbedEpisodes[0].Episode, st.ProbedEpisodes[0].Episode
+				for _, pe := range st.ProbedEpisodes[1:] {
+					if pe.Season != sameSeason {
+						sameSeason = 0
+						break
+					}
+					if pe.Episode < minEp {
+						minEp = pe.Episode
+					}
+					if pe.Episode > maxEp {
+						maxEp = pe.Episode
+					}
+				}
+				if sameSeason > 0 && minEp > 0 {
+					item.Parsed.Season = sameSeason
+					item.Parsed.Episode = minEp
+					item.Parsed.EpisodeEnd = maxEp
+				}
+
+				seenEps, _ := s.Store.RSSSeenEpisodes(ctx, subID)
+				failedEps, _ := s.Store.RSSFailedEpisodes(ctx, subID)
+				var libIdx *LibraryIndex
+				if sub.SkipInLibrary && sub.TMDBID > 0 && sub.TMDBKind == "tv" {
+					libIdx, _ = BuildLibraryIndex(ctx, s.Store, "tv", sub.TMDBID)
+				}
+				var watched store.WatchedState
+				if sub.AllowUpgrade && sub.SkipWatchedUpgrade && s.Watched != nil && sub.TMDBID > 0 && sub.TMDBKind == "tv" {
+					watched = s.Watched(ctx, "tv", sub.TMDBID)
+				}
+				allCovered := true
+				for _, pe := range st.ProbedEpisodes {
+					covered := false
+					if em := seenEps[pe.Season]; len(em) > 0 {
+						if prevSt, ok := em[pe.Episode]; ok && !(prevSt == "skipped" && failedEps[pe.Season][pe.Episode]) {
+							covered = true
+						}
+					}
+					if !covered && libIdx != nil {
+						if existingQ, ok := libIdx.Episodes[pe.Season][pe.Episode]; ok {
+							canWash := sub.AllowUpgrade && st.DetectedResolution > 0 && st.DetectedResolution > existingQ.Resolution
+							if canWash && sub.SkipWatchedUpgrade && watched.Configured && (!watched.Reachable || watched.IsEpisodePlayed(pe.Season, pe.Episode)) {
+								canWash = false
+							}
+							if !canWash {
+								covered = true
+							}
+						}
+					}
+					if !covered {
+						allCovered = false
+						break
+					}
+				}
+				if allCovered {
+					summary := formatProbedEpisodesSummary(st.ProbedEpisodes)
+					note := fmt.Sprintf("分享内集数（%s）均已入库或在追更队列，已自动跳过", summary)
+					s.recordSkippedRSSItem(ctx, subID, item, note)
+					return nil, fmt.Errorf("%w: %s", errShareAlreadyCovered, note)
+				}
+			}
+		}
+		// Content sanity guard: catch poisoned / mislabeled 115 shares (e.g. a 1995 movie
+		// advertised as a 2022 TV series) BEFORE transferring or polluting the 115 library!
+		if subID != "" && subID != "manual" && st.Alive && (st.Title != "" || len(st.TopNames) > 0 || len(st.ChildNames) > 0) {
+			var subTitle, subOrigTitle string
+			var subYear int
+			if sub != nil {
+				subTitle = nonEmpty(sub.TMDBTitle, nonEmpty(sub.Query, sub.Name))
+			}
+			if tmdbID > 0 && (tmdbKind == "tv" || tmdbKind == "movie") && s.TMDB != nil {
+				if det, dErr := s.TMDB.Details(ctx, tmdbKind, tmdbID); dErr == nil && det != nil {
+					if det.Title != "" {
+						subTitle = det.Title
+					}
+					subOrigTitle = det.OriginalTitle
+					subYear = det.Year
+				}
+			}
+			if mismatch := CheckShareContentMatchesSubscription(st, subTitle, subOrigTitle, tmdbKind, subYear); mismatch != "" {
+				s.recordFailedRSSItem(ctx, subID, item, mismatch)
+				if s.Store != nil {
+					s.Store.Log(ctx, "subscription", "warning", mismatch)
+				}
+				return nil, fmt.Errorf("%s", mismatch)
+			}
 		}
 	}
 
@@ -1666,9 +1939,11 @@ func (s *Service) submitSearchItemOffline(ctx context.Context, subID string, ite
 			useID = item.TMDBHintID
 		}
 		job, err := s.Jobs.SubmitShareMessage(ctx, "", item.ShareURL, item.ShareCode, useKind, useID, organize.ShareSubmissionOptions{
-			CheckUpdates:  true,
-			CheckInterval: 0,
-			Force:         true,
+			CheckUpdates:       true,
+			CheckInterval:      0,
+			Force:              true,
+			AllowUpgrade:       sub != nil && sub.AllowUpgrade,
+			SkipWatchedUpgrade: sub == nil || sub.SkipWatchedUpgrade,
 		})
 		if err != nil {
 			if deadShareErrRE.MatchString(err.Error()) {
@@ -1952,11 +2227,15 @@ func (s *Service) syncOfflineTasksLocked(ctx context.Context) (OfflineSyncSummar
 		tmdbKind := ""
 		var tmdbID int64
 		forceMap := false
+		allowUpgrade := false
+		skipWatchedUpgrade := true
 		if sub := loadSub(it.SubscriptionID); sub != nil {
 			autoOrg = sub.AutoOrganize
 			tmdbKind = sub.TMDBKind
 			tmdbID = sub.TMDBID
 			forceMap = sub.Season > 0 || sub.EpisodeOffset != 0
+			allowUpgrade = sub.AllowUpgrade
+			skipWatchedUpgrade = sub.SkipWatchedUpgrade
 		}
 		if hasMeta {
 			if tmdbKind == "" {
@@ -2006,13 +2285,15 @@ func (s *Service) syncOfflineTasksLocked(ctx context.Context) (OfflineSyncSummar
 			sum.Failed++
 			continue
 		}
-		if it.Season > 0 || it.Episode > 0 {
+		if it.Season > 0 || it.Episode > 0 || allowUpgrade {
 			_ = s.Store.PutSetting(ctx, "rss_job_hint:"+jobID, map[string]any{
-				"season":      it.Season,
-				"episode":     it.Episode,
-				"episode_end": it.EpisodeEnd,
-				"allow_multi": it.EpisodeEnd > it.Episode,
-				"force":       forceMap,
+				"season":               it.Season,
+				"episode":              it.Episode,
+				"episode_end":          it.EpisodeEnd,
+				"allow_multi":          it.EpisodeEnd > it.Episode,
+				"force":                forceMap,
+				"allow_upgrade":        allowUpgrade,
+				"skip_watched_upgrade": skipWatchedUpgrade,
 			})
 		}
 		s.Jobs.Enqueue(jobID)
@@ -2028,25 +2309,27 @@ func (s *Service) syncOfflineTasksLocked(ctx context.Context) (OfflineSyncSummar
 }
 
 func searchReqFromSub(sub *store.RSSSubscription) SearchRequest {
+	skipWatched := sub.SkipWatchedUpgrade
 	return SearchRequest{
-		Query:           sub.Query,
-		Sources:         sub.Sources,
-		CustomURL:       sub.CustomURL,
-		IncludeKeywords: sub.IncludeKeywords,
-		ExcludeKeywords: sub.ExcludeKeywords,
-		Groups:          sub.Groups,
-		MinResolution:   sub.MinResolution,
-		ExcludeBatch:    sub.ExcludeBatch,
-		IncludeRegex:    sub.IncludeRegex,
-		ExcludeRegex:    sub.ExcludeRegex,
-		TMDBKind:        sub.TMDBKind,
-		TMDBID:          sub.TMDBID,
-		SourceSeason:    sub.SourceSeason,
-		Season:          sub.Season,
-		EpisodeOffset:   sub.EpisodeOffset,
-		SkipInLibrary:   sub.SkipInLibrary,
-		AllowUpgrade:    sub.AllowUpgrade,
-		SubscriptionID:  sub.ID,
+		Query:              sub.Query,
+		Sources:            sub.Sources,
+		CustomURL:          sub.CustomURL,
+		IncludeKeywords:    sub.IncludeKeywords,
+		ExcludeKeywords:    sub.ExcludeKeywords,
+		Groups:             sub.Groups,
+		MinResolution:      sub.MinResolution,
+		ExcludeBatch:       sub.ExcludeBatch,
+		IncludeRegex:       sub.IncludeRegex,
+		ExcludeRegex:       sub.ExcludeRegex,
+		TMDBKind:           sub.TMDBKind,
+		TMDBID:             sub.TMDBID,
+		SourceSeason:       sub.SourceSeason,
+		Season:             sub.Season,
+		EpisodeOffset:      sub.EpisodeOffset,
+		SkipInLibrary:      sub.SkipInLibrary,
+		AllowUpgrade:       sub.AllowUpgrade,
+		SkipWatchedUpgrade: &skipWatched,
+		SubscriptionID:     sub.ID,
 	}
 }
 

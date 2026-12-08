@@ -25,8 +25,9 @@ type FilterSpec struct {
 	SourceSeason    int      `json:"source_season,omitempty"`
 	Season          int      `json:"season,omitempty"`
 	EpisodeOffset   int      `json:"episode_offset,omitempty"`
-	SkipInLibrary   bool     `json:"skip_in_library"`
-	AllowUpgrade    bool     `json:"allow_upgrade"`
+	SkipInLibrary      bool     `json:"skip_in_library"`
+	AllowUpgrade       bool     `json:"allow_upgrade"`
+	SkipWatchedUpgrade bool     `json:"skip_watched_upgrade"`
 }
 
 type SearchItem struct {
@@ -72,12 +73,14 @@ type SeasonDigest struct {
 // RSS subscriptions can avoid re-downloading episodes already in the library
 // and optionally allow higher-quality upgrades.
 type LibraryIndex struct {
-	Kind       string
-	TMDBID     int64
-	Episodes   map[int]map[int]store.Quality // season -> episode -> best existing quality
-	HasMovie   bool
-	MovieCount int
-	MovieBest  store.Quality
+	Kind         string
+	TMDBID       int64
+	Episodes     map[int]map[int]store.Quality // season -> episode -> best existing quality
+	SeasonTotals map[int]int                   // optional TMDB aired/total episode counts per season
+	Watched      *store.WatchedState           // optional Jellyfin watched status (only populated when AllowUpgrade && SkipWatchedUpgrade)
+	HasMovie     bool
+	MovieCount   int
+	MovieBest    store.Quality
 }
 
 func BuildLibraryIndex(ctx context.Context, st *store.Store, kind string, tmdbID int64) (*LibraryIndex, error) {
@@ -227,28 +230,52 @@ func (cf *compiledFilter) evaluate(item *SearchItem, lib *LibraryIndex, seenHash
 	matched := true
 	reason := ""
 
+	allow115SeasonPack := item.Kind == "share115" && item.Parsed.IsSeasonPack && !item.Parsed.IsNonVideo && cf.spec.TMDBKind != "movie"
+	deferredResProbe := false
+
 	if item.Kind == "share115" && shareCache != nil {
 		if st, ok := shareCache.get(item.InfoHash); ok && !st.Alive {
 			matched = false
 			reason = "115 链接已失效：" + nonEmpty(st.Reason, "已过期")
 		}
 	}
-	if matched && cf.spec.ExcludeBatch && item.Parsed.IsBatch {
+	if matched && cf.spec.ExcludeBatch && item.Parsed.IsNonVideo {
+		matched = false
+		reason = "已排除非正片音频/OST"
+	}
+	if matched && cf.spec.ExcludeBatch && item.Parsed.IsBatch && !allow115SeasonPack {
 		matched = false
 		reason = "已排除合集/非正片"
 	}
-	if matched && cf.spec.ExcludeBatch && cf.spec.TMDBKind == "tv" && cf.spec.TMDBID > 0 && !item.Parsed.HasEpisode {
+	if matched && cf.spec.ExcludeBatch && cf.spec.TMDBKind == "tv" && cf.spec.TMDBID > 0 && !item.Parsed.HasEpisode && !allow115SeasonPack {
 		matched = false
 		reason = "未识别有效集号（疑似合集/OST/番外）"
 	}
 	if matched && cf.spec.MinResolution > 0 {
-		if item.Parsed.Quality.Resolution < cf.spec.MinResolution {
-			if item.Parsed.Quality.Resolution == 0 {
-				reason = fmt.Sprintf("未识别清晰度（要求 ≥ %dP）", cf.spec.MinResolution)
-			} else {
-				reason = fmt.Sprintf("清晰度 %dP 低于 %dP", item.Parsed.Quality.Resolution, cf.spec.MinResolution)
+		effRes := item.Parsed.Quality.Resolution
+		probedRes := 0
+		if effRes == 0 && item.Kind == "share115" && shareCache != nil {
+			if st, ok := shareCache.get(item.InfoHash); ok && st.Alive && st.DetectedResolution > 0 {
+				effRes = st.DetectedResolution
+				probedRes = st.DetectedResolution
 			}
-			matched = false
+		}
+		if effRes < cf.spec.MinResolution {
+			// For 115 share whole-season packs whose title omits resolution (e.g. "塔尔萨之王 第一季和第二季"),
+			// allow through Search with zero HTTP overhead and lazily verify real resolution inside
+			// the share right before submitting.
+			if effRes == 0 && allow115SeasonPack {
+				deferredResProbe = true
+			} else if effRes == 0 {
+				reason = fmt.Sprintf("未识别清晰度（要求 ≥ %dP）", cf.spec.MinResolution)
+				matched = false
+			} else if probedRes > 0 {
+				reason = fmt.Sprintf("115 分享实测清晰度 %dP 低于 %dP", probedRes, cf.spec.MinResolution)
+				matched = false
+			} else {
+				reason = fmt.Sprintf("清晰度 %dP 低于 %dP", effRes, cf.spec.MinResolution)
+				matched = false
+			}
 		}
 	}
 	if matched && len(cf.spec.Groups) > 0 {
@@ -271,6 +298,27 @@ func (cf *compiledFilter) evaluate(item *SearchItem, lib *LibraryIndex, seenHash
 	if matched && cf.spec.SourceSeason > 0 && item.Parsed.HasEpisode && item.Parsed.RawSeason > 0 && item.Parsed.RawSeason != cf.spec.SourceSeason {
 		matched = false
 		reason = fmt.Sprintf("源季号 S%02d 与筛选源季 S%02d 不符", item.Parsed.RawSeason, cf.spec.SourceSeason)
+	}
+	if matched && item.Parsed.IsSeasonPack && item.Parsed.RawSeason > 0 {
+		sStart := item.Parsed.RawSeason
+		sEnd := item.Parsed.SeasonEnd
+		if sEnd < sStart {
+			sEnd = sStart
+		}
+		wantSeason := cf.spec.SourceSeason
+		wantLabel := "筛选源季"
+		if wantSeason <= 0 {
+			wantSeason = cf.spec.Season
+			wantLabel = "目标季"
+		}
+		if wantSeason > 0 && (wantSeason < sStart || wantSeason > sEnd) {
+			matched = false
+			if sEnd > sStart {
+				reason = fmt.Sprintf("季范围 S%02d-S%02d 与%s S%02d 不符", sStart, sEnd, wantLabel, wantSeason)
+			} else {
+				reason = fmt.Sprintf("季号 S%02d 与%s S%02d 不符", sStart, wantLabel, wantSeason)
+			}
+		}
 	}
 	if matched {
 		for _, kw := range cf.spec.IncludeKeywords {
@@ -400,12 +448,25 @@ func (cf *compiledFilter) evaluate(item *SearchItem, lib *LibraryIndex, seenHash
 	}
 	if item.LibraryStatus == "new" && lib != nil && cf.spec.SkipInLibrary {
 		if lib.Kind == "movie" && lib.HasMovie {
-			if cf.spec.AllowUpgrade && organize.CompareQuality(item.Parsed.Quality, lib.MovieBest) > 0 {
+			watchedBlocked := false
+			watchedNote := ""
+			if cf.spec.AllowUpgrade && cf.spec.SkipWatchedUpgrade && lib.Watched != nil && lib.Watched.Configured {
+				if !lib.Watched.Reachable {
+					watchedBlocked = true
+					watchedNote = "Jellyfin 暂不可达 · 保守免洗版"
+				} else if lib.Watched.MoviePlayed {
+					watchedBlocked = true
+					watchedNote = "已观看 · 免洗版"
+				}
+			}
+			if cf.spec.AllowUpgrade && !watchedBlocked && organize.CompareQuality(item.Parsed.Quality, lib.MovieBest) > 0 {
 				item.LibraryStatus = "upgrade"
 				item.LibraryNote = fmt.Sprintf("可洗版升级：%s → %s", nonEmpty(formatQualitySummary(lib.MovieBest), "旧版"), nonEmpty(item.Parsed.QualityLabel, "新版"))
 			} else {
 				item.LibraryStatus = "in_library"
-				if best := formatQualitySummary(lib.MovieBest); best != "" {
+				if watchedNote != "" && organize.CompareQuality(item.Parsed.Quality, lib.MovieBest) > 0 {
+					item.LibraryNote = watchedNote
+				} else if best := formatQualitySummary(lib.MovieBest); best != "" {
 					item.LibraryNote = "库中已有该电影（" + best + "）"
 				} else {
 					item.LibraryNote = "库中已有该电影"
@@ -416,6 +477,8 @@ func (cf *compiledFilter) evaluate(item *SearchItem, lib *LibraryIndex, seenHash
 			if len(seasonMap) > 0 {
 				allExist := true
 				canUpgradeAny := false
+				blockedByWatched := false
+				blockedByUnreachable := false
 				var upgradeFrom store.Quality
 				end := item.Parsed.EpisodeEnd
 				if end < item.Parsed.Episode {
@@ -428,6 +491,16 @@ func (cf *compiledFilter) evaluate(item *SearchItem, lib *LibraryIndex, seenHash
 						break
 					}
 					if cf.spec.AllowUpgrade && organize.CompareQuality(item.Parsed.Quality, existingQ) > 0 {
+						if cf.spec.SkipWatchedUpgrade && lib.Watched != nil && lib.Watched.Configured {
+							if !lib.Watched.Reachable {
+								blockedByUnreachable = true
+								continue
+							}
+							if lib.Watched.IsEpisodePlayed(item.Parsed.Season, ep) {
+								blockedByWatched = true
+								continue
+							}
+						}
 						canUpgradeAny = true
 						upgradeFrom = existingQ
 					}
@@ -441,11 +514,39 @@ func (cf *compiledFilter) evaluate(item *SearchItem, lib *LibraryIndex, seenHash
 							nonEmpty(item.Parsed.QualityLabel, "新版"))
 					} else {
 						item.LibraryStatus = "in_library"
-						item.LibraryNote = "库中已有 " + item.Parsed.EpisodeLabel
+						if blockedByWatched {
+							item.LibraryNote = "已观看 " + item.Parsed.EpisodeLabel + " · 免洗版"
+						} else if blockedByUnreachable {
+							item.LibraryNote = "Jellyfin 暂不可达 · 保守免洗版"
+						} else {
+							item.LibraryNote = "库中已有 " + item.Parsed.EpisodeLabel
+						}
 					}
 				}
 			}
+		} else if lib.Kind == "tv" && item.Parsed.IsSeasonPack && item.Parsed.RawSeason > 0 && len(lib.SeasonTotals) > 0 {
+			sStart := item.Parsed.RawSeason
+			sEnd := item.Parsed.SeasonEnd
+			if sEnd < sStart {
+				sEnd = sStart
+			}
+			allSeasonsFull := true
+			for s := sStart; s <= sEnd; s++ {
+				wantCnt := lib.SeasonTotals[s]
+				if wantCnt <= 0 || len(lib.Episodes[s]) < wantCnt {
+					allSeasonsFull = false
+					break
+				}
+			}
+			if allSeasonsFull {
+				item.LibraryStatus = "in_library"
+				item.LibraryNote = "库中已有 " + nonEmpty(item.Parsed.EpisodeLabel, fmt.Sprintf("S%02d 全季", sStart))
+			}
 		}
+	}
+
+	if item.Matched && item.LibraryStatus == "new" && item.LibraryNote == "" && deferredResProbe {
+		item.LibraryNote = fmt.Sprintf("提交前自动探测 ≥ %dP", cf.spec.MinResolution)
 	}
 
 	item.Actionable = item.Matched && (item.LibraryStatus == "new" || item.LibraryStatus == "upgrade")

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +45,15 @@ type Candidate struct {
 	PosterPath    string   `json:"poster_path,omitempty"`
 }
 
+type Person struct {
+	ID          int64  `json:"id,omitempty"`
+	Name        string `json:"name"`
+	Role        string `json:"role,omitempty"`
+	Job         string `json:"job,omitempty"`
+	ProfilePath string `json:"profile_path,omitempty"`
+	Order       int    `json:"order,omitempty"`
+}
+
 type Details struct {
 	Kind             string          `json:"kind"`
 	ID               int64           `json:"id"`
@@ -55,11 +65,22 @@ type Details struct {
 	GenreIDs         []int           `json:"genre_ids,omitempty"`
 	Genres           []string        `json:"genres,omitempty"`
 	Overview         string          `json:"overview,omitempty"`
+	Tagline          string          `json:"tagline,omitempty"`
 	Date             string          `json:"date,omitempty"`
 	PosterPath       string          `json:"poster_path,omitempty"`
 	BackdropPath     string          `json:"backdrop_path,omitempty"`
 	Rating           float64         `json:"rating,omitempty"`
+	VoteCount        int             `json:"vote_count,omitempty"`
 	Runtime          int             `json:"runtime,omitempty"`
+	IMDbID           string          `json:"imdb_id,omitempty"`
+	TVDBID           int64           `json:"tvdb_id,omitempty"`
+	Certification    string          `json:"certification,omitempty"`
+	CollectionName   string          `json:"collection_name,omitempty"`
+	Studios          []string        `json:"studios,omitempty"`
+	Directors        []Person        `json:"directors,omitempty"`
+	Writers          []Person        `json:"writers,omitempty"`
+	Actors           []Person        `json:"actors,omitempty"`
+	CreditsLoaded    bool            `json:"credits_loaded,omitempty"`
 	Seasons          []SeasonSummary `json:"seasons,omitempty"`
 	EpisodeCount     int             `json:"episode_count,omitempty"`
 	Status           string          `json:"status,omitempty"`
@@ -264,10 +285,27 @@ func (c *Client) Details(ctx context.Context, kind string, id int64) (*Details, 
 		ReleaseDate      string          `json:"release_date"`
 		FirstAirDate     string          `json:"first_air_date"`
 		Overview         string          `json:"overview"`
+		Tagline          string          `json:"tagline"`
 		PosterPath       string          `json:"poster_path"`
 		BackdropPath     string          `json:"backdrop_path"`
 		Rating           float64         `json:"vote_average"`
+		VoteCount        int             `json:"vote_count"`
 		Runtime          int             `json:"runtime"`
+		IMDbID           string          `json:"imdb_id"`
+		Collection       *struct {
+			Name string `json:"name"`
+		} `json:"belongs_to_collection"`
+		Networks []struct {
+			Name string `json:"name"`
+		} `json:"networks"`
+		ProductionCompanies []struct {
+			Name string `json:"name"`
+		} `json:"production_companies"`
+		CreatedBy []struct {
+			ID          int64  `json:"id"`
+			Name        string `json:"name"`
+			ProfilePath string `json:"profile_path"`
+		} `json:"created_by"`
 		Seasons          []SeasonSummary `json:"seasons"`
 		EpisodeCount     int             `json:"number_of_episodes"`
 		EpisodeRuntime   []int           `json:"episode_run_time"`
@@ -316,27 +354,316 @@ func (c *Client) Details(ctx context.Context, kind string, id int64) (*Details, 
 		genres = append(genres, genre.ID)
 		genreNames = append(genreNames, genre.Name)
 	}
+	studios := collectStudios(kind, response.Networks, response.ProductionCompanies)
+	collectionName := ""
+	if response.Collection != nil {
+		collectionName = strings.TrimSpace(response.Collection.Name)
+	}
+	writers := []Person{}
+	if kind == "tv" {
+		for _, cr := range response.CreatedBy {
+			if name := strings.TrimSpace(cr.Name); name != "" {
+				writers = appendUniquePerson(writers, Person{ID: cr.ID, Name: name, Job: "Creator", ProfilePath: cr.ProfilePath})
+			}
+		}
+	}
 	return &Details{
 		Kind: kind, ID: response.ID, Title: title, OriginalTitle: original, Year: parseYear(date),
 		OriginalLanguage: strings.ToLower(strings.TrimSpace(response.OriginalLanguage)),
 		OriginCountries:  countries, GenreIDs: genres,
-		Genres: genreNames, Overview: response.Overview, Date: date, PosterPath: response.PosterPath,
-		BackdropPath: response.BackdropPath, Rating: response.Rating, Runtime: response.Runtime,
+		Genres: genreNames, Overview: response.Overview, Tagline: strings.TrimSpace(response.Tagline),
+		Date: date, PosterPath: response.PosterPath, BackdropPath: response.BackdropPath,
+		Rating: response.Rating, VoteCount: response.VoteCount, Runtime: response.Runtime,
+		IMDbID: strings.TrimSpace(response.IMDbID), CollectionName: collectionName,
+		Studios: studios, Writers: writers,
 		Seasons: response.Seasons, EpisodeCount: response.EpisodeCount,
 		Status: strings.TrimSpace(response.Status), InProduction: response.InProduction,
 		LastEpisode: response.LastEpisode, NextEpisode: response.NextEpisode,
 	}, nil
 }
 
+// EnrichMetadata fetches cast, crew, studios, external IDs (IMDb/TVDB), and content certification
+// via a single cached TMDB request so local NFO files are self-contained for offline media servers.
+func (c *Client) EnrichMetadata(ctx context.Context, d *Details) error {
+	if c == nil || d == nil || (d.Kind != "movie" && d.Kind != "tv") || d.ID <= 0 || d.CreditsLoaded {
+		return nil
+	}
+	appendFields := "credits,external_ids,release_dates"
+	if d.Kind == "tv" {
+		appendFields = "credits,external_ids,content_ratings"
+	}
+	var resp struct {
+		ID             int64  `json:"id"`
+		Tagline        string `json:"tagline"`
+		VoteCount      int    `json:"vote_count"`
+		IMDbID         string `json:"imdb_id"`
+		Collection     *struct {
+			Name string `json:"name"`
+		} `json:"belongs_to_collection"`
+		Networks []struct {
+			Name string `json:"name"`
+		} `json:"networks"`
+		ProductionCompanies []struct {
+			Name string `json:"name"`
+		} `json:"production_companies"`
+		CreatedBy []struct {
+			ID          int64  `json:"id"`
+			Name        string `json:"name"`
+			ProfilePath string `json:"profile_path"`
+		} `json:"created_by"`
+		ExternalIDs struct {
+			IMDbID string `json:"imdb_id"`
+			TVDBID int64  `json:"tvdb_id"`
+		} `json:"external_ids"`
+		Credits struct {
+			Cast []struct {
+				ID          int64  `json:"id"`
+				Name        string `json:"name"`
+				Character   string `json:"character"`
+				ProfilePath string `json:"profile_path"`
+				Order       *int   `json:"order"`
+			} `json:"cast"`
+			Crew []struct {
+				ID          int64  `json:"id"`
+				Name        string `json:"name"`
+				Job         string `json:"job"`
+				Department  string `json:"department"`
+				ProfilePath string `json:"profile_path"`
+			} `json:"crew"`
+		} `json:"credits"`
+		ReleaseDates struct {
+			Results []struct {
+				Country string `json:"iso_3166_1"`
+				Items   []struct {
+					Certification string `json:"certification"`
+				} `json:"release_dates"`
+			} `json:"results"`
+		} `json:"release_dates"`
+		ContentRatings struct {
+			Results []struct {
+				Country string `json:"iso_3166_1"`
+				Rating  string `json:"rating"`
+			} `json:"results"`
+		} `json:"content_ratings"`
+	}
+	params := url.Values{"language": {"zh-CN"}, "append_to_response": {appendFields}}
+	if err := c.get(ctx, "/"+d.Kind+"/"+strconv.FormatInt(d.ID, 10), params, &resp); err != nil {
+		return err
+	}
+	if resp.ID != 0 && resp.ID != d.ID {
+		return fmt.Errorf("mismatched TMDB credits response for %s/%d", d.Kind, d.ID)
+	}
+	if d.Tagline == "" {
+		d.Tagline = strings.TrimSpace(resp.Tagline)
+	}
+	if d.VoteCount == 0 && resp.VoteCount > 0 {
+		d.VoteCount = resp.VoteCount
+	}
+	if id := strings.TrimSpace(resp.ExternalIDs.IMDbID); id != "" {
+		d.IMDbID = id
+	} else if d.IMDbID == "" {
+		d.IMDbID = strings.TrimSpace(resp.IMDbID)
+	}
+	if resp.ExternalIDs.TVDBID > 0 {
+		d.TVDBID = resp.ExternalIDs.TVDBID
+	}
+	if d.CollectionName == "" && resp.Collection != nil {
+		d.CollectionName = strings.TrimSpace(resp.Collection.Name)
+	}
+	if studios := collectStudios(d.Kind, resp.Networks, resp.ProductionCompanies); len(studios) > 0 {
+		d.Studios = studios
+	}
+	if cert := pickCertification(d.Kind, resp.ReleaseDates.Results, resp.ContentRatings.Results); cert != "" {
+		d.Certification = cert
+	}
+
+	directors := []Person{}
+	writers := []Person{}
+	for _, cr := range resp.Credits.Crew {
+		name := strings.TrimSpace(cr.Name)
+		if name == "" {
+			continue
+		}
+		job := strings.TrimSpace(cr.Job)
+		switch {
+		case strings.EqualFold(job, "Director"):
+			directors = appendUniquePerson(directors, Person{ID: cr.ID, Name: name, Job: job, ProfilePath: cr.ProfilePath})
+		case isWriterRole(job, cr.Department):
+			writers = appendUniquePerson(writers, Person{ID: cr.ID, Name: name, Job: job, ProfilePath: cr.ProfilePath})
+		}
+	}
+	if d.Kind == "tv" {
+		for _, cr := range resp.CreatedBy {
+			if name := strings.TrimSpace(cr.Name); name != "" {
+				writers = appendUniquePerson(writers, Person{ID: cr.ID, Name: name, Job: "Creator", ProfilePath: cr.ProfilePath})
+			}
+		}
+	}
+	if len(directors) > 0 {
+		d.Directors = directors
+	}
+	if len(writers) > 0 {
+		d.Writers = writers
+	}
+
+	cast := make([]Person, 0, len(resp.Credits.Cast))
+	for idx, item := range resp.Credits.Cast {
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			continue
+		}
+		order := idx
+		if item.Order != nil {
+			order = *item.Order
+		}
+		cast = append(cast, Person{
+			ID:          item.ID,
+			Name:        name,
+			Role:        strings.TrimSpace(item.Character),
+			ProfilePath: strings.TrimSpace(item.ProfilePath),
+			Order:       order,
+		})
+	}
+	sort.SliceStable(cast, func(i, j int) bool { return cast[i].Order < cast[j].Order })
+	actors := make([]Person, 0, min(len(cast), 30))
+	for _, p := range cast {
+		if len(actors) >= 30 {
+			break
+		}
+		actors = appendUniquePerson(actors, p)
+	}
+	for i := range actors {
+		actors[i].Order = i
+	}
+	if len(actors) > 0 {
+		d.Actors = actors
+	}
+	d.CreditsLoaded = true
+	return nil
+}
+
+// ImageURL returns a safe full TMDB image URL for NFO <thumb> references.
+func ImageURL(path string) string {
+	path = strings.TrimSpace(path)
+	if !strings.HasPrefix(path, "/") || strings.Contains(path, "..") || strings.ContainsAny(path, "?#\\") {
+		return ""
+	}
+	return "https://image.tmdb.org/t/p/original" + path
+}
+
+func collectStudios(kind string, networks, companies []struct {
+	Name string `json:"name"`
+}) []string {
+	out := []string{}
+	if kind == "tv" {
+		for _, n := range networks {
+			out = appendUnique(out, strings.TrimSpace(n.Name))
+		}
+	}
+	for _, c := range companies {
+		out = appendUnique(out, strings.TrimSpace(c.Name))
+	}
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	return out
+}
+
+func isWriterRole(job, department string) bool {
+	switch strings.ToLower(strings.TrimSpace(job)) {
+	case "writer", "screenplay", "story", "teleplay", "creator", "novel", "characters":
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(department), "Writing")
+}
+
+func appendUniquePerson(list []Person, p Person) []Person {
+	for _, existing := range list {
+		if (p.ID > 0 && existing.ID == p.ID) || strings.EqualFold(existing.Name, p.Name) {
+			return list
+		}
+	}
+	return append(list, p)
+}
+
+func pickCertification(kind string, releases []struct {
+	Country string `json:"iso_3166_1"`
+	Items   []struct {
+		Certification string `json:"certification"`
+	} `json:"release_dates"`
+}, tvRatings []struct {
+	Country string `json:"iso_3166_1"`
+	Rating  string `json:"rating"`
+}) string {
+	byCountry := map[string]string{}
+	firstNonEmpty := ""
+	if kind == "tv" {
+		for _, r := range tvRatings {
+			val := strings.TrimSpace(r.Rating)
+			if val == "" {
+				continue
+			}
+			cc := strings.ToUpper(strings.TrimSpace(r.Country))
+			if _, ok := byCountry[cc]; !ok {
+				byCountry[cc] = val
+			}
+			if firstNonEmpty == "" {
+				firstNonEmpty = val
+			}
+		}
+	} else {
+		for _, r := range releases {
+			cc := strings.ToUpper(strings.TrimSpace(r.Country))
+			for _, item := range r.Items {
+				val := strings.TrimSpace(item.Certification)
+				if val == "" {
+					continue
+				}
+				if _, ok := byCountry[cc]; !ok {
+					byCountry[cc] = val
+				}
+				if firstNonEmpty == "" {
+					firstNonEmpty = val
+				}
+			}
+		}
+	}
+	for _, cc := range []string{"US", "CN", "HK", "TW", "GB"} {
+		if val := byCountry[cc]; val != "" {
+			return val
+		}
+	}
+	return firstNonEmpty
+}
+
 type EpisodeDetails struct {
-	ID        int64   `json:"id"`
-	Number    int     `json:"episode_number"`
-	Title     string  `json:"name"`
-	Overview  string  `json:"overview"`
-	Date      string  `json:"air_date"`
-	Rating    float64 `json:"vote_average"`
-	Runtime   int     `json:"runtime"`
-	StillPath string  `json:"still_path"`
+	ID         int64          `json:"id"`
+	Number     int            `json:"episode_number"`
+	Title      string         `json:"name"`
+	Overview   string         `json:"overview"`
+	Date       string         `json:"air_date"`
+	Rating     float64        `json:"vote_average"`
+	VoteCount  int            `json:"vote_count,omitempty"`
+	Runtime    int            `json:"runtime"`
+	StillPath  string         `json:"still_path"`
+	Crew       []EpisodeCrew  `json:"crew,omitempty"`
+	GuestStars []EpisodeGuest `json:"guest_stars,omitempty"`
+}
+
+type EpisodeCrew struct {
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Job         string `json:"job"`
+	Department  string `json:"department"`
+	ProfilePath string `json:"profile_path"`
+}
+
+type EpisodeGuest struct {
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Character   string `json:"character"`
+	ProfilePath string `json:"profile_path"`
+	Order       int    `json:"order"`
 }
 
 type SeasonDetails struct {

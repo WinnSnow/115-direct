@@ -65,6 +65,7 @@ const STATUS_LABELS: Record<string, string> = {
   uploading: '上传中',
   paused: '已暂停',
   cancelled: '已取消',
+  dismissed: '已废弃',
   expired: '已过期',
   planned: '已计划',
   mapped: '已映射',
@@ -96,6 +97,7 @@ export function sourceLabel(source?: string): string {
   const map: Record<string, string> = {
     web: '网页提交',
     wecom: '企业微信',
+    rss: '自动追更',
     inbox: '接收目录',
     local: '本地目录',
     manual: '手动整理',

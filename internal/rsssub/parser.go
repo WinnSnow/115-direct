@@ -17,11 +17,14 @@ type ParsedRelease struct {
 	RawEpisodeEnd   int           `json:"raw_episode_end,omitempty"`
 	RawEpisodeLabel string        `json:"raw_episode_label,omitempty"`
 	Season          int           `json:"season,omitempty"`
+	SeasonEnd       int           `json:"season_end,omitempty"`
 	Episode         int           `json:"episode,omitempty"`
 	EpisodeEnd      int           `json:"episode_end,omitempty"`
 	Mapped          bool          `json:"mapped,omitempty"`
 	HasEpisode      bool          `json:"has_episode"`
 	IsBatch         bool          `json:"is_batch"`
+	IsSeasonPack    bool          `json:"is_season_pack,omitempty"`
+	IsNonVideo      bool          `json:"is_non_video,omitempty"`
 	EpisodeLabel    string        `json:"episode_label,omitempty"`
 	Quality         store.Quality `json:"quality"`
 	QualityLabel    string        `json:"quality_label,omitempty"`
@@ -36,12 +39,23 @@ var (
 	stdSeasonEpRE = regexp.MustCompile(`(?i)\bS(\d{1,2})\s*E(\d{1,4})(?:\s*[-~–—]\s*(?:S\d{1,2}\s*)?E?(\d{1,4}))?\b`)
 	// Season markers (explicit)
 	cnSeasonNumRE = regexp.MustCompile(`第\s*(\d{1,2})\s*季`)
-	cnSeasonZhRE  = regexp.MustCompile(`第\s*([一二三四五六七八九十]+)\s*季`)
+	cnSeasonZhRE  = regexp.MustCompile(`第\s*([一二两兩三四五六七八九十]+)\s*季`)
 	enSeasonRE    = regexp.MustCompile(`(?i)\b(?:Season\s*|S)(\d{1,2})(?:\b|[^0-9E])`)
 	romanSeasonRE = regexp.MustCompile(`(?:^|[\s\[\(._])(Ⅱ|Ⅲ|Ⅳ|Ⅴ|Ⅵ|Ⅶ|Ⅷ|Ⅸ|Ⅹ)(?:$|[\s\]\)._])`)
 
+	// Multi-season pack ranges (explicitly reference 季 / Season / Sxx-Syy, never episode ranges)
+	cnSeasonPairRE       = regexp.MustCompile(`第\s*(\d{1,2}|[一二两兩三四五六七八九十]+)\s*季\s*(?:和|与|及|、|&|\+|到|至|-|~|～|–|—)\s*第\s*(\d{1,2}|[一二两兩三四五六七八九十]+)\s*季`)
+	cnSeasonRangeNumRE   = regexp.MustCompile(`(?:第\s*)?(\d{1,2})\s*[-~～–—至到、&+]\s*(\d{1,2})\s*季`)
+	cnSeasonRangeZhSepRE = regexp.MustCompile(`第\s*([一二两兩三四五六七八九十]+)\s*(?:[-~～–—至到、和与及&+])\s*([一二两兩三四五六七八九十]+)\s*季`)
+	cnSeasonAdjacentZhRE = regexp.MustCompile(`第\s*([一二三四五六七八九])\s*([二三四五六七八九])\s*季`)
+	cnAllSeasonsRE       = regexp.MustCompile(`全\s*(\d{1,2}|[一二两兩三四五六七八九十]+)\s*季`)
+	cnSeasonsAllSuffixRE = regexp.MustCompile(`(\d{1,2}|[一二两兩三四五六七八九十]+)\s*季\s*全`)
+	enSeasonRangeSRE     = regexp.MustCompile(`(?i)\bS(\d{1,2})\s*[-~–—&+]\s*S(\d{1,2})(?:\b|[^0-9E])`)
+	enSeasonRangeWordRE  = regexp.MustCompile(`(?i)\bSeasons?\s*(\d{1,2})\s*(?:[-~–—&+]|to|and)\s*(?:Season\s*)?(\d{1,2})\b`)
+
 	// Episode markers
-	upToEpRE       = regexp.MustCompile(`更(?:新)?至\s*(?:第\s*)?(\d{1,4})\s*[集话話回]?`)
+	epFractionRE   = regexp.MustCompile(`更(?:新)?(?:至)?\s*(\d{1,4})\s*/\s*(\d{1,4})\s*[集话話回]`)
+	upToEpRE       = regexp.MustCompile(`更(?:新)?至\s*(?:第\s*)?(\d{1,4}|[一二两兩三四五六七八九十]+)\s*[集话話回]?`)
 	cnEpisodeRE    = regexp.MustCompile(`(?:第\s*)?(\d{1,4})(?:\s*[-~–—至到]\s*(\d{1,4}))?\s*[集话話回]`)
 	epPrefixRE     = regexp.MustCompile(`(?i)(?:^|[\s\[\(\._-])(?:EP|E)(\d{1,4})(?:\s*[-~–—]\s*(?:EP|E)?(\d{1,4}))?(?:$|[\s\]\)\._-])`)
 	bracketEpRE    = regexp.MustCompile(`(?i)[\[\(【]\s*(\d{1,4})(?:v\d)?(?:\s*[-~–—]\s*(\d{1,4})(?:v\d)?)?(?:\s+(?:fin|end))?\s*[\]\)】]`)
@@ -69,7 +83,7 @@ var (
 )
 
 func chineseNumToInt(s string) int {
-	digits := map[rune]int{'一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+	digits := map[rune]int{'一': 1, '二': 2, '两': 2, '兩': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
 	runes := []rune(s)
 	if len(runes) == 1 {
 		if runes[0] == '十' {
@@ -158,7 +172,78 @@ func extractGroup(title string) string {
 	return ""
 }
 
-func extractSeason(title string) int {
+func parseSeasonToken(tok string) int {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(tok); err == nil {
+		if n > 0 && n <= 50 {
+			return n
+		}
+		return 0
+	}
+	if n := chineseNumToInt(tok); n > 0 && n <= 50 {
+		return n
+	}
+	return 0
+}
+
+// extractSeasonRange parses explicit multi-season pack indicators such as
+// "第一季和第二季", "第1-2季", "1-3季", "全二季", "S01-S02", "Season 1-2".
+func extractSeasonRange(title string) (int, int) {
+	if m := cnSeasonPairRE.FindStringSubmatch(title); len(m) == 3 {
+		s1, s2 := parseSeasonToken(m[1]), parseSeasonToken(m[2])
+		if s1 > 0 && s2 > s1 && s2 <= 30 {
+			return s1, s2
+		}
+	}
+	if m := cnSeasonRangeNumRE.FindStringSubmatch(title); len(m) == 3 {
+		s1, s2 := parseSeasonToken(m[1]), parseSeasonToken(m[2])
+		if s1 > 0 && s2 > s1 && s2 <= 30 {
+			return s1, s2
+		}
+	}
+	if m := cnSeasonRangeZhSepRE.FindStringSubmatch(title); len(m) == 3 {
+		s1, s2 := parseSeasonToken(m[1]), parseSeasonToken(m[2])
+		if s1 > 0 && s2 > s1 && s2 <= 30 {
+			return s1, s2
+		}
+	}
+	if m := cnSeasonAdjacentZhRE.FindStringSubmatch(title); len(m) == 3 {
+		s1, s2 := parseSeasonToken(m[1]), parseSeasonToken(m[2])
+		if s1 > 0 && s2 == s1+1 {
+			return s1, s2
+		}
+	}
+	if m := cnAllSeasonsRE.FindStringSubmatch(title); len(m) == 2 {
+		n := parseSeasonToken(m[1])
+		if n >= 1 && n <= 30 {
+			return 1, n
+		}
+	}
+	if m := cnSeasonsAllSuffixRE.FindStringSubmatch(title); len(m) == 2 {
+		n := parseSeasonToken(m[1])
+		if n >= 1 && n <= 30 {
+			return 1, n
+		}
+	}
+	if m := enSeasonRangeSRE.FindStringSubmatch(title); len(m) == 3 {
+		s1, s2 := parseSeasonToken(m[1]), parseSeasonToken(m[2])
+		if s1 > 0 && s2 > s1 && s2 <= 30 {
+			return s1, s2
+		}
+	}
+	if m := enSeasonRangeWordRE.FindStringSubmatch(title); len(m) == 3 {
+		s1, s2 := parseSeasonToken(m[1]), parseSeasonToken(m[2])
+		if s1 > 0 && s2 > s1 && s2 <= 30 {
+			return s1, s2
+		}
+	}
+	return 0, 0
+}
+
+func extractExplicitSeason(title string) int {
 	if m := cnSeasonNumRE.FindStringSubmatch(title); len(m) == 2 {
 		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 50 {
 			return n
@@ -173,6 +258,13 @@ func extractSeason(title string) int {
 		if n, err := strconv.Atoi(m[1]); err == nil && n > 0 && n <= 50 {
 			return n
 		}
+	}
+	return 0
+}
+
+func extractSeason(title string) int {
+	if s := extractExplicitSeason(title); s > 0 {
+		return s
 	}
 	if m := romanSeasonRE.FindStringSubmatch(title); len(m) == 2 {
 		if n := romanToInt(m[1]); n > 0 {
@@ -229,7 +321,9 @@ func ParseRelease(title string, targetSeason int, episodeOffset int) ParsedRelea
 		Quality: organize.ParseQuality(title),
 	}
 	rel.QualityLabel = formatQualitySummary(rel.Quality)
-	rel.IsBatch = batchWordRE.MatchString(title) || nonVideoRE.MatchString(title)
+	rel.IsNonVideo = nonVideoRE.MatchString(title)
+	rel.IsBatch = batchWordRE.MatchString(title) || rel.IsNonVideo
+	seasonRangeStart, seasonRangeEnd := extractSeasonRange(title)
 
 	// 1. Standard SxxExx(-Eyy)
 	if m := stdSeasonEpRE.FindStringSubmatch(title); len(m) >= 3 {
@@ -247,10 +341,24 @@ func ParseRelease(title string, targetSeason int, episodeOffset int) ParsedRelea
 		rel.HasEpisode = e1 > 0
 	}
 
-	// 1b. Rolling folder share: "更至24集" / "更新至第18集" -> range 1..N (batch)
+	// 1b. Rolling folder share: "更新6/10集" / "更至24集" / "更新至第18集" / "更新至第六集" -> range 1..N (batch)
+	if !rel.HasEpisode {
+		if m := epFractionRE.FindStringSubmatch(title); len(m) >= 2 {
+			if e2, err := strconv.Atoi(m[1]); err == nil && e2 > 0 && e2 <= 2000 {
+				rel.Episode = 1
+				rel.EpisodeEnd = e2
+				rel.HasEpisode = true
+				rel.IsBatch = true
+			}
+		}
+	}
 	if !rel.HasEpisode {
 		if m := upToEpRE.FindStringSubmatch(title); len(m) >= 2 {
-			if e2, err := strconv.Atoi(m[1]); err == nil && e2 > 0 && e2 <= 2000 {
+			e2, err := strconv.Atoi(m[1])
+			if err != nil {
+				e2 = chineseNumToInt(m[1])
+			}
+			if e2 > 0 && e2 <= 2000 {
 				rel.Episode = 1
 				rel.EpisodeEnd = e2
 				rel.HasEpisode = true
@@ -317,7 +425,9 @@ func ParseRelease(title string, targetSeason int, episodeOffset int) ParsedRelea
 	}
 
 	// 5. Anime dash notation: "Show - 10 (1080p)"
-	if !rel.HasEpisode {
+	// Skip fallback bare-number heuristics when an explicit multi-season range was detected
+	// (e.g. "Tulsa King Season 01-02" or "塔尔萨之王 1-2 季") so season numbers aren't misread as episodes.
+	if !rel.HasEpisode && seasonRangeStart == 0 {
 		cleaned := stripBeforeDashRE.ReplaceAllString(title, " ")
 		if m := dashEpRE.FindStringSubmatch(cleaned); len(m) >= 2 {
 			e1, _ := strconv.Atoi(m[1])
@@ -354,7 +464,7 @@ func ParseRelease(title string, targetSeason int, episodeOffset int) ParsedRelea
 	}
 
 	// 7. Trailing/spaced range (e.g. "小城良方 (2026) 1-18", "小城良方 (2026) 19-20")
-	if !rel.HasEpisode {
+	if !rel.HasEpisode && seasonRangeStart == 0 {
 		cleaned := stripBeforeDashRE.ReplaceAllString(title, " ")
 		if m := spaceEpRangeRE.FindStringSubmatch(cleaned); len(m) >= 3 {
 			e1, _ := strconv.Atoi(m[1])
@@ -408,15 +518,37 @@ func ParseRelease(title string, targetSeason int, episodeOffset int) ParsedRelea
 			rel.EpisodeLabel = fmt.Sprintf("S%02dE%02d", rel.Season, rel.Episode)
 		}
 	} else {
-		// Season pack without episode number (e.g. "Tulsa.King.S04.2160p")
-		if s := extractSeason(title); s > 0 {
+		// Whole-season / multi-season pack without individual episode numbers
+		// (e.g. "塔尔萨之王 第一季和第二季", "权力的游戏 1-8季", "Tulsa.King.S01-S02.2160p", "塔尔萨之王 第4季")
+		sStart, sEnd := seasonRangeStart, seasonRangeEnd
+		explicitSeason := sStart > 0
+		if !explicitSeason {
+			if s := extractExplicitSeason(title); s > 0 {
+				sStart, sEnd = s, s
+				explicitSeason = true
+			}
+		}
+		if explicitSeason {
+			rel.RawSeason = sStart
+			rel.Season = sStart
+			rel.SeasonEnd = sEnd
+			if !rel.IsNonVideo {
+				rel.IsSeasonPack = true
+				rel.IsBatch = true
+				if rel.SeasonEnd > rel.Season {
+					rel.EpisodeLabel = fmt.Sprintf("S%02d-S%02d 全季", rel.Season, rel.SeasonEnd)
+				} else {
+					rel.EpisodeLabel = fmt.Sprintf("S%02d 全季", rel.Season)
+				}
+			} else if targetSeason > 0 {
+				rel.Season = targetSeason
+			}
+		} else if s := extractSeason(title); s > 0 {
+			// Fallback for Roman numeral sequels without explicit 季/Season/Sxx
 			rel.RawSeason = s
 			rel.Season = s
 			if targetSeason > 0 {
 				rel.Season = targetSeason
-			}
-			if strings.Contains(strings.ToUpper(title), fmt.Sprintf("S%02d", s)) || strings.Contains(title, fmt.Sprintf("第%d季", s)) {
-				rel.IsBatch = true
 			}
 		}
 	}

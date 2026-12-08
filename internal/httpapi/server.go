@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -142,6 +143,8 @@ func (s *Server) Handler() http.Handler {
 		api.Post("/api/v1/classification/preview", s.classificationPreview)
 		api.Post("/api/v1/transfers", s.createJob)
 		api.Post("/api/v1/organize/jobs/{id}/confirm", s.confirmJob)
+		api.Get("/api/v1/organize/jobs/{id}/context", s.organizeJobContext)
+		api.Post("/api/v1/organize/jobs/{id}/dismiss", s.dismissJob)
 		api.Get("/api/v1/organize/jobs/{id}/preview", s.organizeJobPreview)
 		api.Post("/api/v1/organize/jobs/{id}/retry", s.retryJob)
 		api.Post("/api/v1/organize/library/reconcile", s.reconcileLibrary)
@@ -956,20 +959,37 @@ func (s *Server) createJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, job)
 }
 func (s *Server) confirmJob(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Kind string `json:"kind"`
-		ID   int64  `json:"id"`
-	}
+	var req organize.ConfirmMatchOptions
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	job, err := s.Jobs.ConfirmMatch(r.Context(), urlParam(r, "id"), req.Kind, req.ID)
+	job, err := s.Jobs.ConfirmMatchWithOptions(r.Context(), urlParam(r, "id"), req)
 	if err != nil {
 		writeError(w, 400, "confirm_failed", err.Error())
 		return
 	}
 	s.Store.Audit(r.Context(), "transfer", "已确认 TMDB 匹配："+urlParam(r, "id"))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": job})
+}
+func (s *Server) organizeJobContext(w http.ResponseWriter, r *http.Request) {
+	ctxData, err := s.Jobs.GetJobContext(r.Context(), urlParam(r, "id"))
+	if err != nil {
+		writeError(w, 404, "job_not_found", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, ctxData)
+}
+func (s *Server) dismissJob(w http.ResponseWriter, r *http.Request) {
+	var req organize.DismissJobOptions
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req)
+	}
+	res, err := s.Jobs.DismissJob(r.Context(), urlParam(r, "id"), req)
+	if err != nil {
+		writeError(w, 400, "dismiss_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
 }
 func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
 	if err := s.Jobs.Retry(r.Context(), urlParam(r, "id")); err != nil {

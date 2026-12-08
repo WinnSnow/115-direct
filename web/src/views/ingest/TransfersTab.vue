@@ -10,13 +10,13 @@ import {
   Search,
   Trash2,
 } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ingestApi, observabilityApi } from '../../api/endpoints'
 import type { CloudProjection, OrganizationRecord, TransferJob } from '../../api/types'
 import MatchCorrectionModal, { type MatchModalTarget } from '../../components/MatchCorrectionModal.vue'
 import PathChain from '../../components/PathChain.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
-import { navigateTo } from '../../router'
+import { navigateTo, route } from '../../router'
 import { canWrite, pushToast, refreshGlobalSummary, reportError } from '../../stores/app'
 import { formatDateTime, sourceLabel } from '../../utils/format'
 
@@ -171,6 +171,7 @@ async function loadJobs(refreshExpanded = false) {
       }
     }
     jobs.value = nextJobs
+    openJobFromRoute()
     if (expandedId.value) {
       const expanded = nextById.get(expandedId.value)
       if (expanded && !isActiveJobStatus(expanded.status) && !isWaitingMatchStatus(expanded.status)) {
@@ -363,6 +364,29 @@ function projectionHint(job: TransferJob): string {
   if (p.source_ready && p.target_ready) return `已关联 ${p.record_count} 条 115 云端归档记录。`
   return [p.source_reason, p.target_reason].filter(Boolean).join('；') || '部分 115 路径暂未就绪。'
 }
+
+let lastOpenedRouteJob = ''
+
+function openJobFromRoute() {
+  const targetId = route.query?.job
+  if (!targetId || targetId === lastOpenedRouteJob) return
+  const found = jobs.value.find(j => j.id === targetId)
+  if (!found) return
+  lastOpenedRouteJob = targetId
+  expandedId.value = found.id
+  openConfirmOrCorrect(found, ['completed', 'cleaned', 'success'].includes(found.status))
+}
+
+watch(
+  () => route.query?.job,
+  val => {
+    if (!val) {
+      lastOpenedRouteJob = ''
+      return
+    }
+    openJobFromRoute()
+  },
+)
 
 onMounted(() => {
   void loadJobs()
@@ -562,7 +586,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
               :disabled="!canWrite"
               @click="openConfirmOrCorrect(job, false)"
             >
-              <Check :size="13" /> 确认匹配
+              <Check :size="13" /> 核对与处理
             </button>
             <button
               v-if="['waiting_match', 'needs_confirmation', 'unrecognized', 'failed'].includes(job.status)"

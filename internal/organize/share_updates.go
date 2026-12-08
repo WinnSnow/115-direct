@@ -16,9 +16,11 @@ import (
 )
 
 type ShareSubmissionOptions struct {
-	CheckUpdates  bool
-	CheckInterval time.Duration
-	Force         bool
+	CheckUpdates       bool
+	CheckInterval      time.Duration
+	Force              bool
+	AllowUpgrade       bool
+	SkipWatchedUpgrade bool
 }
 type shareSelection struct {
 	Snapshot  pan115.ShareSnapshot `json:"snapshot"`
@@ -348,6 +350,12 @@ func (s *Service) SubmitShareMessage(ctx context.Context, sender, link, code, ki
 		job.SubmissionMessage = "发现了新内容，正在转存，整理好后会通知你。"
 	} else {
 		job.SubmissionMessage = "链接收到了，正在转存，整理好后会通知你。"
+	}
+	if o.AllowUpgrade {
+		_ = s.Store.PutSetting(ctx, "rss_job_hint:"+job.ID, map[string]any{
+			"allow_upgrade":        true,
+			"skip_watched_upgrade": o.SkipWatchedUpgrade,
+		})
 	}
 	_ = s.Store.PutSetting(ctx, "share_check:"+store.ShareKey(link), shareCheck{selection.CheckedAt})
 	s.Store.Audit(ctx, "transfer", fmt.Sprintf("企业微信分享接收任务 %s · 更新=%t · 文件清单=%d · 本次新增或变更=%d", job.ID, selection.Update, len(snapshot.Files), len(selection.Selected)))

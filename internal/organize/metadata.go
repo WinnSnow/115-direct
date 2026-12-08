@@ -21,28 +21,69 @@ import (
 type uniqueID struct {
 	Type    string `xml:"type,attr"`
 	Default string `xml:"default,attr,omitempty"`
-	Value   int64  `xml:",chardata"`
+	Value   string `xml:",chardata"`
+}
+
+type nfoRating struct {
+	Name    string  `xml:"name,attr"`
+	Max     int     `xml:"max,attr,omitempty"`
+	Default string  `xml:"default,attr,omitempty"`
+	Value   float64 `xml:"value"`
+	Votes   int     `xml:"votes,omitempty"`
+}
+
+type nfoRatings struct {
+	Items []nfoRating `xml:"rating"`
+}
+
+type nfoSet struct {
+	Name string `xml:"name"`
+}
+
+type nfoPerson struct {
+	TMDBID int64  `xml:"tmdbid,attr,omitempty"`
+	Name   string `xml:",chardata"`
+}
+
+type nfoActor struct {
+	Name   string `xml:"name"`
+	Role   string `xml:"role,omitempty"`
+	Type   string `xml:"type,omitempty"`
+	TMDBID int64  `xml:"tmdbid,omitempty"`
+	Thumb  string `xml:"thumb,omitempty"`
+	Order  int    `xml:"order"`
 }
 
 type metadataNFO struct {
 	XMLName       xml.Name
-	Generator     string     `xml:"generator,omitempty"`
-	Title         string     `xml:"title"`
-	OriginalTitle string     `xml:"originaltitle,omitempty"`
-	ShowTitle     string     `xml:"showtitle,omitempty"`
-	Plot          string     `xml:"plot,omitempty"`
-	Year          int        `xml:"year,omitempty"`
-	Premiered     string     `xml:"premiered,omitempty"`
-	Aired         string     `xml:"aired,omitempty"`
-	Rating        float64    `xml:"rating,omitempty"`
-	Runtime       int        `xml:"runtime,omitempty"`
-	TMDBID        int64      `xml:"tmdbid,omitempty"`
-	IDs           []uniqueID `xml:"uniqueid"`
-	Genres        []string   `xml:"genre,omitempty"`
-	Countries     []string   `xml:"country,omitempty"`
-	Season        *int       `xml:"season,omitempty"`
-	Episode       *int       `xml:"episode,omitempty"`
-	Thumb         string     `xml:"thumb,omitempty"`
+	Generator     string      `xml:"generator,omitempty"`
+	Title         string      `xml:"title"`
+	OriginalTitle string      `xml:"originaltitle,omitempty"`
+	ShowTitle     string      `xml:"showtitle,omitempty"`
+	Tagline       string      `xml:"tagline,omitempty"`
+	Plot          string      `xml:"plot,omitempty"`
+	Year          int         `xml:"year,omitempty"`
+	Premiered     string      `xml:"premiered,omitempty"`
+	Aired         string      `xml:"aired,omitempty"`
+	MPAA          string      `xml:"mpaa,omitempty"`
+	Rating        float64     `xml:"rating,omitempty"`
+	Votes         int         `xml:"votes,omitempty"`
+	Ratings       *nfoRatings `xml:"ratings,omitempty"`
+	Runtime       int         `xml:"runtime,omitempty"`
+	TMDBID        int64       `xml:"tmdbid,omitempty"`
+	IMDbID        string      `xml:"imdbid,omitempty"`
+	TVDBID        int64       `xml:"tvdbid,omitempty"`
+	IDs           []uniqueID  `xml:"uniqueid"`
+	Genres        []string    `xml:"genre,omitempty"`
+	Countries     []string    `xml:"country,omitempty"`
+	Studios       []string    `xml:"studio,omitempty"`
+	Set           *nfoSet     `xml:"set,omitempty"`
+	Directors     []nfoPerson `xml:"director,omitempty"`
+	Writers       []nfoPerson `xml:"credits,omitempty"`
+	Actors        []nfoActor  `xml:"actor,omitempty"`
+	Season        *int        `xml:"season,omitempty"`
+	Episode       *int        `xml:"episode,omitempty"`
+	Thumb         string      `xml:"thumb,omitempty"`
 }
 
 func writeAtomic(path string, data []byte) error {
@@ -167,10 +208,137 @@ func (s *Service) artwork(ctx context.Context, root, dir, name, remote string, o
 	}
 }
 
+func buildTitleNFO(details *tmdb.Details) metadataNFO {
+	ids := []uniqueID{{Type: "tmdb", Default: "true", Value: strconv.FormatInt(details.ID, 10)}}
+	if imdb := strings.TrimSpace(details.IMDbID); imdb != "" {
+		ids = append(ids, uniqueID{Type: "imdb", Value: imdb})
+	}
+	if details.TVDBID > 0 {
+		ids = append(ids, uniqueID{Type: "tvdb", Value: strconv.FormatInt(details.TVDBID, 10)})
+	}
+	nfo := metadataNFO{
+		XMLName:       xml.Name{Local: "movie"},
+		Title:         details.Title,
+		OriginalTitle: details.OriginalTitle,
+		Tagline:       details.Tagline,
+		Plot:          details.Overview,
+		Year:          details.Year,
+		Premiered:     details.Date,
+		MPAA:          details.Certification,
+		Rating:        details.Rating,
+		Votes:         details.VoteCount,
+		Runtime:       details.Runtime,
+		TMDBID:        details.ID,
+		IMDbID:        details.IMDbID,
+		TVDBID:        details.TVDBID,
+		IDs:           ids,
+		Genres:        details.Genres,
+		Countries:     details.OriginCountries,
+		Studios:       details.Studios,
+	}
+	if details.Rating > 0 {
+		nfo.Ratings = &nfoRatings{Items: []nfoRating{{Name: "themoviedb", Max: 10, Default: "true", Value: details.Rating, Votes: details.VoteCount}}}
+	}
+	if details.Kind == "movie" && strings.TrimSpace(details.CollectionName) != "" {
+		nfo.Set = &nfoSet{Name: strings.TrimSpace(details.CollectionName)}
+	}
+	if details.Kind == "tv" {
+		nfo.XMLName.Local = "tvshow"
+	}
+	for _, d := range details.Directors {
+		nfo.Directors = append(nfo.Directors, nfoPerson{TMDBID: d.ID, Name: d.Name})
+	}
+	for _, w := range details.Writers {
+		nfo.Writers = append(nfo.Writers, nfoPerson{TMDBID: w.ID, Name: w.Name})
+	}
+	for i, a := range details.Actors {
+		order := a.Order
+		if order == 0 && i > 0 {
+			order = i
+		}
+		nfo.Actors = append(nfo.Actors, nfoActor{
+			Name:   a.Name,
+			Role:   a.Role,
+			Type:   "Actor",
+			TMDBID: a.ID,
+			Thumb:  tmdb.ImageURL(a.ProfilePath),
+			Order:  order,
+		})
+	}
+	return nfo
+}
+
+func buildEpisodeNFO(details *tmdb.Details, ep Episode, info tmdb.EpisodeDetails, runtime int) metadataNFO {
+	nfo := metadataNFO{
+		XMLName:   xml.Name{Local: "episodedetails"},
+		Title:     info.Title,
+		ShowTitle: details.Title,
+		Plot:      info.Overview,
+		Aired:     info.Date,
+		Rating:    info.Rating,
+		Votes:     info.VoteCount,
+		Runtime:   runtime,
+		Season:    &ep.Season,
+		Episode:   &ep.Start,
+		IDs:       []uniqueID{{Type: "tmdb", Default: "true", Value: strconv.FormatInt(info.ID, 10)}},
+	}
+	if info.Rating > 0 {
+		nfo.Ratings = &nfoRatings{Items: []nfoRating{{Name: "themoviedb", Max: 10, Default: "true", Value: info.Rating, Votes: info.VoteCount}}}
+	}
+	seenDir := map[string]bool{}
+	seenWriter := map[string]bool{}
+	for _, cr := range info.Crew {
+		name := strings.TrimSpace(cr.Name)
+		if name == "" {
+			continue
+		}
+		job := strings.ToLower(strings.TrimSpace(cr.Job))
+		switch {
+		case job == "director":
+			if !seenDir[strings.ToLower(name)] {
+				seenDir[strings.ToLower(name)] = true
+				nfo.Directors = append(nfo.Directors, nfoPerson{TMDBID: cr.ID, Name: name})
+			}
+		case job == "writer" || job == "screenplay" || job == "story" || job == "teleplay" || strings.EqualFold(strings.TrimSpace(cr.Department), "Writing"):
+			if !seenWriter[strings.ToLower(name)] {
+				seenWriter[strings.ToLower(name)] = true
+				nfo.Writers = append(nfo.Writers, nfoPerson{TMDBID: cr.ID, Name: name})
+			}
+		}
+	}
+	seenGuest := map[string]bool{}
+	for idx, g := range info.GuestStars {
+		name := strings.TrimSpace(g.Name)
+		if name == "" || seenGuest[strings.ToLower(name)] {
+			continue
+		}
+		seenGuest[strings.ToLower(name)] = true
+		if len(nfo.Actors) >= 20 {
+			break
+		}
+		nfo.Actors = append(nfo.Actors, nfoActor{
+			Name:   name,
+			Role:   strings.TrimSpace(g.Character),
+			Type:   "GuestStar",
+			TMDBID: g.ID,
+			Thumb:  tmdb.ImageURL(g.ProfilePath),
+			Order:  idx,
+		})
+	}
+	return nfo
+}
+
 func (s *Service) writeMetadata(ctx context.Context, cfg DirectoryConfig, details *tmdb.Details, media []store.MediaEntry) error {
 	if len(media) == 0 {
 		return nil
 	}
+	enriched := *details
+	if s.TMDB != nil {
+		if err := s.TMDB.EnrichMetadata(ctx, &enriched); err != nil {
+			s.Store.Audit(ctx, "scrape", fmt.Sprintf("补充演职员元数据失败 %s (%s/%d): %v", enriched.Title, enriched.Kind, enriched.ID, err))
+		}
+	}
+	details = &enriched
 	root := first(cfg.STRMPath, s.Defaults.STRMPath)
 	owners := []string{}
 	for _, m := range media {
@@ -215,12 +383,7 @@ func (s *Service) writeMetadata(ctx context.Context, cfg DirectoryConfig, detail
 	if err := validateMetadataDir(root, dir); err != nil {
 		return err
 	}
-	nfo := metadataNFO{XMLName: xml.Name{Local: "movie"}, Title: details.Title, OriginalTitle: details.OriginalTitle,
-		Plot: details.Overview, Year: details.Year, Premiered: details.Date, Rating: details.Rating, Runtime: details.Runtime,
-		TMDBID: details.ID, IDs: []uniqueID{{Type: "tmdb", Default: "true", Value: details.ID}}, Genres: details.Genres, Countries: details.OriginCountries}
-	if details.Kind == "tv" {
-		nfo.XMLName.Local = "tvshow"
-	}
+	nfo := buildTitleNFO(details)
 	name := "movie.nfo"
 	if details.Kind == "tv" {
 		name = "tvshow.nfo"
@@ -268,7 +431,7 @@ func (s *Service) writeMetadata(ctx context.Context, cfg DirectoryConfig, detail
 			seasons[ep.Season] = season
 			seasonNFO := metadataNFO{XMLName: xml.Name{Local: "season"}, Title: season.Title, Plot: season.Overview, Premiered: season.Date, Season: &ep.Season}
 			if season.ID > 0 {
-				seasonNFO.IDs = []uniqueID{{Type: "tmdb", Default: "true", Value: season.ID}}
+				seasonNFO.IDs = []uniqueID{{Type: "tmdb", Default: "true", Value: strconv.FormatInt(season.ID, 10)}}
 			}
 			if err := writeNFO(filepath.Join(filepath.Dir(path), "season.nfo"), seasonNFO); err != nil {
 				return err
@@ -288,11 +451,17 @@ func (s *Service) writeMetadata(ctx context.Context, cfg DirectoryConfig, detail
 			if runtime <= 0 {
 				runtime = details.Runtime
 			}
-			episodeNFO := metadataNFO{XMLName: xml.Name{Local: "episodedetails"}, Title: info.Title, ShowTitle: details.Title,
-				Plot: info.Overview, Aired: info.Date, Rating: info.Rating, Runtime: runtime, Season: &ep.Season, Episode: &ep.Start,
-				IDs: []uniqueID{{Type: "tmdb", Default: "true", Value: info.ID}}}
+			episodeNFO := buildEpisodeNFO(details, ep, info, runtime)
 			if err := writeNFO(strings.TrimSuffix(path, filepath.Ext(path))+".nfo", episodeNFO); err != nil {
 				return err
+			}
+			if info.StillPath != "" {
+				epOwners := owners
+				if item.RemoteID != "" {
+					epOwners = []string{item.RemoteID}
+				}
+				thumbName := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)) + "-thumb.jpg"
+				s.artwork(ctx, root, filepath.Dir(path), thumbName, info.StillPath, epOwners)
 			}
 			break
 		}
@@ -366,8 +535,13 @@ func (s *Service) scrapeLibrary(ctx context.Context) (*ScrapeResult, error) {
 		}
 		groups := map[string][]store.MediaEntry{}
 		identities := map[string]store.MediaLink{}
+		result := &ScrapeResult{}
 		for _, l := range links {
 			if l.Deleted != "" || l.OutputPath == "" || l.TMDBID == 0 {
+				continue
+			}
+			if !within(cfg.STRMPath, l.OutputPath) {
+				result.Skipped++
 				continue
 			}
 			if _, err := os.Stat(l.OutputPath); err != nil {
@@ -377,12 +551,19 @@ func (s *Service) scrapeLibrary(ctx context.Context) (*ScrapeResult, error) {
 			if err != nil {
 				return nil, err
 			}
+			entry := *m
+			entry.STRMPath = l.OutputPath
 			key := fmt.Sprintf("%s:%d:%s", l.Kind, l.TMDBID, filepath.Dir(l.OutputPath))
-			groups[key] = append(groups[key], *m)
+			groups[key] = append(groups[key], entry)
 			identities[key] = l
 		}
-		result := &ScrapeResult{}
-		for key, items := range groups {
+		keys := make([]string, 0, len(groups))
+		for key := range groups {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			items := groups[key]
 			l := identities[key]
 			details, err := s.TMDB.Details(ctx, l.Kind, l.TMDBID)
 			if err != nil {

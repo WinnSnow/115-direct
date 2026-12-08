@@ -14,12 +14,16 @@ type fakeDiscoverTMDB struct {
 	searchCands []tmdb.Candidate
 	discoverMap map[string][]tmdb.Candidate
 	detailsMap  map[string]*tmdb.Details
+	detailCalls int
+	searchCalls int
 }
 
 func (f *fakeDiscoverTMDB) Search(ctx context.Context, query string) ([]tmdb.Candidate, error) {
+	f.searchCalls++
 	return f.searchCands, nil
 }
 func (f *fakeDiscoverTMDB) Details(ctx context.Context, kind string, id int64) (*tmdb.Details, error) {
+	f.detailCalls++
 	return f.detailsMap[kind+":"+itoa64(id)], nil
 }
 func (f *fakeDiscoverTMDB) Season(ctx context.Context, id int64, number int) (*tmdb.SeasonDetails, error) {
@@ -154,5 +158,29 @@ func TestDiscoverMediaAndDetailEnrichment(t *testing.T) {
 	}
 	if sub.LastStatus != "checking" {
 		t.Fatalf("expected initial status checking for AsyncSeed, got %q", sub.LastStatus)
+	}
+
+	// 5. Second GetDiscoverDetail call hits metadata cache (zero extra TMDB.Details calls)
+	// while still reflecting newly added local library episodes in real time via ListLinksByTMDB!
+	callsBefore := fake.detailCalls
+	if err := st.PutLink(ctx, store.MediaLink{
+		RemoteID: "r-13", Kind: "tv", TMDBID: 285625, Season: 1, Episode: 13,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutLink(ctx, store.MediaLink{
+		RemoteID: "r-other", Kind: "tv", TMDBID: 777777, Season: 1, Episode: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	det2, err := svc.GetDiscoverDetail(ctx, DiscoverDetailRequest{Kind: "tv", TMDBID: 285625})
+	if err != nil {
+		t.Fatalf("cached GetDiscoverDetail failed: %v", err)
+	}
+	if fake.detailCalls != callsBefore {
+		t.Fatalf("expected cached detail to skip TMDB.Details, calls went %d -> %d", callsBefore, fake.detailCalls)
+	}
+	if det2.LibraryBySeason[1] != 13 || det2.LibraryTotalEpisodes != 13 {
+		t.Fatalf("expected live local library count 13 on cached detail, got %+v", det2)
 	}
 }

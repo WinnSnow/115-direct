@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -52,6 +53,11 @@ func (c *Config) Resolve() error {
 type Client struct {
 	HTTP   *http.Client
 	Config func(context.Context) (Config, error)
+
+	watchedMu      sync.Mutex
+	cachedUserIDs  []string
+	cachedUsersAt  time.Time
+	watchedCache   map[string]watchedCacheEntry
 }
 
 func NewClient(loader func(context.Context) (Config, error)) *Client {
