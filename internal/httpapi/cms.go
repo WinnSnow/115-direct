@@ -301,6 +301,9 @@ func migrationBlocked(r *http.Request) bool {
 	if r.Method == "GET" || r.Method == "HEAD" || r.Method == "OPTIONS" {
 		return false
 	}
+	if strings.HasPrefix(p, "/api/v1/jellyfin/playback-plugin/") {
+		return !strings.HasSuffix(p, "/connectivity")
+	}
 	for _, v := range []string{"/api/v1/transfers", "/api/v1/sync/", "/api/v1/uploads/", "/api/v1/upload/", "/api/v1/executions/", "/api/v1/deletion-reviews/", "/api/v1/media/", "/api/v1/records/", "/api/v1/recognition-cache/", "/api/v1/wecom/menu/"} {
 		if strings.HasPrefix(p, v) {
 			return true

@@ -1,17 +1,13 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MediaBrowser.Common.Configuration;
-using MediaBrowser.Controller.Entities;
 using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging;
 
 namespace DirectPlayback;
 
-public sealed class PolicyOptions
+public sealed record PolicyOptions
 {
     public bool Enabled { get; set; } = true;
     public string[] StrmRoots { get; set; } = ["/media/115-strm"];
@@ -22,6 +18,7 @@ public sealed class PolicyOptions
     public int ExtendedProbeBytes { get; set; } = 20_000_000;
     public int ExtendedAnalyzeSeconds { get; set; } = 10;
     public int ExtendedTimeoutSeconds { get; set; } = 20;
+    public int ProbeFailureCooldownSeconds { get; set; } = 60;
     public int MetadataMaxAgeHours { get; set; } = 24;
 
     public void Validate()
@@ -31,7 +28,8 @@ public sealed class PolicyOptions
                 || (uri.Scheme != "http" && uri.Scheme != "https") || uri.UserInfo != "" || uri.AbsolutePath != "/" || uri.Query != "" || uri.Fragment != "")
             || InitialProbeBytes < 32_768 || ExtendedProbeBytes < InitialProbeBytes || ExtendedProbeBytes > 100_000_000
             || InitialAnalyzeSeconds < 1 || ExtendedAnalyzeSeconds < InitialAnalyzeSeconds || ExtendedAnalyzeSeconds > 30
-            || InitialTimeoutSeconds < 1 || ExtendedTimeoutSeconds < 1 || InitialTimeoutSeconds + ExtendedTimeoutSeconds > 90
+            || InitialTimeoutSeconds < 1 || ExtendedTimeoutSeconds < 1 || (long)InitialTimeoutSeconds + ExtendedTimeoutSeconds > 90
+            || ProbeFailureCooldownSeconds is < 0 or > 3600
             || MetadataMaxAgeHours < 1 || MetadataMaxAgeHours > 168)
         {
             throw new InvalidOperationException("Invalid 115 Direct playback policy");
@@ -39,37 +37,43 @@ public sealed class PolicyOptions
     }
 }
 
-public sealed record SourceSnapshot(string Path, string Fingerprint, DateTime ModifiedUtc);
-public sealed record MetadataStamp(string Fingerprint, DateTime RefreshedUtc);
+public sealed record SourceSnapshot(string Path, string Fingerprint, DateTime ModifiedUtc, string SourceHash);
+public sealed record MetadataStamp(string Fingerprint, DateTime RefreshedUtc, string? Title = null);
 
-public sealed class PlaybackPolicy
+public sealed partial class PlaybackPolicy : IDisposable
 {
     private readonly ILogger<PlaybackPolicy> _logger;
+    private readonly TimeProvider _clock;
     private readonly string _statePath;
     private readonly object _stateLock = new();
     private readonly Dictionary<string, MetadataStamp> _stamps;
     private int _unsupportedEncoderLogged;
     public readonly ConcurrentDictionary<Guid, SemaphoreSlim> ItemLocks = new();
-    public PolicyOptions Options { get; }
+    private volatile PolicyOptions _options;
+    public PolicyOptions Options => _options;
+    internal ProbeCoordinator Probes { get; }
+    internal ProbeStatistics Statistics { get; }
 
     public PlaybackPolicy(IApplicationPaths paths, ILogger<PlaybackPolicy> logger)
         : this(Path.Combine(paths.PluginConfigurationsPath, "115-direct-playback.json"),
             Path.Combine(paths.DataPath, "115-direct-playback", "metadata.json"), logger) { }
 
-    public PlaybackPolicy(string optionsPath, string statePath, ILogger<PlaybackPolicy> logger)
+    public PlaybackPolicy(string optionsPath, string statePath, ILogger<PlaybackPolicy> logger, TimeProvider? clock = null)
     {
         _logger = logger;
+        _clock = clock ?? TimeProvider.System;
+        _optionsPath = optionsPath;
         _statePath = statePath;
         try
         {
-            Options = File.Exists(optionsPath)
+            _options = File.Exists(optionsPath)
                 ? JsonSerializer.Deserialize<PolicyOptions>(File.ReadAllText(optionsPath)) ?? new()
                 : new();
             Options.Validate();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
         {
-            Options = new() { Enabled = false };
+            _options = new() { Enabled = false };
             _logger.LogError("115 Direct playback optimization disabled: invalid/unreadable options ({ErrorType})", error.GetType().Name);
         }
         if (!File.Exists(optionsPath))
@@ -95,8 +99,10 @@ public sealed class PlaybackPolicy
             _stamps = new();
             _logger.LogWarning("115 Direct metadata index reset: {ErrorType}", error.GetType().Name);
         }
-        _logger.LogInformation("115 Direct playback policy enabled={Enabled} small_bytes={SmallBytes} extended_bytes={ExtendedBytes} max_age_hours={MaxAgeHours}",
-            Options.Enabled, Options.InitialProbeBytes, Options.ExtendedProbeBytes, Options.MetadataMaxAgeHours);
+        Probes = new(() => Options.ProbeFailureCooldownSeconds, _clock);
+        Statistics = new(Path.Combine(Path.GetDirectoryName(statePath)!, "daily.json"), _clock, logger);
+        _logger.LogInformation("115 Direct playback policy enabled={Enabled} small_bytes={SmallBytes} extended_bytes={ExtendedBytes} max_age_hours={MaxAgeHours} failure_cooldown_seconds={CooldownSeconds}",
+            Options.Enabled, Options.InitialProbeBytes, Options.ExtendedProbeBytes, Options.MetadataMaxAgeHours, Options.ProbeFailureCooldownSeconds);
     }
 
     public bool IsProjectUrl(string? raw)
@@ -123,7 +129,7 @@ public sealed class PlaybackPolicy
             var raw = File.ReadAllText(full).Trim();
             if (!IsProjectUrl(raw)) return null;
             var stamp = $"{full}\0{file.LastWriteTimeUtc.Ticks}\0{file.Length}\0{raw}";
-            return new(full, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(stamp))), file.LastWriteTimeUtc);
+            return new(full, ProbeKey.Hash(stamp), file.LastWriteTimeUtc, ProbeKey.Hash(raw));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
         {
@@ -131,44 +137,53 @@ public sealed class PlaybackPolicy
         }
     }
 
-    public static bool Usable(IReadOnlyList<MediaStream> streams, long? runtimeTicks, bool audioOnly)
+    public static bool Usable(IReadOnlyList<MediaStream> streams, long? runtimeTicks, bool audioOnly) =>
+        MissingInfo(streams, runtimeTicks, audioOnly) is null;
+
+    internal static string? MissingInfo(IReadOnlyList<MediaStream> streams, long? runtimeTicks, bool audioOnly)
     {
-        if (runtimeTicks is null or <= 0) return false;
-        var audio = streams.Where(s => s.Type == MediaStreamType.Audio).ToArray();
-        if (audioOnly) return audio.Any(s => !string.IsNullOrWhiteSpace(s.Codec));
-        return streams.Any(s => s.Type == MediaStreamType.Video && !string.IsNullOrWhiteSpace(s.Codec) && s.Width > 0 && s.Height > 0)
-            && (audio.Length == 0 || audio.Any(s => !string.IsNullOrWhiteSpace(s.Codec)));
+        if (streams is null || streams.Count == 0) return "missing_streams";
+        if (runtimeTicks is null or <= 0) return "missing_duration";
+        if (!audioOnly)
+        {
+            var video = streams.Where(s => s.Type == MediaStreamType.Video);
+            if (!video.Any()) return "missing_video";
+            var known = video.Where(s => !string.IsNullOrWhiteSpace(s.Codec));
+            if (!known.Any()) return "missing_video_codec";
+            if (!known.Any(s => s.Width > 0 && s.Height > 0)) return "missing_video_dimensions";
+        }
+        var audio = streams.Where(s => s.Type == MediaStreamType.Audio);
+        if (!audio.Any()) return audioOnly ? "missing_audio" : null;
+        return audio.Any(s => !string.IsNullOrWhiteSpace(s.Codec)) ? null : "missing_audio_codec";
     }
 
     public bool CanReuse(Guid itemId, SourceSnapshot snapshot, DateTime lastRefreshedUtc, bool usable)
     {
         if (!usable || File.Exists(RefreshMarker(itemId))) return false;
+        var now = _clock.GetUtcNow().UtcDateTime;
         lock (_stateLock)
         {
             if (_stamps.TryGetValue(itemId.ToString("N"), out var saved))
             {
-                return saved.Fingerprint == snapshot.Fingerprint && saved.RefreshedUtc >= DateTime.UtcNow.AddHours(-Options.MetadataMaxAgeHours);
+                return saved.Fingerprint == snapshot.Fingerprint && saved.RefreshedUtc >= now.AddHours(-Options.MetadataMaxAgeHours);
             }
         }
         // Bootstrap from Jellyfin's persisted metadata only when it was refreshed
         // after this exact STRM file was last modified and is still fresh.
-        return lastRefreshedUtc >= snapshot.ModifiedUtc && lastRefreshedUtc <= DateTime.UtcNow.AddMinutes(1)
-            && lastRefreshedUtc >= DateTime.UtcNow.AddHours(-Options.MetadataMaxAgeHours);
+        return lastRefreshedUtc >= snapshot.ModifiedUtc && lastRefreshedUtc <= now.AddMinutes(1)
+            && lastRefreshedUtc >= now.AddHours(-Options.MetadataMaxAgeHours);
     }
 
-    public void Remember(Guid itemId, SourceSnapshot snapshot, DateTime? bootstrappedAt = null)
+    public void Remember(Guid itemId, SourceSnapshot snapshot, DateTime? bootstrappedAt = null, string? title = null)
     {
         lock (_stateLock)
         {
             if (bootstrappedAt.HasValue && _stamps.TryGetValue(itemId.ToString("N"), out var old)
                 && old.Fingerprint == snapshot.Fingerprint) return;
-            _stamps[itemId.ToString("N")] = new(snapshot.Fingerprint, bootstrappedAt ?? DateTime.UtcNow);
-            var temporary = _statePath + ".tmp";
+            _stamps[itemId.ToString("N")] = new(snapshot.Fingerprint, bootstrappedAt ?? _clock.GetUtcNow().UtcDateTime, title);
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(_statePath)!);
-                File.WriteAllText(temporary, JsonSerializer.Serialize(_stamps));
-                File.Move(temporary, _statePath, true);
+                SaveJson(_statePath, _stamps);
                 // A successful real probe consumes the operator's one-shot
                 // refresh request. Failed/incomplete probes leave it pending.
                 if (!bootstrappedAt.HasValue) File.Delete(RefreshMarker(itemId));
@@ -182,6 +197,20 @@ public sealed class PlaybackPolicy
 
     private string RefreshMarker(Guid itemId) => Path.Combine(Path.GetDirectoryName(_statePath)!, "refresh", itemId.ToString("N"));
 
+    internal bool RefreshRequestedAfter(Guid itemId, SourceSnapshot snapshot, DateTime failedUtc)
+    {
+        // A marker left behind by a failed probe must not disable cooldown.
+        // Ignore future mtimes from remote volumes with clock skew.
+        var now = _clock.GetUtcNow().UtcDateTime;
+        if (snapshot.ModifiedUtc > failedUtc && snapshot.ModifiedUtc <= now) return true;
+        try
+        {
+            var requested = File.GetLastWriteTimeUtc(RefreshMarker(itemId));
+            return requested > failedUtc && requested <= now;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+    }
+
     public static string ProbeArguments(string original, int bytes, int analyzeSeconds)
     {
         // Jellyfin emits these two options at the start, before any quoted UA.
@@ -190,8 +219,11 @@ public sealed class PlaybackPolicy
         return $"-analyzeduration {analyzeSeconds * 1_000_000L} -probesize {bytes} {remainder}".TrimEnd();
     }
 
-    public void LogMetadata(Guid itemId, string mode, double elapsedMs) =>
+    public void LogMetadata(Guid itemId, string mode, double elapsedMs)
+    {
+        Statistics.Playback(mode == "reused");
         _logger.LogInformation("115 Direct metadata item={ItemId} mode={Mode} elapsed_ms={ElapsedMs}", itemId, mode, elapsedMs);
+    }
 
     public void LogUnsupportedEncoder()
     {
@@ -199,12 +231,27 @@ public sealed class PlaybackPolicy
             _logger.LogWarning("115 Direct bounded probe unavailable for this encoder version; using Jellyfin's original encoder");
     }
 
-    public void LogProbe(string key, string tier, double elapsedMs, bool usable)
+    internal void LogCooldown(ProbeKey key, Guid? itemId, string reason, int retryAfter)
     {
-        var extended = tier.StartsWith("extended", StringComparison.Ordinal);
-        _logger.LogInformation("115 Direct probe source={SourceKey} tier={Tier} probe_bytes={ProbeBytes} analyze_seconds={AnalyzeSeconds} timeout_seconds={TimeoutSeconds} elapsed_ms={ElapsedMs} usable={Usable}",
-            key, tier, extended ? Options.ExtendedProbeBytes : Options.InitialProbeBytes,
-            extended ? Options.ExtendedAnalyzeSeconds : Options.InitialAnalyzeSeconds,
-            extended ? Options.ExtendedTimeoutSeconds : Options.InitialTimeoutSeconds, elapsedMs, usable);
+        Statistics.Skipped();
+        _logger.LogInformation("115 Direct probe skipped source={SourceKey} item={ItemId} mode=cooldown reason={Reason} retry_after_seconds={RetryAfterSeconds}",
+            key.LogId, itemId, reason, retryAfter);
     }
+
+    internal void LogProbe(ProbeKey key, PolicyOptions options, bool extended, double elapsedMs, string? reason,
+        Exception? error = null, string? gatewayDns = null)
+    {
+        var tier = extended ? "extended" : "small";
+        var failed = reason is not null && reason != "caller_cancelled";
+        Statistics.Probe(elapsedMs, failed && extended);
+        // Exception text and ffprobe arguments may contain the signed URL or HTTP headers.
+        _logger.Log(failed ? LogLevel.Warning : LogLevel.Information,
+            "115 Direct probe source={SourceKey} tier={Tier} probe_bytes={ProbeBytes} analyze_seconds={AnalyzeSeconds} timeout_seconds={TimeoutSeconds} elapsed_ms={ElapsedMs} usable={Usable} reason={Reason} error_type={ErrorType} gateway_dns={GatewayDns} cooldown_seconds={CooldownSeconds}",
+            key.LogId, failed && error is not null ? tier + "_failed" : tier, extended ? options.ExtendedProbeBytes : options.InitialProbeBytes,
+            extended ? options.ExtendedAnalyzeSeconds : options.InitialAnalyzeSeconds,
+            extended ? options.ExtendedTimeoutSeconds : options.InitialTimeoutSeconds, elapsedMs, reason is null,
+            reason ?? "ok", error?.GetType().Name, gatewayDns, extended && failed ? Options.ProbeFailureCooldownSeconds : 0);
+    }
+
+    public void Dispose() => Statistics.Dispose();
 }

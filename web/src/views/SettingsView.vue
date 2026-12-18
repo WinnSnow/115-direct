@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   Archive,
+  Activity,
   Cloud,
   Film,
   FolderTree,
@@ -20,6 +21,7 @@ import SettingsBackupTab from './settings/SettingsBackupTab.vue'
 import SettingsCMSTab from './settings/SettingsCMSTab.vue'
 import SettingsDirectoriesTab from './settings/SettingsDirectoriesTab.vue'
 import SettingsJellyfinTab from './settings/SettingsJellyfinTab.vue'
+import SettingsPlaybackPlugin from './settings/SettingsPlaybackPlugin.vue'
 import SettingsPanTab from './settings/SettingsPanTab.vue'
 import SettingsTMDBTab from './settings/SettingsTMDBTab.vue'
 import SettingsUsersTab from './settings/SettingsUsersTab.vue'
@@ -46,6 +48,7 @@ const activeTab = computed<SettingsTab>(() => {
   const valid = visibleNavItems.value.map(i => i.id)
   return valid.includes(route.sub as SettingsTab) ? (route.sub as SettingsTab) : 'pan'
 })
+const showProbes = computed(() => isAdmin.value && route.query.panel === 'probes')
 
 const panSub = ref<'account' | 'directories'>(route.query.panel === 'directories' ? 'directories' : 'account')
 const systemSub = ref<'network' | 'backup' | 'cms'>(
@@ -140,7 +143,22 @@ function iconFor(id: SettingsTab) {
     </div>
 
     <!-- 2. Jellyfin & 302 -->
-    <SettingsJellyfinTab v-else-if="activeTab === 'jellyfin'" />
+    <div v-else-if="activeTab === 'jellyfin'" class="settings-panel-stack">
+      <div v-if="isAdmin" class="toolbar">
+        <div class="sub-seg-bar" role="group" aria-label="Jellyfin 设置分组">
+          <button type="button" class="sub-seg-btn" :class="{ active: !showProbes }" :aria-pressed="!showProbes"
+            @click="navigateTo('settings', 'jellyfin')">
+            <Tv :size="14" /> 连接与 302
+          </button>
+          <button type="button" class="sub-seg-btn" :class="{ active: showProbes }" :aria-pressed="showProbes"
+            @click="navigateTo('settings', 'jellyfin', { panel: 'probes' })">
+            <Activity :size="14" /> 播放探测
+          </button>
+        </div>
+      </div>
+      <SettingsPlaybackPlugin v-if="showProbes" />
+      <SettingsJellyfinTab v-else />
+    </div>
 
     <!-- 3. TMDB & Cache -->
     <SettingsTMDBTab v-else-if="activeTab === 'tmdb'" />

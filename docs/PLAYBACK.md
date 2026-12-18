@@ -27,6 +27,15 @@ Jellyfin 客户端连接播放网关，而不是直接连接后端 Jellyfin。11
 
 “Jellyfin 服务器”支持宿主机地址（例如 `http://192.168.31.135:8096`）和容器服务地址（例如 `http://jellyfin:8096`）。Docker 端口映射下，服务器的访问地址可能与它回访播放代理时的来源地址不同。
 
+使用仓库的 Compose 网络时，115 Direct 的 Jellyfin 后台地址填 `http://jellyfin:8096`，STRM 内部连接地址和插件的 `GatewayOrigins` 填 `http://direct:9096`。如果播放器能获取直链，但 ffprobe 提示域名解析失败，分别在两个容器里检查连接。
+
+```bash
+docker exec 115-direct wget -qO- -T 5 http://jellyfin:8096/health
+docker exec 115-direct-jellyfin curl -fsS --max-time 5 http://direct:9096/gateway/health
+```
+
+前者应返回 `Healthy`，后者应返回 `{"status":"running"}`。独立部署时替换为实际容器名。若网关只在默认 bridge 网络，可用 `docker network connect --alias direct --gw-priority -1 115-direct_default 网关容器名` 加入 Jellyfin 所在的网络，网络名按实际部署替换。此连接随容器重启保留，删除并重建容器时需在部署配置中保留共享网络和 `direct` 别名。
+
 后台读取 STRM 使用文件中的专用签名，无需播放器用户登录。网关先验证媒体签名与后台签名，再匹配已配置的服务器地址。来源不同时，通过已配置的后端和管理员 API Key 请求 `/System/Info`，确认服务器报告的内部地址。结果缓存一分钟，修改后端地址或 API Key 后重新查询；该请求不跟随重定向，也不向请求来源地址发送 API Key。
 
 原片直链入口的授权失败会在响应头 `X-115-Direct-Error` 和播放事件阶段中记录具体原因：
@@ -57,7 +66,11 @@ Jellyfin 客户端连接播放网关，而不是直接连接后端 Jellyfin。11
 
 Jellyfin 12.1 会在 STRM 的 PlaybackInfo 请求中强制刷新媒体信息，即使已有有效的音视频信息。本项目提供 [Jellyfin 播放扩展](../extensions/jellyfin-playback/README.md)，安装到 Jellyfin 后可以复用指纹未变、24 小时内验证过的媒体信息；需要探测时先使用 5MB 小采样，信息不足再扩大到 20MB。
 
-该扩展保留 Jellyfin 原有播放响应生成流程，配置范围仅包含本项目 STRM。文档包含编译、安装、强制刷新、回滚方式及按请求 ID 记录的修复前后耗时。
+两档都失败时，0.1.1 起的扩展默认让同一来源冷却 60 秒，期间仍由 Jellyfin 生成播放响应。可通过 `ProbeFailureCooldownSeconds` 调整，详见[失败原因和重试日志](../extensions/jellyfin-playback/README.md#定位失败)。
+
+从插件 0.2.0.0 起，管理员在 **系统设置 → Jellyfin 与 302 → 播放探测** 可以查看插件状态和版本、今日探测与复用次数、缓存命中率和平均耗时。选择“探测失败”查看每部影片的两档原因、网关状态和剩余冷却时间。点击“重新探测”立即执行，点击“清缓存”让下一次播放重新获取媒体信息。还可在线调整采样大小、有效期等参数。
+
+点击“双向检测”分别验证网关访问 Jellyfin 的管理 API 和 Jellyfin 回访网关的健康接口。若两边正常，继续查看单片详情中的 HTTP 状态和取链阶段。详见[播放探测管理](../extensions/jellyfin-playback/README.md#播放探测管理)。
 
 ## 单文件诊断
 

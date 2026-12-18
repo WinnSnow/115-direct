@@ -35,7 +35,7 @@ public static class PolicyTests
             var optionsPath = Path.Combine(root, "options.json");
             File.WriteAllText(optionsPath, System.Text.Json.JsonSerializer.Serialize(options));
             var statePath = Path.Combine(root, "state.json");
-            var policy = new PlaybackPolicy(optionsPath, statePath, NullLogger<PlaybackPolicy>.Instance);
+            using var policy = new PlaybackPolicy(optionsPath, statePath, NullLogger<PlaybackPolicy>.Instance);
             var paths = DispatchProxy.Create<MediaBrowser.Common.Configuration.IApplicationPaths, FakePaths>();
             ((FakePaths)(object)paths).Root = root;
             var plugin = new Plugin(paths);
@@ -106,7 +106,7 @@ public static class PolicyTests
                 fake.Probe = (_, token) => Task.FromCanceled<MediaInfo>(token);
                 try { await encoder.GetMediaInfo(request, ct.Token); throw new Exception("cancellation swallowed"); }
                 catch (OperationCanceledException) { }
-                Check(fake.Arguments.Count == 1, "caller cancellation never retries");
+                Check(fake.Arguments.Count == 0, "already cancelled request never starts a probe");
             }
             request.MediaSource.Path = "http://other/item";
             await encoder.GetMediaInfo(request, CancellationToken.None);
@@ -135,9 +135,11 @@ public static class PolicyTests
             await manager.GetPlaybackMediaSources(item, null!, true, false, CancellationToken.None);
             Check(managerFake.Probes.SequenceEqual(new[] { true }) && !File.Exists(refreshMarker), "one-shot force refresh probes and consumes marker");
             File.WriteAllText(optionsPath, "{broken");
-            var invalid = new PlaybackPolicy(optionsPath, statePath, NullLogger<PlaybackPolicy>.Instance);
+            using var invalid = new PlaybackPolicy(optionsPath, statePath, NullLogger<PlaybackPolicy>.Instance);
             Check(!invalid.Options.Enabled && !invalid.IsProjectUrl("http://direct:9096/direct/item?sig=test"), "bad configuration preserves Jellyfin's original behavior");
-            Console.WriteLine($"PASS: {_assertions} assertions, scope/freshness/fallback/cancellation/concurrency");
+            await ProbeFailureTests.Run(Directory.CreateDirectory(Path.Combine(root, "failures")).FullName);
+            await ManagementTests.Run(Directory.CreateDirectory(Path.Combine(root, "management")).FullName);
+            Console.WriteLine($"PASS: {_assertions} assertions, scope/freshness/fallback/cancellation/concurrency/diagnostics/cooldown/management/statistics");
         }
         finally { Directory.Delete(root, true); }
     }

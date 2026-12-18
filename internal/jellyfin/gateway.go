@@ -52,6 +52,8 @@ type Gateway struct {
 	prefetchSeen     map[string]time.Time
 	probeMu          sync.Mutex
 	lastProbeAt      time.Time
+	probeTraces      []probeTrace
+	nextProbeTrace   int
 	linkFailStreak   int
 	OnAlert          func(ctx context.Context, category, dedupKey, title, body string)
 	CMS              *CMSBridge
@@ -128,6 +130,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(mediaRoutePath(r.URL.Path), "/direct/") {
 		g.direct(w, r)
+		if timed, ok := w.(*timedPlaybackWriter); ok && isBackendProbe(r) {
+			g.recordProbeTrace(r, timed)
+		}
 		return
 	}
 	cfg, err := g.Config(r.Context())

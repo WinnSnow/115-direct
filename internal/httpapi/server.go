@@ -213,6 +213,11 @@ func (s *Server) Handler() http.Handler {
 
 		api.Group(func(admin chi.Router) {
 			admin.Use(s.Auth.RequireAdmin)
+			admin.Get("/api/v1/jellyfin/playback-plugin", s.playbackPluginStatus)
+			admin.Post("/api/v1/jellyfin/playback-plugin/connectivity", s.playbackPluginConnectivity)
+			admin.Put("/api/v1/jellyfin/playback-plugin/settings", s.updateProbeSettings)
+			admin.Post("/api/v1/jellyfin/playback-plugin/items/{id}/probe", s.manageProbe(false))
+			admin.Post("/api/v1/jellyfin/playback-plugin/items/{id}/clear", s.manageProbe(true))
 			admin.Post("/api/v1/115/cookie", s.saveCookie)
 			admin.Post("/api/v1/115/qr", s.startQR)
 			admin.Get("/api/v1/115/qr/{id}", s.pollQR)
