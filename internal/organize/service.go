@@ -45,6 +45,7 @@ type Service struct {
 	Secret        []byte
 	Defaults      DirectoryConfig
 	Refresh       func(context.Context) error
+	OnPublished   func(...string)
 	Watched       func(ctx context.Context, kind string, tmdbID int64) store.WatchedState
 	Notify        func(context.Context, string, string)
 	Alert         func(ctx context.Context, category, dedupKey, title, body string)
@@ -685,6 +686,11 @@ func (s *Service) process(ctx context.Context, id string) error {
 	// StageCID/InboxID bridge for the 115 transfer page.
 	if err := s.persistDirectCloudLinks(ctx, job, details, media); err != nil {
 		return fail(err)
+	}
+	if s.OnPublished != nil {
+		for _, m := range media {
+			s.OnPublished(m.RemoteID)
+		}
 	}
 	if err := s.writeMetadata(ctx, cfg, details, media); err != nil {
 		return fail(err)

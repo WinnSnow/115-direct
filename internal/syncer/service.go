@@ -44,6 +44,7 @@ type Service struct {
 	Defaults  organize.DirectoryConfig
 	Refresh   func(context.Context) error
 	OnChanged func(context.Context) error
+	OnSidecars func(...string)
 	LibraryMu        *sync.Mutex
 	ExternalSchedule bool
 	mu               sync.Mutex
@@ -266,6 +267,25 @@ func (s *Service) walk(ctx context.Context, dirs organize.DirectoryConfig, cid, 
 	entries, err := s.Pan.List(ctx, cid)
 	if err != nil {
 		return err
+	}
+	if s.OnSidecars != nil {
+		var ids []string
+		hasSidecars := false
+		for _, entry := range entries {
+			if entry.Directory {
+				continue
+			}
+			if isVideo(entry.Name) {
+				ids = append(ids, entry.ID)
+			}
+			switch strings.ToLower(filepath.Ext(entry.Name)) {
+			case ".srt", ".ass", ".ssa", ".vtt":
+				hasSidecars = true
+			}
+		}
+		if hasSidecars && len(ids) > 0 {
+			s.OnSidecars(ids...)
+		}
 	}
 	for _, entry := range entries {
 		name := safeComponent(entry.Name)

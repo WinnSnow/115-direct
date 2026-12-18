@@ -26,6 +26,7 @@ import (
 	"github.com/local/115-direct/internal/scheduler"
 	"github.com/local/115-direct/internal/secure"
 	"github.com/local/115-direct/internal/store"
+	"github.com/local/115-direct/internal/subtitles"
 	"github.com/local/115-direct/internal/syncer"
 	"github.com/local/115-direct/internal/tmdb"
 	"github.com/local/115-direct/internal/uploader"
@@ -147,12 +148,16 @@ func main() {
 	runCtx, runCancel := context.WithCancel(context.Background())
 	defer runCancel()
 	migrationReadOnly := cmsConfig.MigrationReadOnly
+	subtitleManager := subtitles.New(jobs, netproxy.New(st, "pan"), jellyClient.RefreshSubtitles)
 	if !migrationReadOnly {
+		subtitleManager.Start(runCtx)
+		jobs.OnPublished = subtitleManager.Queue
 		jobs.Start(runCtx)
 	}
 	syncService := syncer.New(st, pan, secret, organize.DirectoryConfig{STRMPath: cfg.STRMPath(), PendingPath: cfg.PendingDir, GatewayURL: cfg.PublicURL})
 	syncService.Refresh = jellyClient.Refresh
 	syncService.LibraryMu = jobs.LibraryMutex()
+	syncService.OnSidecars = subtitleManager.Queue
 	syncService.ExternalSchedule = true
 	syncService.OnChanged = func(ctx context.Context) error {
 		if err := jobs.QueuePendingLocal(ctx); err != nil {
@@ -442,6 +447,7 @@ func main() {
 	}
 
 	api := &httpapi.Server{CMS: cmsRuntime, CMSListen: cfg.CMSLegacyAddr, GatewayListen: cfg.GatewayAddr, MigrationReadOnly: migrationReadOnly, Store: st, Pan: pan, Jobs: jobs, TMDB: tmdbClient, Jellyfin: jellyClient, Gateway: gateway, WeCom: wecomHandler, Auth: auth, Sync: syncService, Upload: uploadService, RSS: rssService, Scheduler: sched, Backup: backupMgr, STRMRoot: cfg.STRMPath(), DataDir: cfg.DataDir}
+	api.Subtitles = subtitleManager
 	if !migrationReadOnly {
 		if err := api.RecoverUploadSessions(context.Background()); err != nil {
 			slog.Error("upload session recovery", "error", err)

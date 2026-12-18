@@ -28,6 +28,7 @@ import (
 	"github.com/local/115-direct/internal/rsssub"
 	"github.com/local/115-direct/internal/scheduler"
 	"github.com/local/115-direct/internal/store"
+	"github.com/local/115-direct/internal/subtitles"
 	"github.com/local/115-direct/internal/syncer"
 	"github.com/local/115-direct/internal/tmdb"
 	"github.com/local/115-direct/internal/uploader"
@@ -41,6 +42,7 @@ type Server struct {
 	Store             *store.Store
 	Pan               pan115.Provider
 	Jobs              *organize.Service
+	Subtitles         *subtitles.Manager
 	TMDB              *tmdb.Client
 	Jellyfin          *jellyfin.Client
 	Gateway           *jellyfin.Gateway
@@ -213,6 +215,10 @@ func (s *Server) Handler() http.Handler {
 
 		api.Group(func(admin chi.Router) {
 			admin.Use(s.Auth.RequireAdmin)
+			admin.Get("/api/v1/subtitles", s.subtitleStatus)
+			admin.Put("/api/v1/subtitles/settings", s.subtitleSettings)
+			admin.Post("/api/v1/subtitles/sync", s.subtitleSync)
+			admin.Post("/api/v1/subtitles/stop", s.subtitleStop)
 			admin.Get("/api/v1/jellyfin/playback-plugin", s.playbackPluginStatus)
 			admin.Post("/api/v1/jellyfin/playback-plugin/connectivity", s.playbackPluginConnectivity)
 			admin.Put("/api/v1/jellyfin/playback-plugin/settings", s.updateProbeSettings)

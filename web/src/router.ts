@@ -3,7 +3,7 @@ import { reactive } from 'vue'
 export type RouteSection = 'dashboard' | 'ingest' | 'library' | 'policies' | 'observability' | 'settings' | 'demo'
 export type IngestTab = 'transfers' | 'subscriptions' | 'offline' | 'uploads' | 'sync'
 export type LibraryTab = 'records' | 'files' | 'attention'
-export type PoliciesTab = 'version' | 'templates' | 'classification' | 'scheduler'
+export type PoliciesTab = 'version' | 'templates' | 'classification' | 'subtitles' | 'scheduler'
 export type ObservabilityTab = 'diagnose' | 'health' | 'playback' | 'logs'
 export type SettingsTab = 'pan' | 'jellyfin' | 'tmdb' | 'wecom' | 'system' | 'users'
 
@@ -17,7 +17,7 @@ const VALID_TABS: Record<RouteSection, string[]> = {
   dashboard: [''],
   ingest: ['transfers', 'subscriptions', 'offline', 'uploads', 'sync'],
   library: ['records', 'files', 'attention'],
-  policies: ['version', 'templates', 'classification', 'scheduler'],
+  policies: ['version', 'templates', 'classification', 'subtitles', 'scheduler'],
   observability: ['diagnose', 'health', 'playback', 'logs'],
   settings: ['pan', 'jellyfin', 'tmdb', 'wecom', 'system', 'users'],
   demo: ['frost', 'obsidian', 'linear'],

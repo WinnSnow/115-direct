@@ -559,6 +559,12 @@ func (s *Service) mediaContent(c DirectoryConfig, m store.MediaEntry) string {
 	return fmt.Sprintf("%s/direct/%s?sig=%s&jellyfin_sig=%s\n", strings.TrimRight(c.GatewayURL, "/"), m.ID, SignMedia(s.Secret, m.ID), SignJellyfinRequest(s.Secret, m.ID))
 }
 
+// MatchesSTRM checks the entire published file, including its gateway and both
+// signatures, before another service places a managed file next to it.
+func (s *Service) MatchesSTRM(c DirectoryConfig, m store.MediaEntry, data []byte) bool {
+	return string(data) == s.mediaContent(c, m)
+}
+
 func (s *Service) SubmitPlan(ctx context.Context, r OrganizeRequest) (*store.TransferJob, error) {
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
@@ -934,6 +940,9 @@ func (s *Service) resumeFile(ctx context.Context, e *store.Execution) (result er
 		}
 		if err := set("completed"); err != nil {
 			return err
+		}
+		if s.OnPublished != nil {
+			s.OnPublished(i.Media.RemoteID)
 		}
 		s.Store.Audit(ctx, "organize", fmt.Sprintf("任务 %s 文件 %s: %s -> %s；方式 %s，版本组 %s", e.ID, i.Media.ID, i.Link.SourcePath, path, i.Link.Mode, i.Link.VersionGroup))
 	}

@@ -8,6 +8,7 @@ require (
 	github.com/fsnotify/fsnotify v1.9.0
 	github.com/go-chi/chi/v5 v5.2.3
 	golang.org/x/crypto v0.41.0
+	golang.org/x/text v0.28.0
 	modernc.org/sqlite v1.39.1
 )
 

@@ -10,6 +10,7 @@ import {
   Plus,
   RotateCcw,
   SlidersHorizontal,
+  Subtitles,
   Trash2,
 } from 'lucide-vue-next'
 import { computed, onMounted, reactive, ref } from 'vue'
@@ -18,9 +19,10 @@ import type { ClassificationConfig, ClassificationRule, OrganizationOptions } fr
 import { navigateTo, route, type PoliciesTab } from '../router'
 import { isAdmin, pushToast, reportError } from '../stores/app'
 import SchedulerTab from './policies/SchedulerTab.vue'
+import SubtitlesTab from './policies/SubtitlesTab.vue'
 
 const activeTab = computed<PoliciesTab>(() => {
-  if (route.sub === 'templates' || route.sub === 'classification' || route.sub === 'scheduler') return route.sub
+  if (route.sub === 'templates' || route.sub === 'classification' || route.sub === 'scheduler' || route.sub === 'subtitles') return route.sub
   return 'version'
 })
 
@@ -277,7 +279,7 @@ onMounted(() => void loadAll())
           <span class="module-emblem violet" aria-hidden="true"><SlidersHorizontal :size="18" /></span>
           <div class="module-hero-copy">
             <h1 class="module-hero-title">规则与策略</h1>
-            <p class="module-hero-sub">集中管理整理落位与洗版策略、命名模板、TMDB 二级分类优先级及后台定时任务统一调度。</p>
+            <p class="module-hero-sub">设置版本与清理规则、命名模板、分类、外挂字幕和定时任务。</p>
           </div>
         </div>
         <div class="tab-bar" role="tablist">
@@ -289,6 +291,9 @@ onMounted(() => void loadAll())
           </button>
           <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'classification' }" @click="switchTab('classification')">
             <FolderKanban :size="14" /> 二级分类
+          </button>
+          <button v-if="isAdmin" type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'subtitles' }" @click="switchTab('subtitles')">
+            <Subtitles :size="14" /> 字幕管理
           </button>
           <button type="button" role="tab" class="tab-btn" :class="{ active: activeTab === 'scheduler' }" @click="switchTab('scheduler')">
             <Clock :size="14" /> 定时调度
@@ -646,12 +651,17 @@ onMounted(() => void loadAll())
       </div>
     </template>
 
-    <!-- Tab 4: Unified Background Scheduler -->
+    <SubtitlesTab v-else-if="activeTab === 'subtitles'" />
     <SchedulerTab v-else />
   </div>
 </template>
 
 <style scoped>
+@media (max-width: 760px) {
+  .tab-bar { display: flex; flex-wrap: wrap; width: 100%; }
+  .tab-btn { flex: 1 1 90px; justify-content: center; padding-inline: 5px; gap: 4px; }
+}
+
 .mode-cards {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
