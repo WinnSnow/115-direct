@@ -31,13 +31,15 @@ type FilterSpec struct {
 }
 
 type SearchItem struct {
-	Kind          string        `json:"kind"` // magnet | share115
-	InfoHash      string        `json:"info_hash"`
-	Title         string        `json:"title"`
-	Magnet        string        `json:"magnet,omitempty"`
-	ShareURL      string        `json:"share_url,omitempty"`
-	ShareCode     string        `json:"share_code,omitempty"`
-	Link          string        `json:"link,omitempty"`
+	Kind            string        `json:"kind"` // magnet | share115
+	InfoHash        string        `json:"info_hash"`
+	Title           string        `json:"title"`
+	Magnet          string        `json:"magnet,omitempty"`
+	TorrentURL      string        `json:"-"`
+	DeferredTorrent bool          `json:"deferred_torrent,omitempty"`
+	ShareURL        string        `json:"share_url,omitempty"`
+	ShareCode       string        `json:"share_code,omitempty"`
+	Link            string        `json:"link,omitempty"`
 	Sources       []string      `json:"sources"`
 	SourceNames   []string      `json:"source_names"`
 	PubDate       *time.Time    `json:"pub_date,omitempty"`
@@ -81,6 +83,18 @@ type LibraryIndex struct {
 	HasMovie     bool
 	MovieCount   int
 	MovieBest    store.Quality
+}
+
+func (l *LibraryIndex) hasAnyEpisode() bool {
+	if l == nil {
+		return false
+	}
+	for _, eps := range l.Episodes {
+		if len(eps) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func BuildLibraryIndex(ctx context.Context, st *store.Store, kind string, tmdbID int64) (*LibraryIndex, error) {
@@ -263,7 +277,8 @@ func (cf *compiledFilter) evaluate(item *SearchItem, lib *LibraryIndex, seenHash
 		if effRes < cf.spec.MinResolution {
 			// For 115 share whole-season packs whose title omits resolution (e.g. "塔尔萨之王 第一季和第二季"),
 			// allow through Search with zero HTTP overhead and lazily verify real resolution inside
-			// the share right before submitting.
+			// the share right before submitting (strictly rejecting unknown resolution and incomplete
+			// nested packs for populated libraries in Submit/CheckSubscription).
 			if effRes == 0 && allow115SeasonPack {
 				deferredResProbe = true
 			} else if effRes == 0 {

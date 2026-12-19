@@ -1,25 +1,118 @@
 package rsssub
 
 import (
+	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 )
 
-// ExternalSourcesConfig stores user-configurable PanSou, public TG channels, and CMS push target settings.
+// CustomRSSFeed represents a user-defined persistent RSS/Atom feed (such as PTTime / NexusPHP / RSSHub)
+// that can be reused across searches and subscriptions. Sensitive query parameters (e.g. passkey)
+// are stored encrypted in SQLite settings and masked in API responses and logs.
+type CustomRSSFeed struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	URL            string `json:"url"`
+	Enabled        bool   `json:"enabled"`
+	DefaultEnabled bool   `json:"default_enabled"`
+	StripTrackers  bool   `json:"strip_trackers"`
+	HasSecretURL   bool   `json:"has_secret_url,omitempty"`
+}
+
+// ExternalSourcesConfig stores user-configurable PanSou, public TG channels, persistent custom RSS feeds, and CMS push target settings.
 type ExternalSourcesConfig struct {
-	PanSouEnabled  bool     `json:"pansou_enabled"`
-	PanSouURL      string   `json:"pansou_url"`
-	PanSouToken    string   `json:"pansou_token,omitempty"`
-	TGChannels     []string `json:"tg_channels"`
-	AdBlockWords   []string `json:"ad_block_words"`
-	CMSEnabled     bool     `json:"cms_enabled"`
-	CMSMode        string   `json:"cms_mode,omitempty"` // "wecom_forward" | "open_api"
-	CMSURL         string   `json:"cms_url,omitempty"`
-	CMSToken       string   `json:"cms_token,omitempty"`
-	CMSForwardURL  string   `json:"cms_forward_url,omitempty"`
-	CMSWeComCorpID string   `json:"cms_wecom_corp_id,omitempty"`
-	CMSWeComToken  string   `json:"cms_wecom_token,omitempty"`
-	CMSWeComAESKey string   `json:"cms_wecom_aes_key,omitempty"`
+	PanSouEnabled  bool            `json:"pansou_enabled"`
+	PanSouURL      string          `json:"pansou_url"`
+	PanSouToken    string          `json:"pansou_token,omitempty"`
+	TGChannels     []string        `json:"tg_channels"`
+	CustomFeeds    []CustomRSSFeed `json:"custom_feeds"`
+	AdBlockWords   []string        `json:"ad_block_words"`
+	CMSEnabled         bool   `json:"cms_enabled"`
+	CMSMode            string `json:"cms_mode,omitempty"` // "wecom_forward" | "open_api"
+	CMSURL             string `json:"cms_url,omitempty"`
+	CMSToken           string `json:"cms_token,omitempty"`
+	CMSForwardURL      string `json:"cms_forward_url,omitempty"`
+	CMSWeComCorpID     string `json:"cms_wecom_corp_id,omitempty"`
+	CMSWeComToken      string `json:"cms_wecom_token,omitempty"`
+	CMSWeComAESKey     string `json:"cms_wecom_aes_key,omitempty"`
+	CMSAutoSyncEnabled bool   `json:"cms_auto_sync_enabled,omitempty"`
+	CMSJellyfinURL     string `json:"cms_jellyfin_url,omitempty"`
+	CMSJellyfinAPIKey  string `json:"cms_jellyfin_api_key,omitempty"`
+}
+
+func isSensitiveRSSQueryKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	switch k {
+	case "passkey", "key", "token", "auth", "authkey", "secret", "sign", "sig", "pwd", "password",
+		"apikey", "api_key", "rsskey", "rss_key", "cookie", "credential", "downhash", "dlkey", "torrent_pass":
+		return true
+	}
+	return strings.Contains(k, "passkey") || strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.Contains(k, "apikey")
+}
+
+// MaskRSSURL masks sensitive query parameters (such as passkey/token/downhash) and URL credentials
+// while keeping the host, path, and non-secret parameters readable.
+func MaskRSSURL(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed, false
+	}
+	hasSecret := false
+	if u.User != nil {
+		if _, hasPwd := u.User.Password(); hasPwd {
+			u.User = url.UserPassword(u.User.Username(), "********")
+			hasSecret = true
+		}
+	}
+	if u.RawQuery != "" {
+		parts := strings.Split(u.RawQuery, "&")
+		for i, part := range parts {
+			if part == "" {
+				continue
+			}
+			k, v, hasEq := strings.Cut(part, "=")
+			decK, _ := url.QueryUnescape(k)
+			if decK == "" {
+				decK = k
+			}
+			if isSensitiveRSSQueryKey(decK) && hasEq && v != "" {
+				parts[i] = k + "=********"
+				hasSecret = true
+			}
+		}
+		u.RawQuery = strings.Join(parts, "&")
+	}
+	return u.String(), hasSecret
+}
+
+// RedactURLInError removes sensitive query parameters from error messages that may embed a request URL.
+func RedactURLInError(err error, rawURL string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if rawURL != "" && strings.Contains(msg, rawURL) {
+		masked, _ := MaskRSSURL(rawURL)
+		msg = strings.ReplaceAll(msg, rawURL, masked)
+		return fmt.Errorf("%s", msg)
+	}
+	if u, parseErr := url.Parse(strings.TrimSpace(rawURL)); parseErr == nil && u.RawQuery != "" {
+		for _, part := range strings.Split(u.RawQuery, "&") {
+			k, v, hasEq := strings.Cut(part, "=")
+			if hasEq && len(v) >= 6 && isSensitiveRSSQueryKey(k) && strings.Contains(msg, v) {
+				msg = strings.ReplaceAll(msg, v, "********")
+			}
+		}
+		if msg != err.Error() {
+			return fmt.Errorf("%s", msg)
+		}
+	}
+	return err
 }
 
 func (c ExternalSourcesConfig) Masked() ExternalSourcesConfig {
@@ -35,6 +128,22 @@ func (c ExternalSourcesConfig) Masked() ExternalSourcesConfig {
 	}
 	if strings.TrimSpace(out.CMSWeComAESKey) != "" {
 		out.CMSWeComAESKey = "********"
+	}
+	if strings.TrimSpace(out.CMSJellyfinAPIKey) != "" {
+		out.CMSJellyfinAPIKey = "********"
+	}
+	if len(c.CustomFeeds) > 0 {
+		maskedFeeds := make([]CustomRSSFeed, len(c.CustomFeeds))
+		for i, f := range c.CustomFeeds {
+			mf := f
+			maskedURL, hasSecret := MaskRSSURL(f.URL)
+			mf.URL = maskedURL
+			mf.HasSecretURL = hasSecret
+			maskedFeeds[i] = mf
+		}
+		out.CustomFeeds = maskedFeeds
+	} else {
+		out.CustomFeeds = []CustomRSSFeed{}
 	}
 	return out
 }
@@ -55,6 +164,7 @@ func DefaultExternalSourcesConfig() ExternalSourcesConfig {
 		PanSouEnabled: true,
 		PanSouURL:     "http://192.168.31.142:7124",
 		TGChannels:    []string{"QukanMovie", "Lsp115"},
+		CustomFeeds:   []CustomRSSFeed{},
 		AdBlockWords:  []string{},
 	}
 }

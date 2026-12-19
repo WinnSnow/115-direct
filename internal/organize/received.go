@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"time"
 
@@ -148,8 +149,30 @@ func (s *Service) QueueReceivedMode(ctx context.Context, full bool) (*ReceivedOr
 func (s *Service) CleanupReceived(ctx context.Context) (*ReceivedCleanupResult, error) {
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
+	return s.cleanupReceivedLocked(ctx)
+}
+
+func matchesJobStageName(entryName string, job store.TransferJob) bool {
+	if !strings.Contains(entryName, "[接收中-") {
+		return true
+	}
+	if strings.HasSuffix(entryName, " [接收中-"+shortJobID(job.ID)+"]") {
+		return true
+	}
+	// RSS offline jobs create staging folders using prefix "[接收中-rss-<itemID>] <title>".
+	if job.Source == "rss" && strings.HasPrefix(entryName, "[接收中-rss-") {
+		return true
+	}
+	return false
+}
+
+func (s *Service) cleanupReceivedLocked(ctx context.Context) (*ReceivedCleanupResult, error) {
 	o := s.Options(ctx)
-	result := &ReceivedCleanupResult{Enabled: o.ReceiveCleanupMode == "after_days", Days: o.ReceiveCleanupDays}
+	immediate := o.ReceiveCleanupMode == "immediate"
+	result := &ReceivedCleanupResult{Enabled: o.ReceiveCleanupMode == "after_days" || immediate, Days: o.ReceiveCleanupDays}
+	if immediate {
+		result.Days = 0
+	}
 	if !result.Enabled {
 		return result, nil
 	}
@@ -170,22 +193,99 @@ func (s *Service) CleanupReceived(ctx context.Context) (*ReceivedCleanupResult, 
 		return nil, err
 	}
 	activeStages := map[string]bool{}
+	allJobStages := map[string]bool{}
 	for _, job := range jobs {
-		if job.StageCID != "" && job.Status != "completed" && job.Status != "cleaned" && job.Status != "failed" {
+		if job.StageCID == "" {
+			continue
+		}
+		allJobStages[job.StageCID] = true
+		if job.Status != "completed" && job.Status != "cleaned" && job.Status != "failed" && job.Status != "dismissed" {
 			activeStages[job.StageCID] = true
 		}
 	}
-	cutoff := time.Now().Add(-time.Duration(o.ReceiveCleanupDays) * 24 * time.Hour)
+	links, linksErr := s.Store.ListLinks(ctx)
+	liveInboxLinks := map[string]bool{}
+	if linksErr == nil {
+		for _, link := range links {
+			if link.Deleted == "" && link.OutputPath != "" && link.InboxID != "" {
+				liveInboxLinks[link.InboxID] = true
+			}
+		}
+	}
+	deletedIDs := map[string]bool{}
+	now := time.Now()
+	cutoff := now.Add(-time.Duration(o.ReceiveCleanupDays) * 24 * time.Hour)
+	if immediate {
+		cutoff = now
+	}
+	failedNonEmptyCutoff := now.Add(-24 * time.Hour)
 	for _, job := range jobs {
-		if job.Status != "completed" || job.StageCID == "" || job.CreatedAt.After(cutoff) || job.Source == "local" || job.Source == "scrape" {
+		if job.StageCID == "" || deletedIDs[job.StageCID] || job.Source == "local" || job.Source == "scrape" {
 			continue
 		}
+		switch job.Status {
+		case "dismissed":
+			entry, ok := childByID[job.StageCID]
+			if !ok || !entry.Directory || activeStages[entry.ID] || liveInboxLinks[entry.ID] {
+				continue
+			}
+			if !matchesJobStageName(entry.Name, job) {
+				result.Skipped++
+				continue
+			}
+			if err := s.Pan.Delete(ctx, entry.ID); err != nil {
+				return nil, err
+			}
+			deletedIDs[entry.ID] = true
+			result.Removed++
+			s.Store.Audit(ctx, "receive", fmt.Sprintf("自动清理已废弃/错链接收目录：%s", entry.Name))
+			continue
+
+		case "failed":
+			entry, ok := childByID[job.StageCID]
+			if !ok || !entry.Directory || activeStages[entry.ID] || liveInboxLinks[entry.ID] {
+				continue
+			}
+			if !matchesJobStageName(entry.Name, job) {
+				result.Skipped++
+				continue
+			}
+			stageFiles, listErr := s.Pan.List(ctx, entry.ID)
+			if listErr != nil {
+				result.Skipped++
+				continue
+			}
+			// Empty failed staging dirs (e.g. expired share links) have nothing to retry;
+			// non-empty failed dirs keep a 24h grace window for manual inspection/retry.
+			if len(stageFiles) > 0 && job.CreatedAt.After(failedNonEmptyCutoff) {
+				continue
+			}
+			if err := s.Pan.Delete(ctx, entry.ID); err != nil {
+				return nil, err
+			}
+			deletedIDs[entry.ID] = true
+			result.Removed++
+			if len(stageFiles) == 0 {
+				s.Store.Audit(ctx, "receive", fmt.Sprintf("自动清理空失败接收目录：%s", entry.Name))
+			} else {
+				s.Store.Audit(ctx, "receive", fmt.Sprintf("自动清理超期失败接收目录：%s", entry.Name))
+			}
+			continue
+
+		case "completed":
+			if !immediate && job.CreatedAt.After(cutoff) {
+				continue
+			}
+		default:
+			continue
+		}
+
 		entry, ok := childByID[job.StageCID]
 		if !ok || !entry.Directory || activeStages[entry.ID] {
 			result.Skipped++
 			continue
 		}
-		if strings.Contains(entry.Name, "[接收中-") && !strings.HasSuffix(entry.Name, " [接收中-"+shortJobID(job.ID)+"]") {
+		if !matchesJobStageName(entry.Name, job) {
 			result.Skipped++
 			continue
 		}
@@ -204,8 +304,73 @@ func (s *Service) CleanupReceived(ctx context.Context) (*ReceivedCleanupResult, 
 		if err := s.Pan.Delete(ctx, entry.ID); err != nil {
 			return nil, err
 		}
+		deletedIDs[entry.ID] = true
 		result.Removed++
 		s.Store.Audit(ctx, "receive", fmt.Sprintf("自动清理接收目录：%s；保留分类副本和本地关联", entry.Name))
+	}
+	// Clean orphaned empty RSS offline staging directories left behind after removing tasks.
+	activeRSSStages := map[string]bool{}
+	if pendingRSS, err := s.Store.ListRSSItemsByStatus(ctx, []string{"queued", "downloading"}, 500); err == nil {
+		for _, item := range pendingRSS {
+			if item.StageCID != "" {
+				activeRSSStages[item.StageCID] = true
+			}
+		}
+	}
+	for _, entry := range children {
+		if !entry.Directory || deletedIDs[entry.ID] || !strings.HasPrefix(entry.Name, "[接收中-rss-") {
+			continue
+		}
+		if allJobStages[entry.ID] || activeRSSStages[entry.ID] || liveInboxLinks[entry.ID] {
+			continue
+		}
+		if !entry.CreatedAt.IsZero() && now.Sub(entry.CreatedAt) < 10*time.Minute {
+			continue
+		}
+		sub, listErr := s.Pan.List(ctx, entry.ID)
+		if listErr != nil || len(sub) > 0 {
+			continue
+		}
+		if err := s.Pan.Delete(ctx, entry.ID); err != nil {
+			return nil, err
+		}
+		deletedIDs[entry.ID] = true
+		result.Removed++
+		s.Store.Audit(ctx, "receive", fmt.Sprintf("自动清理空离线临时目录：%s", entry.Name))
+	}
+	// Also clean expired loose uploaded originals in InboxCID whose archived library copy is verified.
+	if linksErr == nil {
+		cleanedInbox := map[string]bool{}
+		for _, link := range links {
+			if link.InboxID == "" || link.Deleted != "" || link.OutputPath == "" || link.RemoteID == "" || link.RemoteID == link.InboxID {
+				continue
+			}
+			if cleanedInbox[link.InboxID] || deletedIDs[link.InboxID] {
+				continue
+			}
+			if !immediate && !link.IngestedAt.IsZero() && link.IngestedAt.After(cutoff) {
+				continue
+			}
+			entry, ok := childByID[link.InboxID]
+			if !ok || entry.Directory {
+				continue
+			}
+			if _, statErr := os.Stat(link.OutputPath); statErr != nil {
+				result.Skipped++
+				continue
+			}
+			if _, mErr := s.Store.GetMediaByRemoteID(ctx, link.RemoteID); mErr != nil {
+				result.Skipped++
+				continue
+			}
+			if err := s.Pan.Delete(ctx, entry.ID); err != nil {
+				return nil, err
+			}
+			cleanedInbox[entry.ID] = true
+			deletedIDs[entry.ID] = true
+			result.Removed++
+			s.Store.Audit(ctx, "receive", fmt.Sprintf("自动清理接收目录上传原件：%s；已保留整理目录成品副本", entry.Name))
+		}
 	}
 	return result, nil
 }

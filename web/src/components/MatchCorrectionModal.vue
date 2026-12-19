@@ -81,7 +81,7 @@ const jobCtxLoading = ref(false)
 let jobCtxSeq = 0
 const showDismissConfirm = ref(false)
 const dismissDeleteLibrary = ref(true)
-const dismissDeleteInbox = ref(false)
+const dismissDeleteInbox = ref(true)
 const dismissing = ref(false)
 
 const selectedEpisodeObj = computed(() => {
@@ -129,7 +129,7 @@ function resetState(t: MatchModalTarget | null) {
   jobCtxLoading.value = false
   showDismissConfirm.value = false
   dismissDeleteLibrary.value = true
-  dismissDeleteInbox.value = false
+  dismissDeleteInbox.value = true
   dismissing.value = false
   if (!t) return
 

@@ -2,6 +2,13 @@ import type { MediaQuality } from '../api/types'
 
 export type BadgeTone = 'ok' | 'info' | 'warn' | 'danger' | 'neutral'
 
+export function uploadMethodLabel(method?: string): string {
+  if (method === 'rapid') return '秒传'
+  if (method === 'multipart') return '分片上传'
+  if (method === 'mixed') return '多种方式'
+  return '普通上传'
+}
+
 export function formatBytes(value?: number): string {
   if (!value || !Number.isFinite(value) || value <= 0) return '0 B'
   const units = ['B', 'KB', 'MB', 'GB', 'TB']

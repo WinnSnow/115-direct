@@ -43,10 +43,10 @@ const brokenPoster = ref(false)
 const STORAGE_TARGET_KEY = 'direct115.sub.delivery_target'
 const STORAGE_RES_KEY = 'direct115.sub.min_resolution'
 
-function readSavedTarget(): '115' | 'cms' {
+function readSavedTarget(): '115' | 'both' | 'cms' {
   try {
     const v = localStorage.getItem(STORAGE_TARGET_KEY)
-    if (v === 'cms' && props.cmsEnabled) return 'cms'
+    if ((v === 'cms' || v === 'both') && props.cmsEnabled) return v
   } catch {
     // ignore storage failures
   }
@@ -66,7 +66,7 @@ function readSavedRes(): number {
 const form = reactive({
   season: 0,
   min_resolution: readSavedRes(),
-  delivery_target: readSavedTarget() as '115' | 'cms',
+  delivery_target: readSavedTarget() as '115' | 'both' | 'cms',
   seed_mode: 'download_all' as 'download_all' | 'skip_existing' | 'download_latest',
   query: '',
   interval_minutes: 60,
@@ -506,7 +506,15 @@ function openManualSearch() {
                     :class="{ active: form.delivery_target === '115' }"
                     @click="form.delivery_target = '115'"
                   >
-                    115 自动入库
+                    仅 115-direct
+                  </button>
+                  <button
+                    type="button"
+                    class="filter-pill"
+                    :class="{ active: form.delivery_target === 'both' }"
+                    @click="form.delivery_target = 'both'"
+                  >
+                    双端同步 (115+CMS)
                   </button>
                   <button
                     type="button"
@@ -514,7 +522,7 @@ function openManualSearch() {
                     :class="{ active: form.delivery_target === 'cms' }"
                     @click="form.delivery_target = 'cms'"
                   >
-                    Cloud Media Sync
+                    仅 CMS
                   </button>
                 </div>
               </div>

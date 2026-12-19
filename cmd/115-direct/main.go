@@ -22,6 +22,7 @@ import (
 	"github.com/local/115-direct/internal/netproxy"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/pan115"
+	"github.com/local/115-direct/internal/qbit"
 	"github.com/local/115-direct/internal/rsssub"
 	"github.com/local/115-direct/internal/scheduler"
 	"github.com/local/115-direct/internal/secure"
@@ -128,8 +129,8 @@ func main() {
 	pan.OnRiskControl = func(reason string, until time.Time) {
 		slog.Warn("115 risk control cooldown triggered", "reason", reason, "until", until)
 		st.Log(context.Background(), "runtime", "warning", fmt.Sprintf("触发 115 防风控保护，进入冷静期至 %s：%s", until.Local().Format("15:04:05"), reason))
-		wecomHandler.NotifyAlert(context.Background(), "pan_auth", "pan:risk_control", "触发 115 防风控退避保护",
-			fmt.Sprintf("系统检测到 115 接口频控/风控信号，已自动进入冷静期至 %s，避免继续高频请求。\n原始返回：%s", until.Local().Format("15:04:05"), reason))
+		title, body := panRiskAlert(reason, until)
+		wecomHandler.NotifyAlert(context.Background(), "pan_auth", "pan:risk_control", title, body)
 	}
 	jobs.Notify = func(ctx context.Context, user, message string) {
 		if err := wecomHandler.Send(ctx, user, message); err != nil {
@@ -138,6 +139,7 @@ func main() {
 	}
 	jobs.Alert = wecomHandler.NotifyAlert
 	rssService := rsssub.NewService(st, pan, jobs, &http.Client{Transport: netproxy.New(st, "tmdb"), Timeout: 15 * time.Second})
+	rssService.CMSJellyfinHTTP = &http.Client{Transport: netproxy.New(st, "jellyfin"), Timeout: 15 * time.Second}
 	rssService.TMDB = tmdbClient
 	rssService.Alert = wecomHandler.NotifyAlert
 	rssService.Watched = jellyClient.WatchedByTMDB
@@ -152,6 +154,7 @@ func main() {
 	if !migrationReadOnly {
 		subtitleManager.Start(runCtx)
 		jobs.OnPublished = subtitleManager.Queue
+		jobs.OnOrganized = rssService.QueueCMSSync
 		jobs.Start(runCtx)
 	}
 	syncService := syncer.New(st, pan, secret, organize.DirectoryConfig{STRMPath: cfg.STRMPath(), PendingPath: cfg.PendingDir, GatewayURL: cfg.PublicURL})
@@ -179,6 +182,20 @@ func main() {
 	uploadService := uploader.New(st, pan, uploadCfg)
 	uploadService.OpenHTTP = &http.Client{Transport: netproxy.New(st, "pan"), Timeout: 30 * time.Second}
 	uploadService.OnUploaded = jobs.IngestUploaded
+	qbService := qbit.NewService(st, uploadService, jobs)
+	qbService.Alert = wecomHandler.NotifyAlert
+	rssService.QB = qbService
+	uploadService.OnFailure = func(ctx context.Context, task store.UploadTask) {
+		if qbService.IsManagedUpload(ctx, task.ID) {
+			return
+		}
+		title := "上传 115 失败"
+		if strings.Contains(task.Error, "上传已完成但本地映射失败") {
+			title = "上传后登记失败"
+		}
+		wecomHandler.NotifyAlert(ctx, "download_fail", "upload:"+task.ID, title,
+			organize.ReleaseLabel(task.Filename)+"\n请到「入库与追更 → 本地上传」查看任务并重试。")
+	}
 	if !migrationReadOnly {
 		uploadService.Start(runCtx)
 	}
@@ -221,32 +238,9 @@ func main() {
 	gateway.CMSLoader = cmsRuntime.Bridge
 
 	wecomHandler.StatusSnapshot = func(ctx context.Context) string {
-		panState := "正常"
+		panState := "115 正常"
 		if err := pan.Check(ctx); err != nil {
-			panState = "异常（" + err.Error() + "）"
-		}
-		mediaCount := 0
-		if items, err := st.ListMedia(ctx); err == nil {
-			mediaCount = len(items)
-		}
-		waiting, failed := 0, 0
-		if list, err := st.ListJobs(ctx, 200); err == nil {
-			for _, j := range list {
-				if j.Status == "waiting_match" {
-					waiting++
-				} else if j.Status == "failed" {
-					failed++
-				}
-			}
-		}
-		subEnabled, subTotal := 0, 0
-		if subs, err := st.ListSubscriptions(ctx); err == nil {
-			subTotal = len(subs)
-			for _, s := range subs {
-				if s.Enabled {
-					subEnabled++
-				}
-			}
+			panState, _ = panLoginAlert(err)
 		}
 		redirects := 0
 		for _, ev := range gateway.PlaybackEvents("") {
@@ -254,8 +248,7 @@ func main() {
 				redirects++
 			}
 		}
-		return fmt.Sprintf("【115 Direct 系统状态】\n• 115 凭证：%s\n• 媒体台账：%d 条\n• 整理任务：待匹配 %d / 失败 %d\n• 分享追更：启用 %d / 共 %d 项\n• 近期 302 放行：%d 次",
-			panState, mediaCount, waiting, failed, subEnabled, subTotal, redirects)
+		return wecomHandler.SystemStatus(ctx, panState, redirects)
 	}
 
 	syncCfg := syncer.Config{Enabled: true, IntervalMinutes: 5}
@@ -321,7 +314,7 @@ func main() {
 	sched.Register(scheduler.JobSpec{
 		ID:              "rss_subscriptions",
 		Name:            "RSS 磁力追更订阅巡检",
-		Description:     "定时聚合抓取各启用中的 BT/磁力 RSS 追更订阅，自动按规则和媒体库去重后提交 115 离线下载。",
+		Description:     "轻量唤醒检查：绑定 TMDB 的订阅按分集播出日智能排期（未到播出日不搜索，播出窗口内按订阅周期搜，缺集低频补齐，完结自动停止）；未绑定 TMDB 的订阅按固定周期巡检。",
 		Category:        "subscription",
 		DefaultEnabled:  true,
 		DefaultInterval: 30,
@@ -353,6 +346,23 @@ func main() {
 		},
 	})
 	sched.Register(scheduler.JobSpec{
+		ID:              "qb_sync",
+		Name:            "qBittorrent 协作同步与到期清理",
+		Description:     "同步带 115-direct 标签的 qB 任务进度，下载完成后自动从 SMB 挂载目录秒传/上传至 115 并整理入库，保种满设定小时数（默认 72 小时/3 天）后自动删除种子与本地目录文件。",
+		Category:        "subscription",
+		DefaultEnabled:  true,
+		DefaultInterval: 1,
+		MinInterval:     1,
+		MaxInterval:     60,
+		Run: func(ctx context.Context) (string, error) {
+			sum, err := qbService.Sync(ctx)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("检查 %d · 纳管 %d · 入列上传 %d · 已传115 %d · 到期清理 %d · 失败 %d", sum.Checked, sum.Adopted, sum.Enqueued, sum.Uploaded, sum.Cleaned, sum.Failed), nil
+		},
+	})
+	sched.Register(scheduler.JobSpec{
 		ID:              "pan_health_check",
 		Name:            "115 凭证健康巡检",
 		Description:     "定期验证 115 登录凭证有效性，一旦掉线或失效立即推送企业微信告警。",
@@ -363,8 +373,8 @@ func main() {
 		MaxInterval:     1440,
 		Run: func(ctx context.Context) (string, error) {
 			if err := pan.Check(ctx); err != nil {
-				wecomHandler.NotifyAlert(ctx, "pan_auth", "pan:auth_expired", "115 登录凭证异常",
-					"定时健康巡检检测到 115 账号凭证不可用，302 播放与同步将受影响。\n错误信息："+err.Error()+"\n请前往后台「系统设置 → 115 账号与 OAuth」重新扫码或刷新。")
+				title, body := panLoginAlert(err)
+				wecomHandler.NotifyAlert(ctx, "pan_auth", "pan:auth_expired", title, body)
 				return "", err
 			}
 			return "115 登录凭证有效，接口鉴权正常", nil
@@ -446,7 +456,7 @@ func main() {
 		sched.Start(runCtx)
 	}
 
-	api := &httpapi.Server{CMS: cmsRuntime, CMSListen: cfg.CMSLegacyAddr, GatewayListen: cfg.GatewayAddr, MigrationReadOnly: migrationReadOnly, Store: st, Pan: pan, Jobs: jobs, TMDB: tmdbClient, Jellyfin: jellyClient, Gateway: gateway, WeCom: wecomHandler, Auth: auth, Sync: syncService, Upload: uploadService, RSS: rssService, Scheduler: sched, Backup: backupMgr, STRMRoot: cfg.STRMPath(), DataDir: cfg.DataDir}
+	api := &httpapi.Server{CMS: cmsRuntime, CMSListen: cfg.CMSLegacyAddr, GatewayListen: cfg.GatewayAddr, MigrationReadOnly: migrationReadOnly, Store: st, Pan: pan, Jobs: jobs, TMDB: tmdbClient, Jellyfin: jellyClient, Gateway: gateway, WeCom: wecomHandler, Auth: auth, Sync: syncService, Upload: uploadService, RSS: rssService, QB: qbService, Scheduler: sched, Backup: backupMgr, STRMRoot: cfg.STRMPath(), DataDir: cfg.DataDir}
 	api.Subtitles = subtitleManager
 	if !migrationReadOnly {
 		if err := api.RecoverUploadSessions(context.Background()); err != nil {

@@ -176,7 +176,8 @@ func (s *Store) migrate() error {
 			skip_watched_upgrade BOOLEAN NOT NULL DEFAULT 1,
 			auto_organize BOOLEAN NOT NULL DEFAULT 1, target_cid TEXT NOT NULL DEFAULT '',
 			delivery_target TEXT NOT NULL DEFAULT '115',
-			interval_minutes INTEGER NOT NULL DEFAULT 60, enabled BOOLEAN NOT NULL DEFAULT 1,
+			interval_minutes INTEGER NOT NULL DEFAULT 60, smart_schedule BOOLEAN NOT NULL DEFAULT 1,
+			enabled BOOLEAN NOT NULL DEFAULT 1,
 			last_checked_at DATETIME, last_new_count INTEGER NOT NULL DEFAULT 0,
 			last_status TEXT NOT NULL DEFAULT 'idle', last_message TEXT NOT NULL DEFAULT '',
 			created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
@@ -193,6 +194,35 @@ func (s *Store) migrate() error {
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_rss_items_sub_hash ON rss_items(subscription_id, info_hash)`,
 		`CREATE INDEX IF NOT EXISTS idx_rss_items_status ON rss_items(status, updated_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_rss_items_hash ON rss_items(info_hash)`,
+		`CREATE TABLE IF NOT EXISTS qb_tasks (
+			hash TEXT PRIMARY KEY,
+			title TEXT NOT NULL DEFAULT '',
+			source TEXT NOT NULL DEFAULT 'manual',
+			subscription_id TEXT NOT NULL DEFAULT '',
+			tag TEXT NOT NULL DEFAULT '115-direct',
+			category TEXT NOT NULL DEFAULT '115-direct',
+			remote_path TEXT NOT NULL DEFAULT '',
+			local_path TEXT NOT NULL DEFAULT '',
+			target_cid TEXT NOT NULL DEFAULT '',
+			size_bytes INTEGER NOT NULL DEFAULT 0,
+			progress REAL NOT NULL DEFAULT 0,
+			qb_state TEXT NOT NULL DEFAULT '',
+			dlspeed INTEGER NOT NULL DEFAULT 0,
+			upspeed INTEGER NOT NULL DEFAULT 0,
+			ratio REAL NOT NULL DEFAULT 0,
+			status TEXT NOT NULL DEFAULT 'downloading',
+			upload_task_ids TEXT NOT NULL DEFAULT '[]',
+			uploaded_files INTEGER NOT NULL DEFAULT 0,
+			total_files INTEGER NOT NULL DEFAULT 0,
+			error TEXT NOT NULL DEFAULT '',
+			completed_at DATETIME,
+			uploaded_at DATETIME,
+			cleanup_at DATETIME,
+			cleaned_at DATETIME,
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_qb_tasks_status ON qb_tasks(status, updated_at DESC)`,
 	}
 	for _, statement := range statements {
 		if _, err := s.db.Exec(statement); err != nil {
@@ -444,6 +474,34 @@ func (s *Store) DeduplicateMessage(ctx context.Context, key string) (bool, error
 	}
 	n, _ := result.RowsAffected()
 	return n == 1, nil
+}
+
+// IsDedupActiveTTL reports whether key was recorded within the given TTL window.
+func (s *Store) IsDedupActiveTTL(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	if key == "" {
+		return false, errors.New("empty dedup key")
+	}
+	var createdAt time.Time
+	err := s.db.QueryRowContext(ctx, `SELECT created_at FROM message_dedup WHERE dedup_key=?`, key).Scan(&createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return time.Since(createdAt) < ttl, nil
+}
+
+// MarkDedupTTL inserts or refreshes key with the current UTC timestamp.
+func (s *Store) MarkDedupTTL(ctx context.Context, key string) error {
+	if key == "" {
+		return errors.New("empty dedup key")
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO message_dedup(dedup_key,created_at) VALUES(?,?)
+		 ON CONFLICT(dedup_key) DO UPDATE SET created_at=excluded.created_at`,
+		key, time.Now().UTC())
+	return err
 }
 
 func (s *Store) Audit(ctx context.Context, category, message string) {

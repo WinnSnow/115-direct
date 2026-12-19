@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { Check, Clock, FolderOpen, RefreshCw, ShieldAlert } from 'lucide-vue-next'
+import { Check, Clock, FolderOpen, RefreshCw, ShieldAlert, Trash2 } from 'lucide-vue-next'
 import { onMounted, reactive, ref } from 'vue'
-import { settingsApi } from '../../api/endpoints'
-import type { DirectorySettings } from '../../api/types'
+import { ingestApi, settingsApi } from '../../api/endpoints'
+import type { DirectorySettings, OrganizationOptions } from '../../api/types'
 import { navigateTo } from '../../router'
 import { isAdmin, openDirectoryPicker, pushToast, reportError } from '../../stores/app'
 
@@ -17,16 +17,84 @@ const dirs = reactive<DirectorySettings>({
 
 const loading = ref(false)
 const savingDirs = ref(false)
+const savingCleanup = ref(false)
+const cleanupBusy = ref(false)
+const orgOptions = ref<OrganizationOptions | null>(null)
+const cleanupPreset = ref<'disabled' | 'immediate' | '3' | '7' | '10' | 'custom'>('disabled')
+const cleanupDays = ref(7)
 
 async function load() {
   loading.value = true
   try {
-    const d = await settingsApi.getDirectories()
+    const [d, org] = await Promise.all([
+      settingsApi.getDirectories(),
+      settingsApi.getOrganization().catch(() => null),
+    ])
     if (d) Object.assign(dirs, d)
+    if (org) {
+      orgOptions.value = { ...org }
+      cleanupDays.value = org.receive_cleanup_days || 7
+      cleanupPreset.value =
+        org.receive_cleanup_mode === 'disabled'
+          ? 'disabled'
+          : org.receive_cleanup_mode === 'immediate'
+            ? 'immediate'
+            : [3, 7, 10].includes(org.receive_cleanup_days)
+              ? (String(org.receive_cleanup_days) as '3' | '7' | '10')
+              : 'custom'
+    }
   } catch (err) {
     reportError(err, '读取目录配置失败')
   } finally {
     loading.value = false
+  }
+}
+
+async function saveCleanupPolicy() {
+  savingCleanup.value = true
+  try {
+    const base = orgOptions.value || (await settingsApi.getOrganization())
+    const mode: OrganizationOptions['receive_cleanup_mode'] =
+      cleanupPreset.value === 'disabled'
+        ? 'disabled'
+        : cleanupPreset.value === 'immediate'
+          ? 'immediate'
+          : 'after_days'
+    let days = cleanupDays.value
+    if (cleanupPreset.value === '3' || cleanupPreset.value === '7' || cleanupPreset.value === '10') {
+      days = Number(cleanupPreset.value)
+    } else if (!days || days < 1) {
+      days = 7
+    }
+    const next: OrganizationOptions = {
+      ...base,
+      receive_cleanup_mode: mode,
+      receive_cleanup_days: days,
+    }
+    await settingsApi.put('organization', next)
+    orgOptions.value = next
+    cleanupDays.value = days
+    pushToast('115 接收目录清理策略已保存', 'ok')
+  } catch (err) {
+    reportError(err, '保存接收目录清理策略失败')
+  } finally {
+    savingCleanup.value = false
+  }
+}
+
+async function runCleanupNow() {
+  cleanupBusy.value = true
+  try {
+    const res = await ingestApi.cleanupReceived()
+    if (!res.enabled) {
+      pushToast('接收目录自动清理未开启，请先选择策略并保存', 'warn')
+    } else {
+      pushToast(`清理完成：删除 ${res.removed || 0} 项到期接收原件，跳过 ${res.skipped || 0} 项`, 'ok')
+    }
+  } catch (err) {
+    reportError(err, '清理接收目录失败')
+  } finally {
+    cleanupBusy.value = false
   }
 }
 
@@ -197,6 +265,46 @@ onMounted(() => {
         </button>
         <button type="button" class="btn btn-primary" :disabled="!isAdmin || savingDirs" @click="saveDirectories">
           <Check :size="15" /> {{ savingDirs ? '保存中…' : '保存目录设置' }}
+        </button>
+      </div>
+    </section>
+
+    <!-- 115 Inbox Retention & Auto Cleanup Policy -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">115 接收目录保留与自动清理</h2>
+          <p class="card-desc">
+            分享转存、115 离线与 qB 上传文件落地到「接收目录」并在「整理目录」生成规范成品后，按此处策略清理接收目录中的原件（只删已确认归档的项，防止 115 留双副本占空间）。
+          </p>
+        </div>
+        <button type="button" class="btn btn-sm" :disabled="!isAdmin || cleanupBusy" @click="runCleanupNow">
+          <Trash2 :size="13" /> {{ cleanupBusy ? '清理中…' : '立即清理到期项' }}
+        </button>
+      </div>
+
+      <div class="form-grid">
+        <label class="field">
+          <span class="field-label">接收目录自动清理策略</span>
+          <select v-model="cleanupPreset" class="select" :disabled="!isAdmin || loading">
+            <option value="immediate">整理完成立即删除（推荐，仅保留整理目录 1 份）</option>
+            <option value="3">整理完成后保留 3 天自动删除</option>
+            <option value="7">整理完成后保留 7 天自动删除</option>
+            <option value="10">整理完成后保留 10 天自动删除</option>
+            <option value="custom">自定义保留天数</option>
+            <option value="disabled">关闭自动清理（永久保留接收原件）</option>
+          </select>
+        </label>
+
+        <label v-if="cleanupPreset === 'custom'" class="field">
+          <span class="field-label">自定义保留天数（1–3650 天）</span>
+          <input v-model.number="cleanupDays" class="input mono" type="number" min="1" max="3650" :disabled="!isAdmin || loading" />
+        </label>
+      </div>
+
+      <div class="toolbar" style="margin-top: 14px; justify-content: flex-end">
+        <button type="button" class="btn btn-primary btn-sm" :disabled="!isAdmin || savingCleanup" @click="saveCleanupPolicy">
+          <Check :size="14" /> {{ savingCleanup ? '保存中…' : '保存清理策略' }}
         </button>
       </div>
     </section>

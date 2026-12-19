@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { Cloud, FileVideo, Folder, Plus, RefreshCw, Settings, Trash2, Upload, X } from 'lucide-vue-next'
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ingestApi } from '../../api/endpoints'
 import type { UploadConfig, UploadSession, UploadTask } from '../../api/types'
 import StatusBadge from '../../components/StatusBadge.vue'
+import UploadProgress from '../../components/UploadProgress.vue'
 import { canWrite, openDirectoryPicker, pushToast, reportError } from '../../stores/app'
-import { formatBytes, formatDateTime } from '../../utils/format'
+import { formatBytes, formatDateTime, uploadMethodLabel } from '../../utils/format'
 import SettingsUploadsTab from '../settings/SettingsUploadsTab.vue'
 
 const RESUME_KEY = 'direct-v2-upload-sessions'
@@ -22,8 +23,39 @@ const config = reactive<UploadConfig>({
 
 const overrideTargetCID = ref('')
 const overrideChannel = ref<'' | 'auto' | 'open_oauth' | 'cookie'>('')
+const taskFilter = ref<'all' | 'active' | 'completed' | 'failed'>('all')
+const hideCompleted = ref(false)
 const sessions = ref<UploadSession[]>([])
 const tasks = ref<UploadTask[]>([])
+
+const overrideDirLabel = computed(() => {
+  const cid = overrideTargetCID.value.trim()
+  if (cid) return `本次目录 · ${cid}`
+  return config.target_cid ? `默认接收目录 · ${config.target_cid}` : '未配置默认目录'
+})
+
+const taskCounts = computed(() => {
+  let active = 0
+  let completed = 0
+  let failed = 0
+  for (const t of tasks.value) {
+    if (t.status === 'completed') completed++
+    else if (t.status === 'failed') failed++
+    else active++
+  }
+  return { all: tasks.value.length, active, completed, failed }
+})
+
+const filteredTasks = computed(() => {
+  let list = tasks.value
+  if (taskFilter.value === 'active') list = list.filter(t => t.status !== 'completed' && t.status !== 'failed')
+  else if (taskFilter.value === 'completed') list = list.filter(t => t.status === 'completed')
+  else if (taskFilter.value === 'failed') list = list.filter(t => t.status === 'failed')
+  if (hideCompleted.value && taskFilter.value === 'all') {
+    list = list.filter(t => t.status !== 'completed')
+  }
+  return list
+})
 const dragging = ref(false)
 const showConfigModal = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -72,15 +104,28 @@ function canCancel(session: UploadSession): boolean {
   return ['created', 'receiving', 'ready'].includes(session.status) || (session.status === 'failed' && !session.upload_task_id)
 }
 
+let refreshId = 0
+let loadingTasks = false
+
+async function loadTasks() {
+  const id = ++refreshId
+  loadingTasks = true
+  try {
+    const response = await ingestApi.listUploads()
+    if (id === refreshId) tasks.value = response.items || []
+  } finally {
+    if (id === refreshId) loadingTasks = false
+  }
+}
+
 async function loadAll() {
-  const [cfgRes, sesRes, taskRes] = await Promise.allSettled([
+  const [cfgRes, sesRes] = await Promise.allSettled([
     ingestApi.getUploadSettings(),
     ingestApi.listUploadSessions(),
-    ingestApi.listUploads(),
+    loadTasks(),
   ])
   if (cfgRes.status === 'fulfilled') Object.assign(config, cfgRes.value)
   if (sesRes.status === 'fulfilled') sessions.value = sesRes.value.items || []
-  if (taskRes.status === 'fulfilled') tasks.value = taskRes.value.items || []
 }
 
 async function createOrResumeSession(file: File): Promise<UploadSession> {
@@ -251,9 +296,14 @@ function chooseOverrideDir() {
 
 onMounted(() => {
   void loadAll()
+  let ticks = 0
   timer = window.setInterval(() => {
-    if (!document.hidden) void loadAll()
-  }, 8000)
+    if (document.hidden || loadingTasks) return
+    if (++ticks % 4 === 0) void loadAll()
+    else if (tasks.value.some(t => t.status === 'uploading' || t.status === 'queued')) {
+      void loadTasks().catch(() => { /* Keep the last snapshot until the next poll. */ })
+    }
+  }, 2000)
 })
 
 onBeforeUnmount(() => window.clearInterval(timer))
@@ -277,10 +327,16 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <p class="field-help">基于 TUS 1.0 协议与 32 MiB 分片传输，支持网络中断和刷新后断点续传；落盘校验后自动上传至 115 并进入整理队列。</p>
 
         <div class="override-row">
-          <div class="input-group" style="flex: 1; min-width: 190px">
-            <input v-model="overrideTargetCID" class="input mono" :placeholder="`目标 CID（默认 ${config.target_cid || '未配置'}）`" />
+          <div class="up-dir-bar">
+            <span class="up-dir-pill" :class="{ custom: overrideTargetCID.trim() }" :title="overrideTargetCID.trim() || config.target_cid || ''">
+              <Cloud :size="13" />
+              <span>{{ overrideDirLabel }}</span>
+              <button v-if="overrideTargetCID.trim()" type="button" class="up-dir-clear" title="恢复默认目标目录" @click="overrideTargetCID = ''">
+                <X :size="12" />
+              </button>
+            </span>
             <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="chooseOverrideDir">
-              <Cloud :size="13" /> 选目录
+              选目录
             </button>
           </div>
           <select v-model="overrideChannel" class="select" style="width: 165px">
@@ -385,13 +441,36 @@ onBeforeUnmount(() => window.clearInterval(timer))
       <div class="card-header">
         <div>
           <h2 class="card-title">115 后台上传任务队列</h2>
-          <p class="card-desc">涵盖目录监控扫描与浏览器落盘后的 115 秒传 / 分片上传记录，支持失败单条重试</p>
+          <p class="card-desc">追踪 qB 回传、目录监控和浏览器落盘后的 115 上传进度（传输中每 2 秒刷新）。</p>
         </div>
-        <span class="badge neutral num">{{ tasks.length }} 条任务</span>
+        <div class="page-actions">
+          <div class="up-filter-seg" role="tablist" aria-label="上传状态筛选">
+            <button type="button" role="tab" class="up-seg-btn" :class="{ active: taskFilter === 'all' }" @click="taskFilter = 'all'">
+              全部 <span class="num">{{ taskCounts.all }}</span>
+            </button>
+            <button type="button" role="tab" class="up-seg-btn" :class="{ active: taskFilter === 'active' }" @click="taskFilter = 'active'">
+              进行中 <span class="num">{{ taskCounts.active }}</span>
+            </button>
+            <button type="button" role="tab" class="up-seg-btn" :class="{ active: taskFilter === 'completed' }" @click="taskFilter = 'completed'">
+              已完成 <span class="num">{{ taskCounts.completed }}</span>
+            </button>
+            <button type="button" role="tab" class="up-seg-btn" :class="{ active: taskFilter === 'failed' }" @click="taskFilter = 'failed'">
+              失败 <span class="num">{{ taskCounts.failed }}</span>
+            </button>
+          </div>
+          <button
+            v-if="taskFilter === 'all' && taskCounts.completed > 0"
+            type="button"
+            class="btn btn-sm"
+            @click="hideCompleted = !hideCompleted"
+          >
+            {{ hideCompleted ? '显示已完成' : '隐藏已完成' }}
+          </button>
+        </div>
       </div>
 
-      <div v-if="tasks.length" class="table-wrap">
-        <table class="data-table">
+      <div v-if="filteredTasks.length" class="table-wrap">
+        <table class="data-table remote-uploads">
           <thead>
             <tr>
               <th>文件名</th>
@@ -403,19 +482,20 @@ onBeforeUnmount(() => window.clearInterval(timer))
             </tr>
           </thead>
           <tbody>
-            <tr v-for="t in tasks" :key="t.id">
-              <td>
+            <tr v-for="t in filteredTasks" :key="t.id">
+              <td class="upload-name">
                 <strong>{{ t.filename }}</strong>
+                <UploadProgress v-if="t.upload_progress && t.status !== 'completed'" :progress="t.upload_progress" />
                 <div v-if="t.error" class="field-help" style="color: var(--status-danger)">{{ t.error }}</div>
                 <div v-else-if="t.remote_id" class="field-help mono">115 ID: {{ t.remote_id }}</div>
               </td>
               <td class="num">{{ formatBytes(t.size) }}</td>
               <td>
-                <span class="chip">{{ t.channel || 'auto' }}</span>
-                <span v-if="t.rapid" class="chip accent" style="margin-left: 4px">秒传</span>
+                <span class="chip">{{ t.upload_progress?.channel || t.channel || 'auto' }}</span>
+                <span v-if="t.upload_progress?.method || t.rapid" class="chip accent" style="margin-left: 4px">{{ uploadMethodLabel(t.rapid ? 'rapid' : t.upload_progress?.method) }}</span>
               </td>
               <td><StatusBadge :status="t.status" /></td>
-              <td class="num">{{ formatDateTime(t.updated_at || t.created_at) }}</td>
+              <td class="num task-date">{{ formatDateTime(t.updated_at || t.created_at) }}</td>
               <td>
                 <button
                   v-if="t.status !== 'completed' && t.status !== 'uploading'"
@@ -426,7 +506,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
                 >
                   <RefreshCw :size="13" /> 重试
                 </button>
-                <span v-else class="field-help">-</span>
+                <span v-else class="field-help no-action">-</span>
               </td>
             </tr>
           </tbody>
@@ -434,13 +514,107 @@ onBeforeUnmount(() => window.clearInterval(timer))
       </div>
       <div v-else class="empty-state">
         <Folder :size="20" />
-        <strong>暂无 115 后台上传任务</strong>
+        <strong>{{ tasks.length ? '当前筛选下暂无上传任务' : '暂无 115 后台上传任务' }}</strong>
+        <button v-if="tasks.length" type="button" class="btn btn-sm" @click="taskFilter = 'all'; hideCompleted = false">
+          显示全部 ({{ tasks.length }})
+        </button>
       </div>
     </section>
   </div>
 </template>
 
 <style scoped>
+.up-dir-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 1;
+  min-width: 190px;
+}
+
+.up-dir-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.up-dir-pill.custom {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.up-dir-clear {
+  display: inline-flex;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+}
+
+.up-filter-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--status-neutral-bg);
+  border: 1px solid var(--border-subtle);
+  gap: 2px;
+}
+
+.up-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.up-seg-btn.active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+}
+
+.upload-name {
+  min-width: 250px;
+  overflow-wrap: anywhere;
+}
+.upload-name > strong { display: block; margin-bottom: 6px; }
+
+@media (max-width: 900px) {
+  .remote-uploads, .remote-uploads tbody { display: block; }
+  .remote-uploads thead, .remote-uploads .no-action { display: none; }
+  .remote-uploads tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 12px;
+  }
+  .remote-uploads tr + tr { border-top: 1px solid var(--border-subtle); }
+  .remote-uploads td { display: block; border: 0; padding: 0; }
+  .remote-uploads .upload-name { min-width: 0; width: 100%; }
+  .remote-uploads .task-date { font-size: 12px; color: var(--text-muted); }
+}
 .sr-only-input {
   position: absolute;
   width: 1px;

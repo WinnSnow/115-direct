@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/rsssub"
@@ -13,7 +15,7 @@ import (
 
 func TestRSSSearchAndSubscriptionEndpoints(t *testing.T) {
 	st := subTestStore(t)
-	auth, err := NewAuth("admin", "secret-pass", []byte("01234567890123456789012345678901"), 3600, false)
+	auth, err := NewAuth("admin", "secret-pass", []byte("01234567890123456789012345678901"), time.Hour, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,8 +123,71 @@ func TestRSSSearchAndSubscriptionEndpoints(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("update rss sub failed: %d %s", w.Code, w.Body.String())
 	}
+	// The source picker sends only the source fields, never a reconstructed subscription.
+	before, err := st.GetRSSSubscription(t.Context(), created.Item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sources := range [][]string{{"tg", "rss:jackett"}, {}} {
+		body, _ := json.Marshal(map[string]any{"sources_set": true, "sources": sources})
+		w = doReq(http.MethodPut, "/api/v1/rss/subscriptions/"+created.Item.ID, string(body))
+		if w.Code != 200 {
+			t.Fatalf("update sources: %d %s", w.Code, w.Body.String())
+		}
+		after, err := st.GetRSSSubscription(t.Context(), created.Item.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(after.Sources, sources) || after.Enabled || after.IntervalMinutes != 120 ||
+			after.MinResolution != 2160 || after.CustomURL != feedSrv.URL || !slices.Equal(after.Groups, before.Groups) ||
+			after.LastStatus != before.LastStatus || after.LastCheckedAt == nil || !after.LastCheckedAt.Equal(*before.LastCheckedAt) {
+			t.Fatalf("source-only update changed other settings or progress: %+v", after)
+		}
+	}
 	w = doReq(http.MethodDelete, "/api/v1/rss/subscriptions/"+created.Item.ID, `{}`)
 	if w.Code != 200 {
 		t.Fatalf("delete rss sub failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 6. Save persistent custom RSS feed with passkey, verify masking + AllSources + check endpoint
+	cfgPayload, _ := json.Marshal(map[string]any{
+		"pansou_enabled": false,
+		"tg_channels":    []string{},
+		"custom_feeds": []map[string]any{{
+			"name":            "PTTime 4K",
+			"url":             feedSrv.URL + "/torrentrss.php?rows=50&passkey=SUPER_SECRET_123456",
+			"enabled":         true,
+			"default_enabled": true,
+			"strip_trackers":  true,
+		}},
+	})
+	w = doReq(http.MethodPut, "/api/v1/rss/config", string(cfgPayload))
+	if w.Code != 200 || bytes.Contains(w.Body.Bytes(), []byte("SUPER_SECRET_123456")) || !bytes.Contains(w.Body.Bytes(), []byte("passkey=********")) {
+		t.Fatalf("save custom feed config failed or leaked secret: %d %s", w.Code, w.Body.String())
+	}
+	var savedCfg struct {
+		CustomFeeds []struct {
+			ID  string `json:"id"`
+			URL string `json:"url"`
+		} `json:"custom_feeds"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &savedCfg)
+	if len(savedCfg.CustomFeeds) != 1 || savedCfg.CustomFeeds[0].ID == "" {
+		t.Fatalf("expected 1 saved custom feed, got %s", w.Body.String())
+	}
+
+	w = doReq(http.MethodGet, "/api/v1/rss/sources", "")
+	if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte("rss:"+savedCfg.CustomFeeds[0].ID)) || bytes.Contains(w.Body.Bytes(), []byte("SUPER_SECRET_123456")) {
+		t.Fatalf("sources did not include persistent feed or leaked secret: %d %s", w.Code, w.Body.String())
+	}
+
+	chkPayload, _ := json.Marshal(map[string]any{
+		"id":             savedCfg.CustomFeeds[0].ID,
+		"url":            savedCfg.CustomFeeds[0].URL,
+		"strip_trackers": true,
+	})
+	w = doReq(http.MethodPost, "/api/v1/rss/custom-feed/check", string(chkPayload))
+	if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte(`"ok":true`)) || !bytes.Contains(w.Body.Bytes(), []byte(`"count":1`)) || bytes.Contains(w.Body.Bytes(), []byte("SUPER_SECRET_123456")) {
+		t.Fatalf("check custom feed failed: %d %s", w.Code, w.Body.String())
 	}
 }

@@ -681,3 +681,112 @@ func TestMovieVersionsUnifyIntoSingleMovieDirWithNamedVersionSubfolders(t *testi
 		t.Fatalf("expected 2 version subfolders inside 怒之杀 (2026), got %+v", pan.children[workCID])
 	}
 }
+
+func TestCleanupReceivedRSSPrefixDismissedFailedAndOrphanStages(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	vault, err := secure.LoadOrCreate(filepath.Join(t.TempDir(), "master.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(dbPath, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Now()
+	pan := &copyingPan{reconcilePan: &reconcilePan{children: map[string][]pan115.Entry{
+		"inbox": {
+			{ID: "stage-rss-done", Name: "[接收中-rss-abc123def456] 小城良方 S01E01", Directory: true, CreatedAt: now.Add(-8 * 24 * time.Hour)},
+			{ID: "stage-dismissed", Name: "通往遥远过去的阶梯 (1995) [接收中-badjob01]", Directory: true, CreatedAt: now.Add(-10 * time.Minute)},
+			{ID: "stage-fail-empty", Name: "小城良方 E29 [接收中-fail0001]", Directory: true, CreatedAt: now.Add(-10 * time.Minute)},
+			{ID: "stage-fail-fresh", Name: "刚失败任务 [接收中-fail0002]", Directory: true, CreatedAt: now.Add(-10 * time.Minute)},
+			{ID: "stage-rss-orphan", Name: "[接收中-rss-deadbeef0001] 已取消离线", Directory: true, CreatedAt: now.Add(-2 * time.Hour)},
+			{ID: "stage-rss-active", Name: "[接收中-rss-livefeed0002] 下载中离线", Directory: true, CreatedAt: now.Add(-2 * time.Hour)},
+		},
+		"stage-rss-done":   {{ID: "rss-f1", Name: "Show.S01E01.mkv", Size: 100}},
+		"stage-dismissed":  {{ID: "bad-f1", Name: "Wrong.Movie.mkv", Size: 100}},
+		"stage-fail-empty": {},
+		"stage-fail-fresh": {{ID: "retry-f1", Name: "Keep.For.Retry.mkv", Size: 100}},
+		"stage-rss-orphan": {},
+		"stage-rss-active": {},
+		"lib-show":         {{ID: "lib-f1", Name: "Show.S01E01.mkv", Size: 100}},
+	}}}
+
+	cfg := DirectoryConfig{InboxCID: "inbox", LibraryCID: "library"}
+	if err := st.PutSetting(ctx, "directories", cfg); err != nil {
+		t.Fatal(err)
+	}
+	opts := DefaultOptions()
+	opts.ReceiveCleanupMode = "after_days"
+	opts.ReceiveCleanupDays = 7
+	if err := st.PutSetting(ctx, "organization", opts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create transfer jobs
+	jobs := []*store.TransferJob{
+		{ID: "rss-1122334455667788", Source: "rss", Status: "completed", StageCID: "stage-rss-done", Title: "小城良方"},
+		{ID: "badjob01xxxx", Source: "wecom", Status: "dismissed", StageCID: "stage-dismissed", Title: "塔尔萨之王"},
+		{ID: "fail0001xxxx", Source: "wecom", Status: "failed", StageCID: "stage-fail-empty", Title: "小城良方"},
+		{ID: "fail0002xxxx", Source: "wecom", Status: "failed", StageCID: "stage-fail-fresh", Title: "刚失败任务"},
+	}
+	for _, j := range jobs {
+		if err := st.CreateJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpdateJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PutSetting(ctx, "placement:rss-1122334455667788", placement{CID: "lib-show"}); err != nil {
+		t.Fatal(err)
+	}
+	// Backdate completed RSS job beyond 7 days
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	if _, err := rawDB.ExecContext(ctx, `UPDATE transfer_jobs SET created_at=? WHERE id=?`, now.Add(-8*24*time.Hour), "rss-1122334455667788"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mark stage-rss-active as an active downloading RSS item
+	if err := st.PutRSSItem(ctx, &store.RSSItem{
+		ID:             "ri-livefeed0002",
+		SubscriptionID: "manual",
+		InfoHash:       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Title:          "下载中离线",
+		Status:         "downloading",
+		StageCID:       "stage-rss-active",
+		CreatedAt:      now.Add(-2 * time.Hour),
+		UpdatedAt:      now.Add(-2 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewService(st, pan, nil, nil, cfg)
+	res, err := s.CleanupReceived(ctx)
+	if err != nil {
+		t.Fatalf("CleanupReceived failed: %v", err)
+	}
+	deleted := map[string]bool{}
+	for _, id := range pan.deletes {
+		deleted[id] = true
+	}
+	for _, want := range []string{"stage-rss-done", "stage-dismissed", "stage-fail-empty", "stage-rss-orphan"} {
+		if !deleted[want] {
+			t.Fatalf("expected %s to be deleted; deletes=%v res=%+v", want, pan.deletes, res)
+		}
+	}
+	for _, keep := range []string{"stage-fail-fresh", "stage-rss-active"} {
+		if deleted[keep] {
+			t.Fatalf("expected %s to be preserved; deletes=%v res=%+v", keep, pan.deletes, res)
+		}
+	}
+	if res.Removed != 4 {
+		t.Fatalf("expected Removed=4, got %+v", res)
+	}
+}

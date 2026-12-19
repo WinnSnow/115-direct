@@ -58,6 +58,7 @@ type Client struct {
 	cachedUserIDs  []string
 	cachedUsersAt  time.Time
 	watchedCache   map[string]watchedCacheEntry
+	presenceCache  map[string]presenceCacheEntry
 }
 
 func NewClient(loader func(context.Context) (Config, error)) *Client {

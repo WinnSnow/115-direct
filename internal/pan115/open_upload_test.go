@@ -24,7 +24,8 @@ func TestOpenUploaderRapidUpload(t *testing.T) {
 	if err := os.WriteFile(path, []byte("movie"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	result, err := (&OpenUploader{HTTP: server.Client(), BaseURL: server.URL, Creds: OpenCredentials{AccessToken: "access"}}).Upload(context.Background(), path, "42", "movie.mkv")
+	ctx := WithUploadProgress(t.Context(), func(p UploadProgress) { t.Fatal("rapid upload emitted OSS progress", p) })
+	result, err := (&OpenUploader{HTTP: server.Client(), BaseURL: server.URL, Creds: OpenCredentials{AccessToken: "access"}}).Upload(ctx, path, "42", "movie.mkv")
 	if err != nil {
 		t.Fatal(err)
 	}

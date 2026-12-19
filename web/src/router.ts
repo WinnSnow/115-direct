@@ -1,11 +1,11 @@
 import { reactive } from 'vue'
 
 export type RouteSection = 'dashboard' | 'ingest' | 'library' | 'policies' | 'observability' | 'settings' | 'demo'
-export type IngestTab = 'transfers' | 'subscriptions' | 'offline' | 'uploads' | 'sync'
+export type IngestTab = 'transfers' | 'subscriptions' | 'offline' | 'qbit' | 'uploads' | 'sync'
 export type LibraryTab = 'records' | 'files' | 'attention'
 export type PoliciesTab = 'version' | 'templates' | 'classification' | 'subtitles' | 'scheduler'
 export type ObservabilityTab = 'diagnose' | 'health' | 'playback' | 'logs'
-export type SettingsTab = 'pan' | 'jellyfin' | 'tmdb' | 'wecom' | 'system' | 'users'
+export type SettingsTab = 'pan' | 'qbit' | 'jellyfin' | 'tmdb' | 'wecom' | 'system' | 'users'
 
 export interface RouteState {
   section: RouteSection
@@ -15,12 +15,12 @@ export interface RouteState {
 
 const VALID_TABS: Record<RouteSection, string[]> = {
   dashboard: [''],
-  ingest: ['transfers', 'subscriptions', 'offline', 'uploads', 'sync'],
+  ingest: ['transfers', 'subscriptions', 'offline', 'qbit', 'uploads', 'sync'],
   library: ['records', 'files', 'attention'],
   policies: ['version', 'templates', 'classification', 'subtitles', 'scheduler'],
   observability: ['diagnose', 'health', 'playback', 'logs'],
-  settings: ['pan', 'jellyfin', 'tmdb', 'wecom', 'system', 'users'],
-  demo: ['frost', 'obsidian', 'linear'],
+  settings: ['pan', 'qbit', 'jellyfin', 'tmdb', 'wecom', 'system', 'users'],
+  demo: ['subscriptions', 'transfers', 'frost', 'obsidian', 'linear'],
 }
 
 // Map legacy URLs seamlessly onto the consolidated 6-menu IA so bookmarks never 404.

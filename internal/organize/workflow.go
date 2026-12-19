@@ -366,12 +366,21 @@ func (s *Service) buildPlan(ctx context.Context, c DirectoryConfig, r OrganizeRe
 			}
 		}
 		if l.Mode == "upload" && l.OutputPath == "" {
-			upload, err := s.previewUploadArchive(ctx, c, *m, *l, category, sub)
+			relSlash := filepath.ToSlash(rel)
+			relDir := filepath.Dir(relSlash)
+			var extraDirs []string
+			if relDir != "." && relDir != "/" && relDir != "" {
+				extraDirs = strings.Split(relDir, "/")
+			}
+			ext := filepath.Ext(m.Name)
+			stem := strings.TrimSuffix(filepath.Base(relSlash), filepath.Ext(relSlash))
+			targetName := safeName(stem) + ext
+			upload, err := s.previewUploadArchive(ctx, c, *m, *l, category, sub, extraDirs, targetName)
 			if err != nil {
 				return nil, err
 			}
 			item.Upload = upload
-			item.Link.SourcePath = filepath.Join(c.PendingPath, strings.TrimSuffix(upload.Relative, filepath.Ext(upload.Relative))+".strm")
+			item.Link.SourcePath = filepath.Join(c.PendingPath, strings.TrimSuffix(filepath.FromSlash(upload.Relative), filepath.Ext(upload.Relative))+".strm")
 		}
 		if o.Mode == "move" {
 			for _, old := range links {
@@ -631,7 +640,11 @@ func (s *Service) finishModern(ctx context.Context, c DirectoryConfig, j *store.
 		if err != nil {
 			j.Status = "waiting_match"
 			j.Error = err.Error()
-			return s.Store.UpdateJob(ctx, j)
+			if err := s.Store.UpdateJob(ctx, j); err != nil {
+				return err
+			}
+			s.notifyWaitingMatch(ctx, j, nil)
+			return nil
 		}
 		p = *plan
 		if err := s.Store.PutSetting(ctx, "organize_plan:"+j.ID, p); err != nil {
@@ -644,7 +657,7 @@ func (s *Service) finishModern(ctx context.Context, c DirectoryConfig, j *store.
 	if err != nil {
 		return fail(err)
 	}
-	if j.Source == "rss" && len(items) > 0 {
+	if (j.Source == "rss" || j.Source == "local") && len(items) > 0 {
 		s.renameCloudLibraryEntries(ctx, items)
 	}
 	if len(items) > 0 {
@@ -661,8 +674,11 @@ func (s *Service) finishModern(ctx context.Context, c DirectoryConfig, j *store.
 	if err := s.Store.UpdateJob(ctx, j); err != nil {
 		return err
 	}
-	if j.Source == "wecom" || j.Source == "web" || j.Source == "rss" {
+	if j.Source == "wecom" || j.Source == "web" || j.Source == "rss" || j.Source == "local" {
 		s.notifyOrganized(ctx, j, d, items)
+	}
+	if s.Options(ctx).ReceiveCleanupMode == "immediate" && j.StageCID != "" && j.Source != "local" && j.Source != "scrape" {
+		_, _ = s.cleanupReceivedLocked(ctx)
 	}
 	return nil
 }

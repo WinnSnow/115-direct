@@ -148,8 +148,21 @@ func TestCookieMultipartStreamsPartsAndCompletesWithCallback(t *testing.T) {
 	c := driver.New(driver.WithClient(client))
 	params := &driver.UploadOSSParams{Bucket: "fixture-bucket", Object: "fixture-object"}
 	params.Callback.Callback = `{"callbackUrl":"https://fixture.invalid"}`
-	if err := uploadCookieMultipart(context.Background(), c, client, file, params, "fixture.mkv", size); err != nil {
+	var last int64
+	var firstPart, secondPart bool
+	ctx := WithUploadProgress(t.Context(), func(p UploadProgress) {
+		if !p.Multipart || p.Total != size || p.Bytes < last || p.Bytes > size {
+			t.Fatalf("bad multipart progress %+v after %d", p, last)
+		}
+		firstPart = firstPart || (p.Bytes > 0 && p.Bytes < 16<<20)
+		secondPart = secondPart || (p.Bytes > 16<<20 && p.Bytes < size)
+		last = p.Bytes
+	})
+	if err := uploadCookieMultipart(ctx, c, client, file, params, "fixture.mkv", size); err != nil {
 		t.Fatal(err)
+	}
+	if last != size || !firstPart || !secondPart {
+		t.Fatalf("missing in-part progress first=%t second=%t bytes=%d", firstPart, secondPart, last)
 	}
 	if total != size || parts != 2 || !completed {
 		t.Fatalf("parts=%d bytes=%d completed=%v", parts, total, completed)

@@ -286,20 +286,64 @@ func autoAlignItemsWithTMDB(ctx context.Context, client TMDBClient, tmdbID int64
 			continue
 		}
 
-		// Apply the resolved mapping to all items belonging to rawS.
+		// Build per-episode air dates and upper bound so outlier items mixing season + absolute
+		// numbering (e.g. "S03E94" alongside "S03E38") are NOT blindly shifted to impossible episodes (S01E163).
+		tmdbAirByNum := make(map[int]time.Time, len(tmdbEps))
+		maxKnownEp := 0
+		for _, te := range tmdbEps {
+			tmdbAirByNum[te.num] = te.airDate
+			if te.num > maxKnownEp {
+				maxKnownEp = te.num
+			}
+		}
+		for _, sd := range details.Seasons {
+			if sd.Number == targetSeason && sd.EpisodeCount > maxKnownEp {
+				maxKnownEp = sd.EpisodeCount
+			}
+		}
+		if details.LastEpisode != nil && details.LastEpisode.Season == targetSeason && details.LastEpisode.Episode > maxKnownEp {
+			maxKnownEp = details.LastEpisode.Episode
+		}
+		if details.NextEpisode != nil && details.NextEpisode.Season == targetSeason && details.NextEpisode.Episode > maxKnownEp {
+			maxKnownEp = details.NextEpisode.Episode
+		}
+
+		// Apply the resolved mapping to valid items belonging to rawS.
+		applied := 0
 		for _, it := range items {
 			if !it.Parsed.HasEpisode || it.Parsed.RawSeason != rawS {
 				continue
 			}
+			mappedEp := it.Parsed.RawEpisode + bestDelta
+			mappedEnd := it.Parsed.RawEpisodeEnd + bestDelta
+			if maxKnownEp > 0 && mappedEp > maxKnownEp+10 {
+				continue
+			}
+			if it.PubDate != nil {
+				checkEp := mappedEnd
+				if checkEp <= 0 {
+					checkEp = mappedEp
+				}
+				if airDate, ok := tmdbAirByNum[checkEp]; ok {
+					diffDays := math.Abs(it.PubDate.UTC().Sub(airDate).Hours() / 24.0)
+					if diffDays > 30 {
+						continue
+					}
+				}
+			}
 			it.Parsed.Season = targetSeason
-			it.Parsed.Episode = it.Parsed.RawEpisode + bestDelta
-			it.Parsed.EpisodeEnd = it.Parsed.RawEpisodeEnd + bestDelta
+			it.Parsed.Episode = mappedEp
+			it.Parsed.EpisodeEnd = mappedEnd
 			it.Parsed.Mapped = it.Parsed.Season != it.Parsed.RawSeason || it.Parsed.Episode != it.Parsed.RawEpisode
 			if it.Parsed.EpisodeEnd > it.Parsed.Episode {
 				it.Parsed.EpisodeLabel = fmt.Sprintf("S%02dE%02d-E%02d", it.Parsed.Season, it.Parsed.Episode, it.Parsed.EpisodeEnd)
 			} else {
 				it.Parsed.EpisodeLabel = fmt.Sprintf("S%02dE%02d", it.Parsed.Season, it.Parsed.Episode)
 			}
+			applied++
+		}
+		if applied == 0 {
+			continue
 		}
 
 		mappings = append(mappings, AutoAlignMapping{

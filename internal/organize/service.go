@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/tmdb"
@@ -46,6 +47,7 @@ type Service struct {
 	Defaults      DirectoryConfig
 	Refresh       func(context.Context) error
 	OnPublished   func(...string)
+	OnOrganized   func(ctx context.Context, job *store.TransferJob, details *tmdb.Details, media []store.MediaEntry)
 	Watched       func(ctx context.Context, kind string, tmdbID int64) store.WatchedState
 	Notify        func(context.Context, string, string)
 	Alert         func(ctx context.Context, category, dedupKey, title, body string)
@@ -394,11 +396,7 @@ func (s *Service) process(ctx context.Context, id string) error {
 			}
 		}
 		_ = s.Store.UpdateJob(context.Background(), job)
-		s.notify(job, "整理失败", err.Error())
-		if s.Alert != nil && (job.Sender == "" || job.Source == "inbox") {
-			title := first(job.Title, job.ShareURL, job.ID)
-			s.Alert(context.Background(), "organize_fail", "fail:"+job.ID, "媒体整理失败", fmt.Sprintf("任务：%s\n原因：%s", title, err.Error()))
-		}
+		s.notifyFailure(job)
 		return err
 	}
 	var cfg DirectoryConfig
@@ -499,6 +497,7 @@ func (s *Service) process(ctx context.Context, id string) error {
 			receiving.Selected = selection.Snapshot.Files
 		}
 		if err := s.receiveShareUpdate(ctx, job, receiving); err != nil {
+			s.cleanupEmptyStage(ctx, job)
 			return fail(err)
 		}
 		entries, err := s.Pan.List(ctx, job.StageCID)
@@ -530,6 +529,7 @@ func (s *Service) process(ctx context.Context, id string) error {
 		job.StageCID = stageCID
 		_ = s.Store.UpdateJob(ctx, job)
 		if err := s.Pan.ReceiveShare(ctx, snapshot, job.ShareCode, stageCID); err != nil {
+			s.cleanupEmptyStage(ctx, job)
 			return fail(err)
 		}
 		entries, err := s.waitReceived(ctx, stageCID, len(snapshot.Entries))
@@ -590,7 +590,12 @@ func (s *Service) process(ctx context.Context, id string) error {
 		for _, file := range entries {
 			if _, episodic := parseEpisode(file.Entry.Name); classify(file.Entry.Name) == Video && episodic {
 				job.Status, job.Error = "waiting_match", "文件包含明确季集标记，与电影类型冲突，请选择电视剧"
-				return s.Store.UpdateJob(ctx, job)
+				job.Candidates = nil
+				if err := s.Store.UpdateJob(ctx, job); err != nil {
+					return err
+				}
+				s.notifyWaitingMatch(ctx, job, nil)
+				return nil
 			}
 		}
 	}
@@ -606,7 +611,7 @@ func (s *Service) process(ctx context.Context, id string) error {
 		if err := s.Store.UpdateJob(ctx, job); err != nil {
 			return err
 		}
-		if job.Source == "wecom" || job.Source == "web" || job.Source == "rss" {
+		if job.Source == "wecom" || job.Source == "web" || job.Source == "rss" || job.Source == "local" {
 			s.notifyOrganized(ctx, job, details, nil)
 		}
 		return nil
@@ -743,6 +748,17 @@ func (s *Service) persistDirectCloudLinks(ctx context.Context, job *store.Transf
 		}
 	}
 	return nil
+}
+
+func (s *Service) cleanupEmptyStage(ctx context.Context, job *store.TransferJob) {
+	if job == nil || job.StageCID == "" || s.Pan == nil {
+		return
+	}
+	if entries, err := s.Pan.List(ctx, job.StageCID); err == nil && len(entries) == 0 {
+		if err := s.Pan.Delete(ctx, job.StageCID); err == nil {
+			job.StageCID = ""
+		}
+	}
 }
 
 func temporaryStageName(snapshot *pan115.ShareSnapshot, jobID string) string {
@@ -973,7 +989,9 @@ func (s *Service) resolve(ctx context.Context, job *store.TransferJob, files []s
 	if !ok {
 		job.Status = "waiting_match"
 		job.Error = "TMDB 匹配置信度不足，需要手工指定"
-		_ = s.Store.UpdateJob(ctx, job)
+		if err := s.Store.UpdateJob(ctx, job); err != nil {
+			return nil, err
+		}
 		s.notifyWaitingMatch(ctx, job, candidates)
 		return nil, nil
 	}
@@ -1282,7 +1300,7 @@ func (s *Service) writeSTRM(ctx context.Context, cfg DirectoryConfig, media stor
 
 func (s *Service) notify(job *store.TransferJob, title, body string) {
 	if s.Notify != nil && job.Source != "inbox" && job.Sender != "" {
-		s.Notify(context.Background(), job.Sender, title+"\n"+body)
+		s.Notify(context.Background(), job.Sender, notice.Text(title, body))
 	}
 }
 

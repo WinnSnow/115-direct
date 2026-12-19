@@ -42,8 +42,10 @@ type Service struct {
 	mu            sync.Mutex
 	cfgMu         sync.RWMutex
 	oauthMu       sync.Mutex
+	transfers     sync.Map // upload ID -> *transferMeter, only while the provider is running
 	seen          map[string]fileState
 	OnUploaded    func(context.Context, *pan115.UploadResult, string) error
+	OnFailure     func(context.Context, store.UploadTask)
 	OpenHTTP      *http.Client
 }
 
@@ -308,7 +310,7 @@ func (s *Service) scan(ctx context.Context) error {
 
 func ignored(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
-	return ext == ".part" || ext == ".tmp" || ext == ".crdownload" || ext == ".download" || strings.HasPrefix(filepath.Base(path), ".")
+	return ext == ".part" || ext == ".tmp" || ext == ".crdownload" || ext == ".download" || ext == ".!qb" || strings.HasPrefix(filepath.Base(path), ".")
 }
 
 func (s *Service) prepare(ctx context.Context, path string, info os.FileInfo, cfg Config) (*store.UploadTask, error) {
@@ -391,29 +393,53 @@ func (s *Service) run(ctx context.Context, id string) error {
 	if task.Status == "completed" {
 		return nil
 	}
-	task.Status, task.Attempts, task.Error = "uploading", task.Attempts+1, ""
+	wasRetry := task.Status == "retry"
+	recordFailure := func(message string) {
+		task.Status, task.Error = "retry", message
+		if err := s.Store.UpdateUploadTask(ctx, task); err == nil && !wasRetry && ctx.Err() == nil && s.OnFailure != nil {
+			s.OnFailure(ctx, *task)
+		}
+	}
+	// An earlier attempt can have a valid 115 receipt even when the local STRM
+	// write failed. Resume only the registration step on restart or manual retry.
+	resume := task.RemoteID != "" && task.FinishedAt != nil
+	task.Status, task.Error = "uploading", ""
+	if !resume {
+		task.Attempts++
+	}
 	if err := s.Store.UpdateUploadTask(ctx, task); err != nil {
 		return err
 	}
-	result, channel, err := s.upload(ctx, task)
-	if err != nil {
-		task.Status, task.Error, task.Channel = "retry", err.Error(), channel
-		_ = s.Store.UpdateUploadTask(ctx, task)
-		return err
-	}
-	now := time.Now().UTC()
-	task.Status, task.RemoteID, task.PickCode, task.Rapid, task.Channel, task.FinishedAt = "completed", result.RemoteID, result.PickCode, result.Rapid, channel, &now
-	if err := s.Store.UpdateUploadTask(ctx, task); err != nil {
-		return err
-	}
-	if s.OnUploaded != nil {
-		if err := s.OnUploaded(ctx, result, task.Filename); err != nil {
-			task.Status, task.Error = "retry", "上传已完成但本地映射失败: "+err.Error()
-			_ = s.Store.UpdateUploadTask(ctx, task)
+	result := &pan115.UploadResult{RemoteID: task.RemoteID, PickCode: task.PickCode, SHA1: task.SHA1, Size: task.Size, Rapid: task.Rapid}
+	if !resume {
+		result, task.Channel, err = s.upload(ctx, task)
+		if err != nil {
+			recordFailure(err.Error())
+			return err
+		}
+		now := time.Now().UTC()
+		task.RemoteID, task.PickCode, task.Rapid, task.FinishedAt = result.RemoteID, result.PickCode, result.Rapid, &now
+		// Persist the receipt before invoking the callback. Other workers should
+		// see "completed" only after local registration has succeeded.
+		if err := s.Store.UpdateUploadTask(ctx, task); err != nil {
 			return err
 		}
 	}
-	s.Store.Audit(ctx, "upload", fmt.Sprintf("上传完成：%s（通道 %s，%s）", task.Filename, channel, rapidLabel(result.Rapid)))
+	if s.OnUploaded != nil {
+		if err := s.OnUploaded(ctx, result, task.Filename); err != nil {
+			recordFailure("上传已完成但本地映射失败: " + err.Error())
+			return err
+		}
+	}
+	task.Status = "completed"
+	if err := s.Store.UpdateUploadTask(ctx, task); err != nil {
+		return err
+	}
+	if resume {
+		s.Store.Audit(ctx, "upload", "已复用 115 上传记录，完成本地登记："+task.Filename)
+	} else {
+		s.Store.Audit(ctx, "upload", fmt.Sprintf("上传完成：%s（通道 %s，%s）", task.Filename, task.Channel, rapidLabel(result.Rapid)))
+	}
 	return nil
 }
 
@@ -425,6 +451,7 @@ func rapidLabel(v bool) string {
 }
 
 func (s *Service) upload(ctx context.Context, task *store.UploadTask) (*pan115.UploadResult, string, error) {
+	defer s.transfers.Delete(task.ID)
 	channel := strings.TrimSpace(task.Channel)
 	if channel == "" {
 		channel = strings.TrimSpace(s.Config().Channel)
@@ -471,7 +498,8 @@ func (s *Service) upload(ctx context.Context, task *store.UploadTask) (*pan115.U
 		if s.Pan != nil {
 			u.List = s.Pan.List
 		}
-		result, err := u.UploadWithDigest(ctx, task.LocalPath, task.TargetCID, task.Filename, reuseSHA1, reusePreSHA1)
+		openCtx := s.trackTransfer(ctx, task.ID, "open_oauth")
+		result, err := u.UploadWithDigest(openCtx, task.LocalPath, task.TargetCID, task.Filename, reuseSHA1, reusePreSHA1)
 		if err == nil {
 			return result, "open_oauth", nil
 		}
@@ -480,6 +508,7 @@ func (s *Service) upload(ctx context.Context, task *store.UploadTask) (*pan115.U
 		}
 		slog.Warn("Open OAuth upload failed in auto mode; falling back to Cookie channel", "task", task.ID, "error", err)
 	}
+	ctx = s.trackTransfer(ctx, task.ID, "cookie")
 	if du, ok := s.Pan.(pan115.DigestUploader); ok {
 		result, err := du.UploadWithDigest(ctx, task.LocalPath, task.TargetCID, task.Filename, reuseSHA1, reusePreSHA1)
 		return result, "cookie", err

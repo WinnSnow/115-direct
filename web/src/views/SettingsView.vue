@@ -3,6 +3,7 @@ import {
   Archive,
   Activity,
   Cloud,
+  Download,
   Film,
   FolderTree,
   GitMerge,
@@ -23,6 +24,7 @@ import SettingsDirectoriesTab from './settings/SettingsDirectoriesTab.vue'
 import SettingsJellyfinTab from './settings/SettingsJellyfinTab.vue'
 import SettingsPlaybackPlugin from './settings/SettingsPlaybackPlugin.vue'
 import SettingsPanTab from './settings/SettingsPanTab.vue'
+import SettingsQBTab from './settings/SettingsQBTab.vue'
 import SettingsTMDBTab from './settings/SettingsTMDBTab.vue'
 import SettingsUsersTab from './settings/SettingsUsersTab.vue'
 import SettingsWeComTab from './settings/SettingsWeComTab.vue'
@@ -35,6 +37,7 @@ interface SettingsNavItem {
 
 const navItems: SettingsNavItem[] = [
   { id: 'pan', label: '115 与目录' },
+  { id: 'qbit', label: 'qB 下载器' },
   { id: 'jellyfin', label: 'Jellyfin 与 302' },
   { id: 'tmdb', label: 'TMDB 与缓存' },
   { id: 'wecom', label: '企业微信与告警' },
@@ -69,6 +72,7 @@ watch(
 function iconFor(id: SettingsTab) {
   const map = {
     pan: Cloud,
+    qbit: Download,
     jellyfin: Tv,
     tmdb: Film,
     wecom: MessageSquare,
@@ -87,7 +91,7 @@ function iconFor(id: SettingsTab) {
           <span class="module-emblem slate" aria-hidden="true"><Settings :size="18" /></span>
           <div class="module-hero-copy">
             <h1 class="module-hero-title">系统设置与集成中心</h1>
-            <p class="module-hero-sub">统一管理 115 账号与挂载目录、Jellyfin 302、TMDB 识别缓存、企业微信告警、网络备份与角色权限。</p>
+            <p class="module-hero-sub">统一管理 115 账号与挂载目录、qBittorrent 协作下载器、Jellyfin 302、TMDB 识别缓存、企业微信告警、网络备份与角色权限。</p>
           </div>
         </div>
       </div>
@@ -142,7 +146,10 @@ function iconFor(id: SettingsTab) {
       <SettingsDirectoriesTab v-else />
     </div>
 
-    <!-- 2. Jellyfin & 302 -->
+    <!-- 2. qBittorrent Downloader -->
+    <SettingsQBTab v-else-if="activeTab === 'qbit'" />
+
+    <!-- 3. Jellyfin & 302 -->
     <div v-else-if="activeTab === 'jellyfin'" class="settings-panel-stack">
       <div v-if="isAdmin" class="toolbar">
         <div class="sub-seg-bar" role="group" aria-label="Jellyfin 设置分组">

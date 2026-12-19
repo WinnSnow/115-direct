@@ -3,99 +3,140 @@ package organize
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/tmdb"
 )
 
 func (s *Service) notifyOrganized(ctx context.Context, job *store.TransferJob, details *tmdb.Details, media []store.MediaEntry) {
+	if len(media) > 0 && s.OnOrganized != nil {
+		s.OnOrganized(ctx, job, details, media)
+	}
 	if s.Notify == nil && s.Alert == nil {
 		return
 	}
-	if job.Sender == "" && (s.Alert == nil || len(media) == 0) {
+	if len(media) == 0 {
+		// Only the original sender needs a receipt for a no-op.
+		year := 0
+		if details.Kind == "movie" {
+			year = details.Year
+		}
+		s.notify(job, "媒体库已有", notice.Name(details.Title, year)+"\n本次未新增视频。")
 		return
 	}
-	body := fmt.Sprintf("《%s》这次整理了 %d 个视频，可以去媒体库看看了。", details.Title, len(media))
-	if len(media) == 0 {
-		body = fmt.Sprintf("《%s》媒体库里已经有了，这次没有需要添加的新视频。", details.Title)
-	} else if details.Kind == "tv" {
-		seasons := map[int]map[int]bool{}
-		unknown := 0
-		for _, item := range media {
-			ep, ok := parseEpisode(filepath.Base(item.STRMPath))
-			if !ok {
-				ep, ok = parseEpisode(item.Name)
-			}
-			// Saved matching information includes manual season/episode corrections
-			// and still works when a custom filename omits episode markers.
-			if s.Store != nil && item.RemoteID != "" {
-				if link, err := s.Store.MediaLink(ctx, item.RemoteID); err == nil && link.Kind == "tv" && link.TMDBID == details.ID && link.Episode > 0 {
-					ep, ok = Episode{link.Season, link.Episode, link.EpisodeEnd}, true
-				}
-			}
-			if ep.End == 0 {
-				ep.End = ep.Start
-			}
-			if !ok || ep.Season < 0 || ep.Season > 99 || ep.Start < 1 || ep.End < ep.Start || ep.End > 999 {
-				unknown++
-				continue
-			}
-			if seasons[ep.Season] == nil {
-				seasons[ep.Season] = map[int]bool{}
-			}
-			for number := ep.Start; number <= ep.End; number++ {
-				seasons[ep.Season][number] = true
-			}
-		}
-		if summary := organizedEpisodes(seasons); summary != "" {
-			body = fmt.Sprintf("《%s》%s整理好了", details.Title, summary)
-			if unknown > 0 {
-				body += fmt.Sprintf("，另外还整理了 %d 个视频", unknown)
-			}
-			body += "，可以去媒体库看看了。"
-		}
+	title := "剧集已入库"
+	if details.Kind == "movie" {
+		title = "电影已入库"
 	}
+	body := s.mediaSummary(ctx, details, media)
 	if job.Sender != "" {
-		s.notify(job, "整理好了", body)
-	} else if s.Alert != nil && len(media) > 0 {
-		s.Alert(context.Background(), "ingest_done", "done:"+job.ID, "新片入库完成", body)
+		s.notify(job, title, body)
+	} else if s.Alert != nil {
+		s.Alert(context.Background(), "ingest_done", "done:"+job.ID, title, body)
 	}
 }
 
-func (s *Service) notifyWaitingMatch(_ context.Context, job *store.TransferJob, candidates []tmdb.Candidate) {
-	lines := []string{job.Error}
-	if title := strings.TrimSpace(job.Title); title != "" {
-		lines = append(lines, "待识别对象："+title)
-	}
-	if len(candidates) > 0 {
-		lines = append(lines, "可直接回复编号（1~5）确认匹配：")
-		limit := len(candidates)
-		if limit > 5 {
-			limit = 5
-		}
-		for i := 0; i < limit; i++ {
-			c := candidates[i]
-			kind := "电影"
-			if c.Kind == "tv" {
-				kind = "剧集"
-			}
-			yr := ""
-			if c.Year > 0 {
-				yr = fmt.Sprintf(" (%d)", c.Year)
-			}
-			lines = append(lines, fmt.Sprintf("%d. [%s] %s%s · TMDB %d", i+1, kind, c.Title, yr, c.ID))
-		}
-	}
-	body := strings.Join(lines, "\n")
+func (s *Service) notifyProblem(job *store.TransferJob, prefix, title, body string) {
 	if job.Sender != "" && job.Source != "inbox" {
-		s.notify(job, "需要手工整理", body)
+		s.notify(job, title, body)
 	} else if s.Alert != nil {
-		s.Alert(context.Background(), "organize_fail", "match:"+job.ID, "需要确认 TMDB 匹配", body)
+		s.Alert(context.Background(), "organize_fail", prefix+job.ID, title, body)
 	}
+}
+
+func (s *Service) notifyFailure(job *store.TransferJob) {
+	if s.Alert == nil && s.Notify == nil {
+		return
+	}
+	text := "请到「入库与追更 → 分享转存」查看任务详情并重试。"
+	switch {
+	case strings.Contains(job.Error, "暂存目录暂无文件"):
+		text = "暂存目录为空。请确认 115 下载完成后重试整理。"
+	case strings.Contains(job.Error, "尚未配置"):
+		text = "请检查接收目录和整理目录的设置后重试。"
+	case strings.Contains(job.Error, "没有可整理的媒体文件"):
+		text = "未找到视频，请检查源文件后重试。"
+	case isTerminalShareExpiredErr(job.Error):
+		text = "分享已失效，请更换分享链接。"
+	case strings.Contains(job.Error, "限流") || strings.Contains(job.Error, "冷静期"):
+		text = "115 已限流，请在限制解除后重试。"
+	case strings.Contains(job.Error, "超时") || strings.Contains(job.Error, "timeout") || strings.Contains(job.Error, "deadline exceeded"):
+		text = "连接超时，请检查网络后重试。"
+	}
+	s.notifyProblem(job, "fail:", "整理失败", s.jobLabel(context.Background(), job)+"\n"+text)
+}
+
+func (s *Service) notifyWaitingMatch(ctx context.Context, job *store.TransferJob, candidates []tmdb.Candidate) {
+	if s.Notify == nil && s.Alert == nil {
+		return
+	}
+	if len(candidates) == 0 {
+		reason := "未找到匹配结果。"
+		switch {
+		case strings.Contains(job.Error, "电影类型冲突"):
+			reason = "包含季集信息，请选择剧集。"
+		case !strings.Contains(job.Error, "置信度") && job.Error != "":
+			reason = "请核对作品和季集信息。"
+		}
+		s.notifyProblem(job, "match:", "请手动匹配", s.jobLabel(ctx, job)+"\n"+reason+"\n打开「入库与追更 → 分享转存」，选择「人工选 TMDB」。")
+		return
+	}
+	limit := min(5, len(candidates))
+	var lines []string
+	options := make([]string, limit)
+	for i, c := range candidates[:limit] {
+		options[i] = strconv.Itoa(i + 1)
+		lines = append(lines, fmt.Sprintf("%d. %s", i+1, notice.Candidate(c.Title, c.Kind, c.Year)))
+	}
+	reply := strings.Join(options, " 或 ")
+	if limit > 2 {
+		reply = fmt.Sprintf("1–%d 中的一个编号", limit)
+	}
+	if s.Store != nil {
+		pending, err := s.Store.ListWaitingMatchJobs(ctx, job.Sender, 2)
+		if err == nil && len(pending) > 1 {
+			lines = append([]string{"待匹配 " + s.jobLabel(ctx, job)}, lines...)
+			reply = fmt.Sprintf("「确认 %s 1」选择第 1 项，末位可换为其他候选编号", job.ID)
+		}
+	}
+	lines = append(lines, "回复 "+reply+"，确认后继续整理。")
+	s.notifyProblem(job, "match:", "请确认影片", strings.Join(lines, "\n"))
+}
+
+// ShareReceipt formats a direct reply without changing the submission result
+// returned to the web UI or echoing the original share link.
+func (s *Service) ShareReceipt(ctx context.Context, job *store.TransferJob) string {
+	if job.Duplicate {
+		switch job.Status {
+		case "completed", "cleaned":
+			if strings.Contains(job.SubmissionMessage, "没有新增") {
+				return notice.Text("分享暂无更新", ReleaseLabel(job.Title)+"\n未发现新增或变更的视频。")
+			}
+			if strings.Contains(job.SubmissionMessage, "检查间隔") {
+				return notice.Text("分享已转存", "仍在检查间隔内。发送「检查更新 分享链接」可立即核对。")
+			}
+			return notice.Text("分享已转存", "无需重复发送。")
+		case "failed":
+			return notice.Text("分享转存失败", "请到「入库与追更 → 分享转存」重试原任务。")
+		case "waiting_match":
+			return notice.Text("分享待匹配", "请先确认影片，无需重复转存。")
+		default:
+			return notice.Text("分享正在处理", "无需重复提交。")
+		}
+	}
+	title := "已提交 115 分享转存"
+	if job.ShareUpdate {
+		title = "已提交 115 增量转存"
+	}
+	var sel shareSelection
+	if s.Store != nil {
+		_ = s.Store.GetSetting(ctx, "share_selection:"+job.ID, &sel)
+	}
+	return notice.Text(title, s.shareSummary(ctx, job, "", sel))
 }
 
 func organizedEpisodes(seasons map[int]map[int]bool) string {

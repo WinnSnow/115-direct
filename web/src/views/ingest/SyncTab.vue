@@ -91,10 +91,9 @@ onBeforeUnmount(() => window.clearInterval(timer))
     <section class="card">
       <div class="card-header">
         <div>
-          <span class="page-kicker">LIBRARY SYNC ENGINE</span>
           <h2 class="card-title">115 整理目录 → 本地 STRM 同步</h2>
           <p class="card-desc">
-            增量同步仅发现新增或变更视频；全量校准递归核对源缺失（仅标记不可用并入待审队列，绝不自动删除云端文件）。
+            增量仅扫描新增/变更；全量核对源缺失（仅入待审，绝不自动删除云端文件）。
           </p>
         </div>
         <div class="page-actions">
@@ -126,6 +125,9 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <div class="metric-tile">
           <span>源不可用</span>
           <strong class="num" :style="{ color: status.unavailable > 0 ? 'var(--status-warn)' : undefined }">{{ status.unavailable }}</strong>
+          <button v-if="status.unavailable > 0" type="button" class="btn btn-ghost btn-sm" style="align-self: flex-start; padding-left: 0" @click="navigateTo('library', 'attention')">
+            去待审处理 ›
+          </button>
         </div>
         <div class="metric-tile">
           <span>定时计划</span>
@@ -160,25 +162,25 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <table class="data-table">
           <thead>
             <tr>
-              <th>记录 ID</th>
-              <th>模式</th>
-              <th>触发方式</th>
-              <th>扫描 / 新增 / 不可用</th>
               <th>状态</th>
+              <th>模式</th>
               <th>开始时间</th>
+              <th>扫描 / 新增 / 不可用</th>
+              <th>触发方式</th>
+              <th>记录 ID</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="rec in records" :key="rec.id">
-              <td class="mono">{{ rec.id }}</td>
-              <td><span class="chip">{{ rec.mode === 'full' ? '全量校准' : '增量同步' }}</span></td>
-              <td>{{ rec.trigger === 'manual' ? '手动' : rec.trigger === 'schedule' ? '定时' : rec.trigger }}</td>
-              <td class="num">{{ rec.files }} / {{ rec.created }} / {{ rec.unavailable }}</td>
               <td>
                 <StatusBadge :status="rec.status" />
                 <div v-if="rec.error" class="field-help" style="color: var(--status-danger)">{{ rec.error }}</div>
               </td>
+              <td><span class="chip">{{ rec.mode === 'full' ? '全量校准' : '增量同步' }}</span></td>
               <td class="num">{{ formatDateTime(rec.started_at) }}</td>
+              <td class="num">{{ rec.files }} / {{ rec.created }} / {{ rec.unavailable }}</td>
+              <td>{{ rec.trigger === 'manual' ? '手动' : rec.trigger === 'schedule' ? '定时' : rec.trigger }}</td>
+              <td class="mono" style="opacity: 0.72" :title="rec.id">{{ rec.id.length > 14 ? `${rec.id.slice(0, 12)}…` : rec.id }}</td>
             </tr>
           </tbody>
         </table>
@@ -199,7 +201,6 @@ onBeforeUnmount(() => window.clearInterval(timer))
       <div class="modal-panel narrow" role="dialog" aria-modal="true" aria-label="确认全量同步">
         <div class="modal-header">
           <div>
-            <span class="page-kicker">FULL RECONCILIATION</span>
             <h2 class="card-title">确认执行全量同步？</h2>
           </div>
           <button type="button" class="btn btn-ghost btn-icon" @click="fullSyncDialog = false"><X :size="16" /></button>

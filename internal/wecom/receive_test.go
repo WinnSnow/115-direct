@@ -80,7 +80,7 @@ func TestEncryptedTextAndLinkCallbacksSubmitSharesAndDeduplicate(t *testing.T) {
 				if i == 0 {
 					select {
 					case reply := <-replies:
-						if !strings.Contains(reply, "链接收到了") {
+						if reply != "【115 Direct · 已提交 115 分享转存】\n《Show》 · 1 个视频" {
 							t.Fatalf("unexpected reply: %s", reply)
 						}
 					case <-time.After(3 * time.Second):

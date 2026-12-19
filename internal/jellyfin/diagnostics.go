@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/store"
 )
@@ -117,7 +118,7 @@ func (g *Gateway) recordDelivery(r *http.Request, id, mode string, status int, r
 	}
 	e := PlaybackEvent{Time: time.Now().UTC(), MediaID: id, Client: client, Entry: mediaRoutePath(r.URL.Path), Mode: mode, Status: status, CDNHost: host, Cache: result.Cache, Attempts: result.Attempts, ProbeStatus: result.ProbeStatus, Stage: result.Stage}
 	g.addEvent(e)
-	g.trackDeliveryAlert(id, mode, client, result.Stage)
+	g.trackDeliveryAlert(mode, client, result.Stage)
 	if g.Store != nil {
 		elapsedMs := result.DownloadDuration.Milliseconds()
 		if elapsedMs == 0 && result.ProbeDuration > 0 {
@@ -138,7 +139,7 @@ func (g *Gateway) recordDelivery(r *http.Request, id, mode string, status int, r
 	g.Store.Audit(r.Context(), "playback", fmt.Sprintf("%s media=%s client=%s status=%d cdn=%s stage=%s", mode, id, e.Client, status, host, result.Stage))
 }
 
-func (g *Gateway) trackDeliveryAlert(mediaID, mode, client, stage string) {
+func (g *Gateway) trackDeliveryAlert(mode, client, stage string) {
 	if g.OnAlert == nil {
 		return
 	}
@@ -153,8 +154,15 @@ func (g *Gateway) trackDeliveryAlert(mediaID, mode, client, stage string) {
 	}
 	g.mu.Unlock()
 	if streak >= 3 {
-		go g.OnAlert(context.Background(), "playback_fail", "gateway:link_failed", "302 播放链路连续失败",
-			fmt.Sprintf("已连续 %d 次 302 直链签发失败。\n最近媒体：%s\n客户端：%s\n失败阶段：%s\n请前往「链路诊断中心」检查 115 账号凭证与网络状态。", streak, mediaID, client, stage))
+		last := "获取直链失败"
+		if stage == "cdn_probe" {
+			last = "直链连通性检查失败"
+		}
+		if name := notice.Line(client); name != "" {
+			last = name + " " + last
+		}
+		go g.OnAlert(context.Background(), "playback_fail", "gateway:link_failed", fmt.Sprintf("播放直链连续失败 %d 次", streak),
+			"最近一次 · "+last+"\n请到「诊断与观测 → 链路诊断」检查账号和网络。")
 	}
 }
 

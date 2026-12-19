@@ -65,7 +65,15 @@ func (s *Server) uploads(w http.ResponseWriter, r *http.Request) {
 		}
 		items = filtered
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	type taskView struct {
+		store.UploadTask
+		Progress uploader.Progress `json:"upload_progress"`
+	}
+	views := make([]taskView, 0, len(items))
+	for _, item := range items {
+		views = append(views, taskView{item, s.Upload.Progress(item)})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": views})
 }
 
 func (s *Server) retryUpload(w http.ResponseWriter, r *http.Request) {

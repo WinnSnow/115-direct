@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/scheduler"
@@ -34,7 +35,7 @@ func subTestStore(t *testing.T) *store.Store {
 
 func TestSubscriptionsSchedulerAndWebhookEndpoints(t *testing.T) {
 	st := subTestStore(t)
-	auth, err := NewAuth("admin", "secret-pass", []byte("01234567890123456789012345678901"), 3600, false)
+	auth, err := NewAuth("admin", "secret-pass", []byte("01234567890123456789012345678901"), time.Hour, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +158,7 @@ func TestMediaPosterLocalLookup(t *testing.T) {
 	if err := os.WriteFile(epSTRM, []byte("http://direct:9096/direct/demo\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	auth, err := NewAuth("admin", "secret-pass", []byte("01234567890123456789012345678901"), 3600, false)
+	auth, err := NewAuth("admin", "secret-pass", []byte("01234567890123456789012345678901"), time.Hour, false)
 	if err != nil {
 		t.Fatal(err)
 	}

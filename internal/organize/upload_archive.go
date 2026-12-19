@@ -16,12 +16,14 @@ import (
 )
 
 type uploadArchivePlan struct {
-	OriginalID  string `json:"original_id"`
-	ParentID    string `json:"parent_id"`
-	Category    string `json:"category"`
-	Subcategory string `json:"subcategory"`
-	Relative    string `json:"relative"`
-	Size        int64  `json:"size"`
+	OriginalID  string   `json:"original_id"`
+	ParentID    string   `json:"parent_id"`
+	Category    string   `json:"category"`
+	Subcategory string   `json:"subcategory"`
+	ExtraDirs   []string `json:"extra_dirs,omitempty"`
+	TargetName  string   `json:"target_name,omitempty"`
+	Relative    string   `json:"relative"`
+	Size        int64    `json:"size"`
 }
 type uploadArchiveStep struct {
 	Config    DirectoryConfig `json:"config"`
@@ -31,7 +33,7 @@ type uploadArchiveStep struct {
 	OldPath   string          `json:"old_path"`
 }
 
-func (s *Service) previewUploadArchive(ctx context.Context, c DirectoryConfig, m store.MediaEntry, l store.MediaLink, category, sub string) (*uploadArchivePlan, error) {
+func (s *Service) previewUploadArchive(ctx context.Context, c DirectoryConfig, m store.MediaEntry, l store.MediaLink, category, sub string, extraDirs []string, targetName string) (*uploadArchivePlan, error) {
 	if c.LibraryCID == "" || c.LibraryCID == c.InboxCID || sub == "" {
 		return nil, fmt.Errorf("上传分类需要有效的115整理目录及二级分类")
 	}
@@ -55,7 +57,26 @@ func (s *Service) previewUploadArchive(ctx context.Context, c DirectoryConfig, m
 	if !validCloudName(m.Name) {
 		return nil, fmt.Errorf("上传文件名称无效")
 	}
-	rel := filepath.Join(category, sub, m.Name)
+	cleanDirs := make([]string, 0, len(extraDirs))
+	for _, seg := range extraDirs {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if !validCloudName(seg) {
+			return nil, fmt.Errorf("上传整理子目录名称无效: %s", seg)
+		}
+		cleanDirs = append(cleanDirs, seg)
+	}
+	finalName := strings.TrimSpace(targetName)
+	if finalName == "" || !validCloudName(finalName) {
+		finalName = m.Name
+	}
+	parts := make([]string, 0, 2+len(cleanDirs)+1)
+	parts = append(parts, category, sub)
+	parts = append(parts, cleanDirs...)
+	parts = append(parts, finalName)
+	rel := filepath.Join(parts...)
 	path := filepath.Join(c.PendingPath, strings.TrimSuffix(rel, filepath.Ext(rel))+".strm")
 	if err := checkDestination(c.PendingPath, path); err != nil {
 		return nil, err
@@ -65,7 +86,16 @@ func (s *Service) previewUploadArchive(ctx context.Context, c DirectoryConfig, m
 			return nil, fmt.Errorf("分类待整理目标已存在或不可访问")
 		}
 	}
-	return &uploadArchivePlan{OriginalID: m.RemoteID, ParentID: task.TargetCID, Category: category, Subcategory: sub, Relative: rel, Size: task.Size}, nil
+	return &uploadArchivePlan{
+		OriginalID:  m.RemoteID,
+		ParentID:    task.TargetCID,
+		Category:    category,
+		Subcategory: sub,
+		ExtraDirs:   cleanDirs,
+		TargetName:  finalName,
+		Relative:    filepath.ToSlash(rel),
+		Size:        task.Size,
+	}, nil
 }
 
 func (s *Service) archiveUploadItem(ctx context.Context, c DirectoryConfig, jobID string, item *PlanItem) error {
@@ -146,13 +176,19 @@ func (s *Service) resumeUploadArchive(ctx context.Context, e *store.Execution) (
 		if err != nil {
 			return err
 		}
+		for _, seg := range a.ExtraDirs {
+			target, err = s.ensureDir(ctx, target, seg)
+			if err != nil {
+				return err
+			}
+		}
 		step.TargetCID = target
 		children, err := s.Pan.List(ctx, target)
 		if err != nil {
 			return err
 		}
 		for _, child := range children {
-			if child.Name == step.Item.Media.Name {
+			if child.Name == step.Item.Media.Name || (a.TargetName != "" && child.Name == a.TargetName) {
 				return fmt.Errorf("115分类目标同名项已存在，请核对关联")
 			}
 		}
@@ -170,7 +206,8 @@ func (s *Service) resumeUploadArchive(ctx context.Context, e *store.Execution) (
 		}
 		matches := []pan115.Entry{}
 		for _, child := range children {
-			if !child.Directory && child.Name == step.Item.Media.Name && child.Size == a.Size && strings.EqualFold(child.SHA1, step.Item.Media.SHA1) {
+			nameMatch := child.Name == step.Item.Media.Name || (a.TargetName != "" && child.Name == a.TargetName)
+			if !child.Directory && nameMatch && child.Size == a.Size && strings.EqualFold(child.SHA1, step.Item.Media.SHA1) {
 				matches = append(matches, child)
 			}
 		}
@@ -178,6 +215,13 @@ func (s *Service) resumeUploadArchive(ctx context.Context, e *store.Execution) (
 			return fmt.Errorf("115分类复制结果尚未确认，重试只核对，不重复复制")
 		}
 		step.Copy = matches[0]
+		if a.TargetName != "" && step.Copy.Name != a.TargetName {
+			if err := s.Pan.Rename(ctx, step.Copy.ID, a.TargetName); err != nil {
+				s.Store.Log(ctx, "library", "warning", fmt.Sprintf("115 上传成品重命名跳过（保留原名 %s）：%s", step.Copy.Name, err.Error()))
+			} else {
+				step.Copy.Name = a.TargetName
+			}
+		}
 		if err := set("copied"); err != nil {
 			return err
 		}
@@ -186,6 +230,9 @@ func (s *Service) resumeUploadArchive(ctx context.Context, e *store.Execution) (
 		m := step.Item.Media
 		m.RemoteID = step.Copy.ID
 		m.PickCode = step.Copy.PickCode
+		if step.Copy.Name != "" {
+			m.Name = step.Copy.Name
+		}
 		m.RemotePath = a.Relative
 		l := *step.Item.Previous
 		l.RemoteID = m.RemoteID
@@ -233,6 +280,14 @@ func (s *Service) resumeUploadArchive(ctx context.Context, e *store.Execution) (
 		}
 		if err := set("completed"); err != nil {
 			return err
+		}
+		if s.Options(ctx).ReceiveCleanupMode == "immediate" && a.OriginalID != "" && a.OriginalID != step.Copy.ID {
+			if delErr := s.Pan.Delete(ctx, a.OriginalID); delErr != nil {
+				s.Store.Log(ctx, "receive", "warning", fmt.Sprintf("整理已完成但立即删除接收原件 %s 失败（可稍后重试清理）：%s", a.OriginalID, delErr.Error()))
+			} else {
+				s.Store.Audit(ctx, "receive", fmt.Sprintf("整理完成立即清理接收原件 %s，仅保留整理目录成品 %s", a.OriginalID, a.Relative))
+				return nil
+			}
 		}
 		s.Store.Audit(ctx, "library", fmt.Sprintf("上传分类归档 %s；接收原件 %s 保留，分类副本 %s，待整理 %s", a.Relative, a.OriginalID, step.Copy.ID, step.Item.Link.SourcePath))
 	}

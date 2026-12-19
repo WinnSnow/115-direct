@@ -62,9 +62,9 @@ func TestUploadedMovieArchiveAndRecoveryKeepPlaybackAndReception(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := filepath.Join(c.PendingPath, "电影", "动画电影", "Renegade.Immortal.2026.2160p.strm")
-			if plan.Items[0].Link.SourcePath != want || !strings.Contains(plan.Items[0].Link.OutputPath, "电影/动画电影") || pan.copies != 0 {
-				t.Fatal("preview mutated or path incorrect")
+			want := filepath.Join(c.PendingPath, "电影", "动画电影", "仙逆剧场版：弑仙之战 (2026)", "仙逆剧场版：弑仙之战 (2026) - 2160P - 2160P [v-"+stableSuffix("uploaded")+"].strm")
+			if plan.Items[0].Link.SourcePath != want || !strings.Contains(plan.Items[0].Link.OutputPath, "电影/动画电影/仙逆剧场版：弑仙之战 (2026)") || pan.copies != 0 {
+				t.Fatalf("preview mutated or path incorrect: got=%q want=%q out=%q", plan.Items[0].Link.SourcePath, want, plan.Items[0].Link.OutputPath)
 			}
 			_, err = s.executePlan(ctx, c, jobs[0].ID, plan)
 			if interrupted {
@@ -111,5 +111,67 @@ func TestUploadedMovieArchiveAndRecoveryKeepPlaybackAndReception(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUploadedTVCanonicalPlacementImmediateCleanupAndWeComNotify(t *testing.T) {
+	s, c, base := modernFixture(t)
+	ctx := context.Background()
+	pan := &copyingPan{reconcilePan: base}
+	s.Pan = pan
+
+	opts := DefaultOptions()
+	opts.Mode = "hardlink"
+	opts.ReceiveCleanupMode = "immediate"
+	if err := s.Store.PutSetting(ctx, "organization", opts); err != nil {
+		t.Fatal(err)
+	}
+
+	var alertTitle, alertBody string
+	s.Alert = func(_ context.Context, _, _, title, body string) {
+		alertTitle, alertBody = title, body
+	}
+
+	name := "The.Demon.Hunter.S01E02.2160p.WEB-DL-FLUX.mkv"
+	base.children["inbox"] = append(base.children["inbox"], pan115.Entry{
+		ID: "uploaded-ep2", ParentID: "inbox", Name: name, Size: 456, SHA1: "DEF999", PickCode: "pick-ep2",
+	})
+	if err := s.Store.CreateUploadTask(ctx, &store.UploadTask{
+		ID: "up-ep2", RemoteID: "uploaded-ep2", Filename: name, Size: 456, SHA1: "DEF999", Status: "completed", TargetCID: "inbox",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.IngestUploaded(ctx, &pan115.UploadResult{
+		RemoteID: "uploaded-ep2", PickCode: "pick-ep2", SHA1: "DEF999", Size: 456,
+	}, name); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := s.Store.OrganizationJobs(ctx)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("expected 1 local job, got %+v %v", jobs, err)
+	}
+	d := &tmdb.Details{ID: 229192, Kind: "tv", Title: "沧元图", Year: 2023, OriginalLanguage: "zh", GenreIDs: []int{16}}
+	if err := s.finishModern(ctx, c, &jobs[0], OrganizeRequest{IDs: []string{"uploaded-ep2"}, Kind: "tv", TMDBID: d.ID}, d, func(err error) error { return err }); err != nil {
+		t.Fatal(err)
+	}
+	m, err := s.Store.GetMediaByRemoteID(ctx, "copy-uploaded-ep2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRemote := "电视剧/国漫/沧元图 (2023)/Season 01/沧元图 - S01E02 - 第 2 集.mkv"
+	if m.RemotePath != wantRemote {
+		t.Fatalf("expected canonical cloud remote_path %q, got %q", wantRemote, m.RemotePath)
+	}
+	deletedOrig := false
+	for _, id := range base.deletes {
+		if id == "uploaded-ep2" {
+			deletedOrig = true
+		}
+	}
+	if !deletedOrig {
+		t.Fatalf("expected immediate cleanup to delete inbox original uploaded-ep2, deletes=%v", base.deletes)
+	}
+	if alertTitle != "剧集已入库" || alertBody != "《沧元图》第 1 季第 2 集 · 4K" {
+		t.Fatalf("expected WeCom ingest alert for local upload, got title=%q body=%q", alertTitle, alertBody)
 	}
 }

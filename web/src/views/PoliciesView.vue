@@ -39,7 +39,7 @@ const options = reactive<OrganizationOptions>({
   episode_regex: '',
 })
 
-const cleanupPreset = ref<'disabled' | '3' | '7' | '10' | 'custom'>('disabled')
+const cleanupPreset = ref<'disabled' | 'immediate' | '3' | '7' | '10' | 'custom'>('disabled')
 const savingOptions = ref(false)
 const cleanupBusy = ref(false)
 
@@ -81,9 +81,11 @@ async function loadAll() {
     cleanupPreset.value =
       options.receive_cleanup_mode === 'disabled'
         ? 'disabled'
-        : [3, 7, 10].includes(options.receive_cleanup_days)
-          ? (String(options.receive_cleanup_days) as '3' | '7' | '10')
-          : 'custom'
+        : options.receive_cleanup_mode === 'immediate'
+          ? 'immediate'
+          : [3, 7, 10].includes(options.receive_cleanup_days)
+            ? (String(options.receive_cleanup_days) as '3' | '7' | '10')
+            : 'custom'
   }
   if (clsRes.status === 'fulfilled' && clsRes.value) {
     classification.movie_root = clsRes.value.movie_root || '电影'
@@ -100,7 +102,12 @@ async function loadAll() {
 async function saveOptions() {
   savingOptions.value = true
   try {
-    options.receive_cleanup_mode = cleanupPreset.value === 'disabled' ? 'disabled' : 'after_days'
+    options.receive_cleanup_mode =
+      cleanupPreset.value === 'disabled'
+        ? 'disabled'
+        : cleanupPreset.value === 'immediate'
+          ? 'immediate'
+          : 'after_days'
     if (cleanupPreset.value === '3' || cleanupPreset.value === '7' || cleanupPreset.value === '10') {
       options.receive_cleanup_days = Number(cleanupPreset.value)
     } else if (options.receive_cleanup_days < 1) {
@@ -434,7 +441,7 @@ onMounted(() => void loadAll())
         <div class="card-header">
           <div>
             <h2 class="card-title">115 接收目录到期清理</h2>
-            <p class="card-desc">仅清理已完成且存在已验证 115 分类副本的接收暂存目录，默认关闭；每小时自动检查一次。</p>
+            <p class="card-desc">仅清理已完成整理且在 115 整理目录存在已验证副本的接收暂存目录与上传原件；选「整理完成立即删除」可避免 115 占用双倍空间。</p>
           </div>
           <button type="button" class="btn btn-sm" :disabled="!isAdmin || cleanupBusy" @click="runCleanupNow">
             <Trash2 :size="13" /> {{ cleanupBusy ? '清理中…' : '立即清理到期目录' }}
@@ -445,6 +452,7 @@ onMounted(() => void loadAll())
             <span class="field-label">自动清理计划</span>
             <select v-model="cleanupPreset" class="select" :disabled="!isAdmin">
               <option value="disabled">关闭自动清理</option>
+              <option value="immediate">整理完成立即删除（仅保留整理目录 1 份）</option>
               <option value="3">完成后 3 天自动清理</option>
               <option value="7">完成后 7 天自动清理</option>
               <option value="10">完成后 10 天自动清理</option>

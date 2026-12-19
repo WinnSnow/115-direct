@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/local/115-direct/internal/notice"
+	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/tmdb"
@@ -34,6 +36,16 @@ func AlertEnabled(cfg Config, category string) bool {
 		return boolDefaultTrue(cfg.AlertPlaybackFail)
 	case "organize_fail":
 		return boolDefaultTrue(cfg.AlertOrganizeFail)
+	case "download_fail":
+		if cfg.AlertDownloadFail == nil {
+			// Respect installations that previously opted out of task failures.
+			return boolDefaultTrue(cfg.AlertOrganizeFail)
+		}
+		return *cfg.AlertDownloadFail
+	case "qb_download_done":
+		return cfg.NotifyQBDownloadDone
+	case "qb_upload_done":
+		return cfg.NotifyQBUploadDone
 	case "ingest_done":
 		return boolDefaultTrue(cfg.NotifyIngestDone)
 	default:
@@ -84,13 +96,24 @@ func (h *Handler) NotifyAlert(ctx context.Context, category, dedupKey, title, bo
 			targets = append(targets, targetApp{name: app.Name, cfg: appCfg})
 		}
 	}
+	// Keep the outcome of completion reminders discoverable without storing
+	// recipients, credentials or the original message body.
+	recordCompletion := h.Store != nil && (category == "qb_upload_done" || category == "qb_download_done" || (category == "ingest_done" && strings.HasPrefix(dedupKey, "done:")))
+	summary := ""
+	if recordCompletion {
+		label, _, _ := strings.Cut(body, "\n")
+		summary = strings.TrimSpace(notice.Line(title) + " " + notice.Line(label))
+	}
 	if len(targets) == 0 {
+		if recordCompletion {
+			h.Store.Audit(ctx, "wecom", "没有启用此提醒的可用应用，已跳过推送："+summary)
+		}
 		return
 	}
 	cooldown := 5 * time.Minute
 	if category == "pan_auth" || category == "playback_fail" {
 		cooldown = 30 * time.Minute
-	} else if category == "ingest_done" {
+	} else if category == "ingest_done" || category == "qb_download_done" || category == "qb_upload_done" {
 		cooldown = 0
 	}
 	if dedupKey != "" && cooldown > 0 {
@@ -113,10 +136,20 @@ func (h *Handler) NotifyAlert(ctx context.Context, category, dedupKey, title, bo
 		h.alertCooldowns[dedupKey] = now
 		h.mu.Unlock()
 	}
-	content := strings.TrimSpace(fmt.Sprintf("【115 Direct · %s】\n%s", strings.TrimSpace(title), strings.TrimSpace(body)))
+	content := notice.Text(title, body)
 	for _, t := range targets {
-		if err := h.sendWithConfig(ctx, t.cfg, AlertRecipients(t.cfg), content); err != nil && h.Store != nil {
-			h.Store.Log(context.Background(), "wecom", "warning", fmt.Sprintf("企业微信(%s)主动告警推送失败：%s", t.name, err.Error()))
+		err := h.sendWithConfig(ctx, t.cfg, AlertRecipients(t.cfg), content)
+		if h.Store == nil {
+			continue
+		}
+		if err != nil {
+			detail := err.Error()
+			if recordCompletion {
+				detail = summary + " · " + detail
+			}
+			h.Store.Log(context.Background(), "wecom", "warning", fmt.Sprintf("企业微信(%s)主动告警推送失败：%s", notice.Line(t.name), detail))
+		} else if recordCompletion {
+			h.Store.Audit(ctx, "wecom", fmt.Sprintf("企业微信(%s)接口已接受推送：%s", notice.Line(t.name), summary))
 		}
 	}
 }
@@ -141,8 +174,11 @@ func (h *Handler) SendTestAlertForApp(ctx context.Context, appID string) error {
 		return fmt.Errorf("请先为应用「%s」保存完整的 CorpID、AgentID 与 Secret", appName)
 	}
 	recipients := AlertRecipients(cfg)
-	msg := fmt.Sprintf("【115 Direct · %s 通道测试】\n推送时间：%s\n接收对象：%s\n通道已连通，后续消息与链接推送将通过此企业微信应用送达。",
-		appName, time.Now().Format("2006-01-02 15:04:05"), recipients)
+	audience := fmt.Sprintf("%d 位成员", len(strings.Split(recipients, "|")))
+	if recipients == "@all" {
+		audience = "全部成员"
+	}
+	msg := notice.Text("推送测试成功", fmt.Sprintf("%s · %s · %s", notice.Line(appName), audience, time.Now().Format("1 月 2 日 15:04")))
 	return h.sendWithConfig(ctx, cfg, recipients, msg)
 }
 
@@ -155,13 +191,13 @@ func (h *Handler) handleCommand(ctx context.Context, sender, raw string) bool {
 	switch lower {
 	case "/帮助", "帮助", "/help", "help":
 		h.reply(ctx, sender, strings.Join([]string{
-			"【115 Direct 企微指令】",
+			"【115 Direct · 企微指令】",
 			"• 发送 115 分享链接：自动转存并刮削整理",
 			"• 发送 magnet: / ed2k:// 链接：直接提交 115 离线下载到接收目录",
 			"• 检查更新 <分享链接>：立即核对新集并增量转存",
-			"• 回复 1~9 或「确认 1」：确认最新待匹配影片的 TMDB 候选",
+			"• 按候选编号回复，多项待匹配时发送「确认 任务编号 选项」",
 			"• /状态：查看 115 凭证、媒体库、追更与 302 运行概览",
-			"• /追更：查看当前启用中的分享追更订阅列表",
+			"• /追更：查看 115 分享追更及最近检查结果",
 		}, "\n"))
 		return true
 	case "/状态", "状态", "/status":
@@ -200,7 +236,7 @@ func (h *Handler) handleCommand(ctx context.Context, sender, raw string) bool {
 func (h *Handler) handleOfflineLinks(ctx context.Context, sender string, links []string) {
 	provider, ok := h.Pan.(pan115.OfflineProvider)
 	if !ok || provider == nil {
-		h.reply(ctx, sender, "当前 115 接口尚未就绪，暂不支持离线下载。")
+		h.reply(ctx, sender, notice.Text("离线下载未提交", "115 服务未就绪，请稍后重试。"))
 		return
 	}
 	targetCID := ""
@@ -209,82 +245,113 @@ func (h *Handler) handleOfflineLinks(ctx context.Context, sender string, links [
 	}
 	if _, err := provider.AddOfflineTasks(ctx, links, targetCID); err != nil {
 		h.audit(ctx, "企业微信离线下载提交失败："+err.Error())
-		h.reply(ctx, sender, "115 离线下载提交失败："+err.Error())
+		h.reply(ctx, sender, notice.Text("115 离线下载提交失败", "请检查链接和 115 登录状态后重试。"))
 		return
 	}
+	destination := "115 接收目录"
+	if targetCID == "" {
+		destination = "115 默认目录"
+	}
 	h.audit(ctx, fmt.Sprintf("企业微信已提交 %d 条 115 离线下载任务 -> CID=%s", len(links), targetCID))
-	h.reply(ctx, sender, fmt.Sprintf("已提交 %d 条离线下载任务至 115 接收目录。秒离或下载完成后可点击「网盘整理」或等待定时整理自动入库。", len(links)))
+	h.reply(ctx, sender, notice.Text("已提交 115 离线下载", fmt.Sprintf("共 %d 条 · %s\n下载完成后可点击「网盘整理」。", len(links), destination)))
 }
 
 func (h *Handler) handleConfirmCandidate(ctx context.Context, sender, jobID string, pick int) {
+	reply := func(title, body string) { h.reply(ctx, sender, notice.Text(title, body)) }
 	if h.Store == nil || h.Jobs == nil {
-		h.reply(ctx, sender, "整理服务尚未就绪，暂无法确认匹配。")
+		reply("匹配服务未就绪", "请稍后重试。")
 		return
 	}
 	var target *store.TransferJob
 	if jobID != "" {
 		j, err := h.Store.GetJob(ctx, jobID)
-		if err != nil {
-			h.reply(ctx, sender, "未找到对应任务："+jobID)
+		if err != nil || (j.Sender != "" && j.Sender != sender) {
+			reply("未找到匹配任务", "请检查消息中的任务编号。")
 			return
 		}
 		target = j
 	} else {
 		jobs, err := h.Store.ListWaitingMatchJobs(ctx, sender, 5)
-		if err != nil || len(jobs) == 0 {
-			h.reply(ctx, sender, "当前没有待人工确认匹配的整理任务。")
+		if err != nil {
+			reply("查询待匹配任务失败", "请稍后重试。")
+			return
+		}
+		if len(jobs) == 0 {
+			reply("暂无待匹配任务", "无需确认。")
+			return
+		}
+		if len(jobs) > 1 {
+			lines := []string{"有多项待匹配，请复制对应指令，末位为候选编号。"}
+			for _, j := range jobs {
+				var candidates []tmdb.Candidate
+				if json.Unmarshal(j.Candidates, &candidates) != nil || len(candidates) == 0 {
+					continue
+				}
+				lines = append(lines, organize.ReleaseLabel(j.Title)+"\n"+fmt.Sprintf("确认 %s %d", j.ID, pick))
+			}
+			lines = append(lines, "全部任务可在「入库与追更 → 分享转存」查看。")
+			reply("请选择匹配任务", strings.Join(lines, "\n"))
 			return
 		}
 		target = &jobs[0]
 	}
 	if target.Status != "waiting_match" {
-		h.reply(ctx, sender, fmt.Sprintf("任务 %s 当前状态为 %s，无需确认匹配。", target.ID, target.Status))
+		reply("任务状态已更新", "无需再次确认匹配。")
 		return
 	}
 	var candidates []tmdb.Candidate
 	if err := json.Unmarshal(target.Candidates, &candidates); err != nil || len(candidates) == 0 {
-		h.reply(ctx, sender, fmt.Sprintf("任务 %s 缺少可用候选列表，请前往网页端手动检索 TMDB 编号。", target.ID))
+		reply("请手动匹配", "打开「入库与追更 → 分享转存」，选择「人工选 TMDB」。")
 		return
 	}
 	if pick < 1 || pick > len(candidates) {
-		h.reply(ctx, sender, fmt.Sprintf("编号超出范围：当前共有 %d 个候选，请回复 1~%d。", len(candidates), len(candidates)))
+		reply("候选编号超出范围", fmt.Sprintf("共有 %d 项，请按原消息中的编号回复。", len(candidates)))
 		return
 	}
 	chosen := candidates[pick-1]
 	if _, err := h.Jobs.ConfirmMatch(ctx, target.ID, chosen.Kind, chosen.ID); err != nil {
-		h.reply(ctx, sender, "确认匹配失败："+err.Error())
+		h.audit(ctx, "企业微信确认匹配失败："+err.Error())
+		reply("确认匹配失败", "请到「入库与追更 → 分享转存」查看任务并重试。")
 		return
 	}
-	kindLabel := "电影"
-	if chosen.Kind == "tv" {
-		kindLabel = "剧集"
-	}
-	yearSuffix := ""
-	if chosen.Year > 0 {
-		yearSuffix = fmt.Sprintf(" (%d)", chosen.Year)
-	}
 	h.audit(ctx, fmt.Sprintf("企业微信交互确认匹配：任务=%s -> %s/%d (%s)", target.ID, chosen.Kind, chosen.ID, chosen.Title))
-	h.reply(ctx, sender, fmt.Sprintf("已确认匹配：[%s] %s%s（TMDB %d），任务已自动重新入队整理。", kindLabel, chosen.Title, yearSuffix, chosen.ID))
+	reply("已确认匹配", notice.Candidate(chosen.Title, chosen.Kind, chosen.Year)+"\n已重新加入整理队列。")
 }
 
 func (h *Handler) defaultStatusSnapshot(ctx context.Context) string {
-	lines := []string{"【115 Direct 系统状态】"}
+	return h.SystemStatus(ctx, "", -1)
+}
+
+// SystemStatus keeps the command and the server-provided health snapshot in sync.
+func (h *Handler) SystemStatus(ctx context.Context, panState string, redirects int) string {
 	if h.Store == nil {
-		return strings.Join(append(lines, "存储服务未就绪"), "\n")
+		return notice.Text("系统状态", "存储服务未就绪。")
 	}
+	var lines []string
 	if media, err := h.Store.ListMedia(ctx); err == nil {
-		lines = append(lines, fmt.Sprintf("• 媒体台账：%d 条", len(media)))
+		count := strconv.Itoa(len(media))
+		for i := len(count) - 3; i > 0; i -= 3 {
+			count = count[:i] + "," + count[i:]
+		}
+		info := "媒体 " + count + " 条"
+		if panState != "" {
+			info = panState + " · " + info
+		}
+		lines = append(lines, info)
+	} else if panState != "" {
+		lines = append(lines, panState)
 	}
-	if jobs, err := h.Store.ListJobs(ctx, 100); err == nil {
+	if jobs, err := h.Store.ListJobs(ctx, 200); err == nil {
 		waiting, failed := 0, 0
 		for _, j := range jobs {
-			if j.Status == "waiting_match" {
+			switch j.Status {
+			case "waiting_match":
 				waiting++
-			} else if j.Status == "failed" {
+			case "failed":
 				failed++
 			}
 		}
-		lines = append(lines, fmt.Sprintf("• 整理任务：待匹配 %d / 失败 %d", waiting, failed))
+		lines = append(lines, fmt.Sprintf("待匹配 %d 项 · 整理失败 %d 项", waiting, failed))
 	}
 	if subs, err := h.Store.ListSubscriptions(ctx); err == nil {
 		enabled := 0
@@ -293,41 +360,53 @@ func (h *Handler) defaultStatusSnapshot(ctx context.Context) string {
 				enabled++
 			}
 		}
-		lines = append(lines, fmt.Sprintf("• 分享追更：启用 %d / 共 %d 个", enabled, len(subs)))
+		lines = append(lines, fmt.Sprintf("分享追更已启用 %d/%d 项", enabled, len(subs)))
 	}
-	return strings.Join(lines, "\n")
+	if redirects >= 0 {
+		lines = append(lines, fmt.Sprintf("近期直链跳转 %d 次", redirects))
+	}
+	return notice.Text("系统状态", strings.Join(lines, "\n"))
 }
 
 func (h *Handler) subscriptionsSnapshot(ctx context.Context) string {
+	const title = "115 分享追更"
 	if h.Store == nil {
-		return "存储服务未就绪。"
+		return notice.Text(title, "存储服务未就绪。")
 	}
 	subs, err := h.Store.ListSubscriptions(ctx)
 	if err != nil {
-		return "读取追更订阅失败：" + err.Error()
+		return notice.Text(title, "读取订阅失败，请稍后重试。")
 	}
 	if len(subs) == 0 {
-		return "当前暂无 115 分享追更订阅，可在网页端「转存与同步 → 追更订阅」中添加。"
+		return notice.Text(title, "暂无分享订阅，可在「入库与追更 → 追更订阅」添加。")
 	}
-	lines := []string{fmt.Sprintf("【115 分享追更订阅（共 %d 项）】", len(subs))}
+	statuses := map[string]string{"updated": "有更新", "up_to_date": "暂无更新", "error": "检查失败"}
+	var body strings.Builder
 	for i, s := range subs {
-		if i >= 12 {
-			lines = append(lines, fmt.Sprintf("…其余 %d 项请在网页端查看", len(subs)-12))
-			break
-		}
-		state := "启用"
+		state := "已启用"
 		if !s.Enabled {
-			state = "暂停"
+			state = "已暂停"
 		}
 		checked := "尚未检查"
 		if s.LastCheckedAt != nil {
-			checked = s.LastCheckedAt.Local().Format("01-02 15:04")
+			checked = "上次检查 " + s.LastCheckedAt.Local().Format("1 月 2 日 15:04")
+			if status := statuses[s.LastStatus]; status != "" {
+				checked += " · " + status
+			}
 		}
-		title := strings.TrimSpace(s.Name)
-		if title == "" {
-			title = s.ShareURL
+		label, _, _ := strings.Cut(notice.Line(s.Name), " · ")
+		if label == "" {
+			label = "未命名订阅"
 		}
-		lines = append(lines, fmt.Sprintf("%d. [%s] %s · 每 %d 分 · 上次 %s（%s）", i+1, state, title, s.IntervalMinutes, checked, s.LastStatus))
+		block := fmt.Sprintf("%s · %s\n%s\n每 %d 分钟检查一次", notice.WithResolution(notice.Name(label, 0), organize.ParseQuality(s.Name).Resolution), state, checked, s.IntervalMinutes)
+		if i >= 12 || body.Len()+len(block) > 1880 {
+			fmt.Fprintf(&body, "\n另有 %d 项，请在网页端查看。", len(subs)-i)
+			break
+		}
+		if i > 0 {
+			body.WriteString("\n\n")
+		}
+		body.WriteString(block)
 	}
-	return strings.Join(lines, "\n")
+	return notice.Text(fmt.Sprintf("%s · %d 项", title, len(subs)), body.String())
 }

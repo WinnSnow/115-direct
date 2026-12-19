@@ -1,31 +1,45 @@
 <script setup lang="ts">
-import { ArrowLeft, Eye, EyeOff, LayoutDashboard, LogIn, Moon, Palette, Sun } from 'lucide-vue-next'
+import { ArrowLeft, Columns2, Eye, EyeOff, LayoutDashboard, Layers, LogIn, Moon, Palette, PanelRight, Rows3, Sun } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import { navigateTo, route } from '../router'
 import DemoFrost from './demo/DemoFrost.vue'
 import DemoLinear from './demo/DemoLinear.vue'
 import DemoObsidian from './demo/DemoObsidian.vue'
+import DemoSubscriptionsRedesign, { type SubsLayoutMode } from './demo/DemoSubscriptionsRedesign.vue'
+import DemoTransfersRedesign, { type TransfersLayoutMode } from './demo/DemoTransfersRedesign.vue'
 
-type SchemeId = 'obsidian' | 'linear' | 'frost'
+type SchemeId = 'subscriptions' | 'transfers' | 'obsidian' | 'linear' | 'frost'
 
 const schemes: Array<{ id: SchemeId; num: string; name: string; tag: string; defaultMode: 'dark' | 'light' }> = [
+  { id: 'subscriptions', num: 'NEW', name: '追更订阅重构', tag: 'Subscriptions Redesign', defaultMode: 'light' },
+  { id: 'transfers', num: '04', name: '分享转存重构', tag: 'Transfers Workbench', defaultMode: 'light' },
+  { id: 'frost', num: '03', name: 'NAS 毛玻璃', tag: 'NAS Frost', defaultMode: 'light' },
   { id: 'obsidian', num: '01', name: '影院黑金', tag: 'Cinema Obsidian', defaultMode: 'dark' },
   { id: 'linear', num: '02', name: '极客霓虹', tag: 'Linear Precision', defaultMode: 'dark' },
-  { id: 'frost', num: '03', name: 'NAS 毛玻璃', tag: 'NAS Frost', defaultMode: 'light' },
 ]
 
 const activeScheme = computed<SchemeId>(() => {
-  if (route.sub === 'obsidian' || route.sub === 'linear' || route.sub === 'frost') return route.sub
-  return 'frost'
+  if (
+    route.sub === 'subscriptions' ||
+    route.sub === 'transfers' ||
+    route.sub === 'obsidian' ||
+    route.sub === 'linear' ||
+    route.sub === 'frost'
+  ) {
+    return route.sub
+  }
+  return 'subscriptions'
 })
 
+const subsLayout = ref<SubsLayoutMode>(route.query.layout === 'b' ? 'b' : 'a')
+const transfersLayout = ref<TransfersLayoutMode>(route.query.layout === 'b' ? 'b' : 'a')
 const viewMode = ref<'login' | 'console'>(route.query.view === 'console' ? 'console' : 'login')
 const colorMode = ref<'dark' | 'light'>(
   route.query.mode === 'light'
     ? 'light'
     : route.query.mode === 'dark'
       ? 'dark'
-      : activeScheme.value === 'frost'
+      : activeScheme.value === 'frost' || activeScheme.value === 'transfers' || activeScheme.value === 'subscriptions'
         ? 'light'
         : 'dark',
 )
@@ -34,12 +48,26 @@ const userPinnedMode = ref(Boolean(route.query.mode))
 
 watch(activeScheme, next => {
   if (!userPinnedMode.value) {
-    colorMode.value = next === 'frost' ? 'light' : 'dark'
+    colorMode.value = next === 'frost' || next === 'transfers' || next === 'subscriptions' ? 'light' : 'dark'
   }
 })
 
 function selectScheme(id: SchemeId) {
-  navigateTo('demo', id, { view: viewMode.value, mode: userPinnedMode.value ? colorMode.value : undefined })
+  navigateTo('demo', id, {
+    view: id === 'transfers' || id === 'subscriptions' ? undefined : viewMode.value,
+    layout: id === 'subscriptions' ? subsLayout.value : id === 'transfers' ? transfersLayout.value : undefined,
+    mode: userPinnedMode.value ? colorMode.value : undefined,
+  })
+}
+
+function setSubsLayout(l: SubsLayoutMode) {
+  subsLayout.value = l
+  navigateTo('demo', 'subscriptions', { layout: l, mode: userPinnedMode.value ? colorMode.value : undefined })
+}
+
+function setTransfersLayout(l: TransfersLayoutMode) {
+  transfersLayout.value = l
+  navigateTo('demo', 'transfers', { layout: l, mode: userPinnedMode.value ? colorMode.value : undefined })
 }
 
 function setView(v: 'login' | 'console') {
@@ -75,7 +103,43 @@ function toggleColor() {
       </div>
 
       <div class="demo-bar-right">
-        <div class="demo-seg compact">
+        <div v-if="activeScheme === 'subscriptions'" class="demo-seg compact">
+          <button
+            type="button"
+            class="demo-seg-btn"
+            :class="{ active: subsLayout === 'a' }"
+            @click="setSubsLayout('a')"
+          >
+            <Layers :size="13" /> 方案 A · 双层平衡栏
+          </button>
+          <button
+            type="button"
+            class="demo-seg-btn"
+            :class="{ active: subsLayout === 'b' }"
+            @click="setSubsLayout('b')"
+          >
+            <Rows3 :size="13" /> 方案 B · 单行统一混排
+          </button>
+        </div>
+        <div v-else-if="activeScheme === 'transfers'" class="demo-seg compact">
+          <button
+            type="button"
+            class="demo-seg-btn"
+            :class="{ active: transfersLayout === 'a' }"
+            @click="setTransfersLayout('a')"
+          >
+            <PanelRight :size="13" /> 方案 A · 抽屉
+          </button>
+          <button
+            type="button"
+            class="demo-seg-btn"
+            :class="{ active: transfersLayout === 'b' }"
+            @click="setTransfersLayout('b')"
+          >
+            <Columns2 :size="13" /> 方案 B · 分栏
+          </button>
+        </div>
+        <div v-else class="demo-seg compact">
           <button
             type="button"
             class="demo-seg-btn"
@@ -121,7 +185,19 @@ function toggleColor() {
     </button>
 
     <!-- Full-Bleed Design Canvas -->
-    <DemoObsidian v-if="activeScheme === 'obsidian'" :view="viewMode" :mode="colorMode" @switch-view="setView" />
+    <DemoSubscriptionsRedesign
+      v-if="activeScheme === 'subscriptions'"
+      :layout="subsLayout"
+      :mode="colorMode"
+      @update:layout="setSubsLayout"
+    />
+    <DemoTransfersRedesign
+      v-else-if="activeScheme === 'transfers'"
+      :layout="transfersLayout"
+      :mode="colorMode"
+      @update:layout="setTransfersLayout"
+    />
+    <DemoObsidian v-else-if="activeScheme === 'obsidian'" :view="viewMode" :mode="colorMode" @switch-view="setView" />
     <DemoLinear v-else-if="activeScheme === 'linear'" :view="viewMode" :mode="colorMode" @switch-view="setView" />
     <DemoFrost v-else :view="viewMode" :mode="colorMode" @switch-view="setView" />
   </div>

@@ -2,15 +2,18 @@
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
   CloudDownload,
   Compass,
   Copy,
+  Download,
   ExternalLink,
   Film,
   Filter,
   LayoutGrid,
   Link2,
   List,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -25,16 +28,20 @@ import {
   Star,
   Trash2,
   Tv,
+  Webhook,
   X,
   Zap,
 } from 'lucide-vue-next'
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { organizeApi, rssApi, settingsApi } from '../../api/endpoints'
+import { organizeApi, qbApi, rssApi, settingsApi } from '../../api/endpoints'
 import type {
+  CMSJellyfinHealth,
   CMSPushHealth,
   DiscoverMediaItem,
   DiscoverSourceId,
   PanSouHealth,
+  RSSCustomFeed,
+  RSSCustomFeedHealth,
   RSSEpisodeProgressItem,
   RSSExternalSourcesConfig,
   RSSItemRecord,
@@ -50,44 +57,59 @@ import MediaSubscribeModal from '../../components/MediaSubscribeModal.vue'
 import ShareLinkModal, { type ShareLinkTarget } from '../../components/ShareLinkModal.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
 import { canWrite, pushToast, reportError } from '../../stores/app'
+import {
+  rssEditingSubId,
+  rssKnownCustomSourceIds,
+  rssLastSearchedQuery,
+  rssPanelInitialized,
+  rssPanelMode,
+  rssSearchResult,
+  rssSelectedHashes,
+  rssShareCheckMap,
+  rssTmdbCandidates,
+  rssUserUnboundTmdb,
+  rssViewFilter,
+  rssWorkbench,
+} from '../../stores/rssSearchState'
 import { copyToClipboard, formatBytes, formatDateTime } from '../../utils/format'
+import RssSubscriptionDrawer from './RssSubscriptionDrawer.vue'
+import RssSubscriptionSources from './RssSubscriptionSources.vue'
+
+const props = withDefaults(defineProps<{
+  topMode?: 'rss' | 'share'
+  shareCount?: number
+  shareCheckingAll?: boolean
+}>(), {
+  topMode: 'rss',
+  shareCount: 0,
+  shareCheckingAll: false,
+})
+
+const emit = defineEmits<{
+  (e: 'update:topMode', val: 'rss' | 'share'): void
+  (e: 'open-add-share'): void
+  (e: 'check-all-shares'): void
+}>()
 
 const builtinSources = ref<RSSSourceMeta[]>([])
+const defaultSourceIds = computed(() => builtinSources.value.filter(s => s.default_enabled).map(s => s.id))
 const subscriptions = ref<RSSSubscription[]>([])
 const loadingSubs = ref(false)
 const searching = ref(false)
 const submittingOffline = ref(false)
+const submittingQB = ref(false)
+const qbEnabledSaved = ref(false)
+const qbTagSaved = ref('115-direct')
 const savingSub = ref(false)
 const checkingAll = ref(false)
 const syncingOffline = ref(false)
 const busyId = ref('')
 
 // Editing existing subscription in workbench (empty = creating new)
-const editingSubId = ref('')
+const editingSubId = rssEditingSubId
 
-// Search & Filter workbench state
-const workbench = reactive({
-  query: '',
-  sources: ['pansou', 'tg', 'mikan', 'acgnx', 'nyaa', 'bt4g'] as string[],
-  channel_filter: 'all' as 'all' | 'share115' | 'magnet',
-  custom_url: '',
-  show_custom: false,
-  min_resolution: 0,
-  groups: [] as string[],
-  include_text: '',
-  exclude_text: '',
-  exclude_batch: true,
-  tmdb_kind: '' as '' | 'tv' | 'movie',
-  tmdb_id: 0,
-  tmdb_title: '',
-  source_season: 0,
-  season: 0,
-  episode_offset: 0,
-  skip_in_library: true,
-  allow_upgrade: false,
-  skip_watched_upgrade: true,
-  auto_organize: true,
-})
+// Search & Filter workbench state (persisted across tab switches & session)
+const workbench = rssWorkbench
 
 const workbenchWashMode = computed<'none' | 'unwatched' | 'always'>({
   get: () => (!workbench.allow_upgrade ? 'none' : workbench.skip_watched_upgrade ? 'unwatched' : 'always'),
@@ -97,13 +119,62 @@ const workbenchWashMode = computed<'none' | 'unwatched' | 'always'>({
   },
 })
 
-// External sources config (PanSou + public TG channels + CMS Open API push target + custom ad block words)
+// External sources config drawer (PanSou + public TG channels + CMS Open API push target + custom ad block words + Webhook slot)
 const showExtConfig = ref(false)
+const extDrawerTab = ref<'rss' | 'pansou' | 'cms' | 'webhook'>('rss')
+const openHeaderMenu = ref<'' | 'maint' | 'add'>('')
+const showSourcesTray = ref(false)
+const showFilterTray = ref(false)
+const showSourceDiagnostics = ref(false)
+const openRowMenuHash = ref('')
+const subSearchQuery = ref('')
+
+// Temporary 0ms browse-only filters (never persisted into saved subscription rules)
+const packFilter = ref<'all' | 'pack' | 'single'>('all')
+const epMin = ref<number | string>('')
+const epMax = ref<number | string>('')
+const recencyDays = ref<number>(0)
+const resultSourceFilter = ref<string>('')
+const codecFilter = ref<string>('')
+const hdrFilter = ref<string>('')
+const fpsFilter = ref<string>('')
+const audioFilter = ref<string>('')
+const onlyVerifiedAlive = ref<boolean>(false)
+
+const recencyOptions = [
+  { label: '不限', value: 0 },
+  { label: '24 小时', value: 1 },
+  { label: '7 天', value: 7 },
+  { label: '30 天', value: 30 },
+  { label: '90 天', value: 90 },
+]
+
+function parseOptNum(v: number | string): number | null {
+  if (v === '' || v === null || v === undefined) return null
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null
+}
+
+function clearBrowseFilters() {
+  packFilter.value = 'all'
+  epMin.value = ''
+  epMax.value = ''
+  recencyDays.value = 0
+  resultSourceFilter.value = ''
+  codecFilter.value = ''
+  hdrFilter.value = ''
+  fpsFilter.value = ''
+  audioFilter.value = ''
+  onlyVerifiedAlive.value = false
+  seasonFilter.value = 0
+}
 const extSaving = ref(false)
 const panSouChecking = ref(false)
 const panSouHealth = ref<PanSouHealth | null>(null)
 const cmsChecking = ref(false)
 const cmsHealth = ref<CMSPushHealth | null>(null)
+const cmsJFChecking = ref(false)
+const cmsJFHealth = ref<CMSJellyfinHealth | null>(null)
 const cmsEnabledSaved = ref(false)
 const pushingCMS = ref(false)
 const pushingWeCom = ref(false)
@@ -114,6 +185,7 @@ const extSavedTokens = reactive({
   cms: false,
   cmsWeComToken: false,
   cmsWeComAESKey: false,
+  cmsJFKey: false,
 })
 const extForm = reactive({
   pansou_enabled: true,
@@ -129,27 +201,37 @@ const extForm = reactive({
   cms_wecom_corp_id: '',
   cms_wecom_token: '',
   cms_wecom_aes_key: '',
+  cms_auto_sync_enabled: false,
+  cms_jellyfin_url: '',
+  cms_jellyfin_api_key: '',
 })
+interface EditableCustomFeed extends RSSCustomFeed {
+  _key: string
+  testing?: boolean
+  health?: RSSCustomFeedHealth | null
+}
+let customFeedKeySeq = 1
+const extCustomFeeds = ref<EditableCustomFeed[]>([])
+const hasSelectedCustomFeed = computed(() => workbench.sources.some(id => id.startsWith('rss:')))
 
 // TMDB inline lookup state
 const tmdbLookupBusy = ref(false)
-const tmdbCandidates = ref<TMDBCandidate[]>([])
+const tmdbCandidates = rssTmdbCandidates
 const showTmdbPicker = ref(false)
-const userUnboundTmdb = ref(false)
-const lastSearchedQuery = ref('')
+const userUnboundTmdb = rssUserUnboundTmdb
+const lastSearchedQuery = rssLastSearchedQuery
 
-// Live search result
-const searchResult = ref<RSSSearchResult | null>(null)
-const viewFilter = ref<'actionable' | 'matched' | 'all'>('actionable')
-const selectedHashes = ref<string[]>([])
+// Live search result (persisted across tab switches & session)
+const searchResult = rssSearchResult
+const viewFilter = rssViewFilter
+const selectedHashes = rssSelectedHashes
 
 // Save subscription drawer
 const showSaveDrawer = ref(false)
-const saveDrawerRef = ref<HTMLElement | null>(null)
 const saveForm = reactive({
   name: '',
   interval_minutes: 60,
-  delivery_target: '115' as '115' | 'cms',
+  delivery_target: '115' as '115' | 'both' | 'cms',
   seed_mode: 'skip_existing' as 'skip_existing' | 'download_latest' | 'selected' | 'download_all',
   latest_count: 1,
 })
@@ -161,10 +243,10 @@ const historyFilter = ref<'all' | 'active' | 'organized' | 'failed' | 'skipped'>
 const shareTarget = ref<ShareLinkTarget | null>(null)
 const copiedKey = ref('')
 const checkingShares = ref(false)
-const shareCheckMap = ref<Record<string, RSSShareCheckStatus>>({})
+const shareCheckMap = rssShareCheckMap
 
-// Subscription workspace layout state (default to My Subscriptions poster wall)
-const panelMode = ref<'subs' | 'discover' | 'search'>('subs')
+// Subscription workspace layout state (preserved across tab switches)
+const panelMode = rssPanelMode
 const subStatusTab = ref<'subscribing' | 'incomplete' | 'completed'>('subscribing')
 const subViewMode = ref<'grid' | 'list'>('grid')
 const detailSubId = ref('')
@@ -301,6 +383,7 @@ async function onMediaSubscribed(newSub: RSSSubscription) {
   } catch {
     subscriptions.value = [newSub, ...subscriptions.value]
   }
+  emit('update:topMode', 'rss')
   panelMode.value = 'subs'
   subStatusTab.value = 'subscribing'
   // Refresh discover badges lazily in background
@@ -311,6 +394,7 @@ async function onMediaSubscribed(newSub: RSSSubscription) {
 
 async function onOpenExistingSub(subId: string) {
   subscribeModalTarget.value = null
+  emit('update:topMode', 'rss')
   panelMode.value = 'subs'
   const found = subscriptions.value.find(s => s.id === subId)
   if (found) {
@@ -322,6 +406,7 @@ async function onOpenExistingSub(subId: string) {
 async function onOpenManualSearchFromModal(payload: { query: string; kind: 'tv' | 'movie'; tmdbId: number; title: string; season: number }) {
   subscribeModalTarget.value = null
   editingSubId.value = ''
+  emit('update:topMode', 'rss')
   panelMode.value = 'search'
   workbench.query = payload.query
   workbench.tmdb_kind = payload.tmdbId > 0 ? payload.kind : ''
@@ -339,6 +424,89 @@ watch(panelMode, mode => {
 })
 
 const detailSub = computed(() => subscriptions.value.find(s => s.id === detailSubId.value) || null)
+const sourceSubId = ref('')
+const sourceSub = computed(() => subscriptions.value.find(s => s.id === sourceSubId.value))
+let sourceRevision = 0
+
+function followsDefaultSources(sub: Pick<RSSSubscription, 'sources' | 'custom_url'>) {
+  return !sub.sources?.length && !sub.custom_url?.trim()
+}
+
+function sourceNames(sub: RSSSubscription) {
+  const ids = followsDefaultSources(sub) ? defaultSourceIds.value : sub.sources || []
+  const names = ids.map(id => builtinSources.value.find(s => s.id === id)?.name || id)
+  if (sub.custom_url?.trim()) names.push('专用 RSS')
+  return names
+}
+
+function sourceEditorDisabled(sub: RSSSubscription) {
+  return !canWrite.value || busyId.value === sub.id || checkingAll.value || savingSub.value ||
+    (editingSubId.value === sub.id && searching.value)
+}
+
+function openExtDrawer(tab: 'rss' | 'pansou' | 'cms' | 'webhook' = 'rss') {
+  openHeaderMenu.value = ''
+  extDrawerTab.value = tab
+  showExtConfig.value = true
+}
+
+function selectTopView(view: 'subs' | 'share' | 'discover' | 'search') {
+  openHeaderMenu.value = ''
+  if (view === 'share') {
+    emit('update:topMode', 'share')
+    return
+  }
+  emit('update:topMode', 'rss')
+  panelMode.value = view
+}
+
+function toggleHeaderMenu(name: 'maint' | 'add') {
+  openHeaderMenu.value = openHeaderMenu.value === name ? '' : name
+}
+
+function closeHeaderMenus() {
+  openHeaderMenu.value = ''
+  openRowMenuHash.value = ''
+}
+
+function toggleRowMenu(hash: string) {
+  openRowMenuHash.value = openRowMenuHash.value === hash ? '' : hash
+}
+
+function handleAddAction(target: 'discover' | 'search' | 'share') {
+  openHeaderMenu.value = ''
+  if (target === 'share') {
+    emit('open-add-share')
+    return
+  }
+  emit('update:topMode', 'rss')
+  panelMode.value = target
+}
+
+function manageCustomSources() {
+  sourceSubId.value = ''
+  closeSubDetail()
+  openExtDrawer('rss')
+}
+
+defineExpose({ openExtDrawer })
+
+function onSourcesSaved(saved: RSSSubscription, check: boolean) {
+  sourceSubId.value = ''
+  const sub = subscriptions.value.find(s => s.id === saved.id)
+  if (!sub) return
+  sourceRevision++
+  sub.sources = saved.sources
+  sub.updated_at = saved.updated_at
+  if (editingSubId.value === sub.id) {
+    // The existing workbench must not write the previous selection back on its next save.
+    workbench.sources = [...saved.sources]
+    searchResult.value = null
+    clearSelection()
+  }
+  pushToast(`已更新「${sub.name}」的检索源${check ? '，正在巡检' : ''}`, 'ok')
+  if (check) void checkOneSub(sub)
+}
 
 function subLifecycle(sub: RSSSubscription): 'subscribing' | 'incomplete' | 'completed' {
   if (sub.progress?.lifecycle) return sub.progress.lifecycle
@@ -350,11 +518,26 @@ function subLifecycle(sub: RSSSubscription): 'subscribing' | 'incomplete' | 'com
 const subscribingSubs = computed(() => subscriptions.value.filter(s => subLifecycle(s) === 'subscribing'))
 const incompleteSubs = computed(() => subscriptions.value.filter(s => subLifecycle(s) === 'incomplete'))
 const completedSubs = computed(() => subscriptions.value.filter(s => subLifecycle(s) === 'completed'))
+const activeRssCount = computed(() => subscribingSubs.value.length + incompleteSubs.value.length)
+const enabledCustomFeedCount = computed(() => extCustomFeeds.value.filter(f => f.enabled).length)
 
 const visibleTabSubs = computed(() => {
-  if (subStatusTab.value === 'incomplete') return incompleteSubs.value
-  if (subStatusTab.value === 'completed') return completedSubs.value
-  return subscribingSubs.value
+  const base =
+    subStatusTab.value === 'incomplete'
+      ? incompleteSubs.value
+      : subStatusTab.value === 'completed'
+        ? completedSubs.value
+        : subscribingSubs.value
+  const q = subSearchQuery.value.trim().toLowerCase()
+  if (!q) return base
+  return base.filter(s => {
+    return (
+      (s.name || '').toLowerCase().includes(q) ||
+      (s.query || '').toLowerCase().includes(q) ||
+      (s.last_message || '').toLowerCase().includes(q) ||
+      (s.progress?.missing_summary || '').toLowerCase().includes(q)
+    )
+  })
 })
 
 const posterGradients = [
@@ -423,6 +606,173 @@ function tmdbMetaLine(sub: RSSSubscription): string {
     parts.push(`下集 ${p.next_episode_text}`)
   }
   return parts.join(' · ') || '等待首次巡检'
+}
+
+function scheduleLine(sub: RSSSubscription): string {
+  const sc = sub.schedule
+  if (!sc) return ''
+  if (sc.mode === 'completed' || sc.mode === 'paused') return sc.reason || ''
+  let line = sc.reason || ''
+  if (sc.next_check_at && !sc.due) {
+    line += ` · 下次搜索 ${formatDateTime(sc.next_check_at)}`
+  } else if (sc.due) {
+    line += ' · 已到期，下个调度周期内搜索'
+  }
+  return line
+}
+
+function scheduleChipCls(sub: RSSSubscription): string {
+  switch (sub.schedule?.mode) {
+    case 'smart_waiting':
+    case 'smart_tba':
+      return 'sched-sleep'
+    case 'smart_window':
+      return 'sched-active'
+    case 'smart_backoff':
+    case 'smart_upgrade':
+      return 'sched-slow'
+    default:
+      return 'sched-muted'
+  }
+}
+
+interface SubRuleChip {
+  label: string
+  cls: string
+  title?: string
+}
+
+function subWashLabel(sub: RSSSubscription): string {
+  if (!sub.allow_upgrade) return '不洗版'
+  return sub.skip_watched_upgrade === false ? '始终高画质洗版' : '仅未看高画质洗版'
+}
+
+// Compact chips shown on cards/rows when a subscription has non-default filter or wash locks.
+function subFilterChips(sub: RSSSubscription): SubRuleChip[] {
+  const chips: SubRuleChip[] = []
+  const groups = (sub.groups || []).map(g => g.trim()).filter(Boolean)
+  if (groups.length) {
+    chips.push({
+      label: `压制组: ${groups.join(' / ')}`,
+      cls: 'rule-chip-warn',
+      title: `仅抓取以下压制组：${groups.join('、')}（可在详情 → 载入调试 中清空）`,
+    })
+  }
+  const inc = (sub.include_keywords || []).map(k => k.trim()).filter(Boolean)
+  if (inc.length) {
+    chips.push({
+      label: `含: ${inc.slice(0, 2).join('、')}${inc.length > 2 ? ` +${inc.length - 2}` : ''}`,
+      cls: 'rule-chip-accent',
+      title: `必须包含关键词：${inc.join('、')}`,
+    })
+  }
+  if (sub.include_regex?.trim()) {
+    chips.push({
+      label: `含正则`,
+      cls: 'rule-chip-accent',
+      title: `必须匹配正则：${sub.include_regex.trim()}`,
+    })
+  }
+  const exc = (sub.exclude_keywords || []).map(k => k.trim()).filter(Boolean)
+  if (exc.length) {
+    chips.push({
+      label: `排: ${exc.slice(0, 2).join('、')}${exc.length > 2 ? ` +${exc.length - 2}` : ''}`,
+      cls: 'rule-chip-muted',
+      title: `排除关键词：${exc.join('、')}`,
+    })
+  }
+  if (sub.exclude_regex?.trim()) {
+    chips.push({
+      label: `排正则`,
+      cls: 'rule-chip-muted',
+      title: `排除正则：${sub.exclude_regex.trim()}`,
+    })
+  }
+  if (sub.allow_upgrade) {
+    chips.push({
+      label: sub.skip_watched_upgrade === false ? '始终洗版' : '未看洗版',
+      cls: 'rule-chip-accent',
+      title: subWashLabel(sub),
+    })
+  }
+  if ((sub.source_season || 0) > 0 || (sub.season || 0) > 0 || (sub.episode_offset || 0) !== 0) {
+    const parts: string[] = []
+    if ((sub.source_season || 0) > 0) parts.push(`源S${String(sub.source_season).padStart(2, '0')}`)
+    if ((sub.season || 0) > 0) parts.push(`→S${String(sub.season).padStart(2, '0')}`)
+    if ((sub.episode_offset || 0) !== 0) parts.push(`${(sub.episode_offset || 0) > 0 ? '+' : ''}${sub.episode_offset}集`)
+    chips.push({
+      label: parts.join(' '),
+      cls: 'rule-chip-muted mono',
+      title: '已配置季号筛选或集数偏移',
+    })
+  }
+  return chips
+}
+
+function subFilterChipsPreview(sub: RSSSubscription, max = 2): SubRuleChip[] {
+  const all = subFilterChips(sub)
+  if (all.length <= max) return all
+  const extra = all.slice(max)
+  return [
+    ...all.slice(0, max),
+    {
+      label: `+${extra.length} 规则`,
+      cls: 'rule-chip-muted',
+      title: all.map(c => c.title || c.label).join('；'),
+    },
+  ]
+}
+
+async function onDrawerSubUpdated(saved: RSSSubscription, opts?: { check?: boolean }) {
+  sourceRevision++
+  const sub = subscriptions.value.find(s => s.id === saved.id)
+  if (sub) {
+    Object.assign(sub, saved)
+  }
+  if (editingSubId.value === saved.id) {
+    workbench.sources = [...(saved.sources || [])]
+    searchResult.value = null
+    clearSelection()
+  }
+  if (opts?.check) {
+    await checkOneSub(saved)
+    return
+  }
+  try {
+    const r = await rssApi.listSubscriptions()
+    subscriptions.value = r.items || []
+  } catch {
+    // keep optimistic local update
+  }
+}
+
+async function changeSubDeliveryTarget(sub: RSSSubscription, target: '115' | 'both' | 'cms') {
+  busyId.value = sub.id
+  try {
+    const res = await rssApi.updateSubscription(sub.id, { delivery_target: target })
+    Object.assign(sub, res.item)
+    const label = target === 'both' ? '双端同步（115+CMS）' : target === 'cms' ? '仅 CMS' : '仅 115-direct'
+    pushToast(`已将「${sub.name}」入库目标改为：${label}`, 'ok')
+  } catch (err) {
+    reportError(err, '切换入库目标失败')
+  } finally {
+    busyId.value = ''
+  }
+}
+
+async function toggleSmartSchedule(sub: RSSSubscription) {
+  busyId.value = sub.id
+  try {
+    const res = await rssApi.updateSubscription(sub.id, { smart_schedule: !sub.smart_schedule })
+    Object.assign(sub, res.item)
+    pushToast(sub.smart_schedule ? '已开启 TMDB 播出日智能排期' : '已改为固定周期巡检', 'ok')
+    const r = await rssApi.listSubscriptions()
+    subscriptions.value = r.items || []
+  } catch (err) {
+    reportError(err, '切换排期模式失败')
+  } finally {
+    busyId.value = ''
+  }
 }
 
 async function openSubDetail(sub: RSSSubscription) {
@@ -525,7 +875,9 @@ const hasActiveSubs = computed(() =>
 let pollTimer: number | null = null
 async function refreshSubscriptionsSilent() {
   try {
+    const revision = sourceRevision
     const res = await rssApi.listSubscriptions()
+    if (revision !== sourceRevision) return
     subscriptions.value = res.items || []
     const activeDetailId = detailSubId.value
     if (activeDetailId) {
@@ -549,9 +901,17 @@ watch(hasActiveSubs, active => {
 })
 
 function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
-    if (subscribeModalTarget.value) {
+  if (e.key === 'Escape' && !sourceSub.value) {
+    if (openRowMenuHash.value) {
+      openRowMenuHash.value = ''
+    } else if (openHeaderMenu.value) {
+      openHeaderMenu.value = ''
+    } else if (showSaveDrawer.value) {
+      showSaveDrawer.value = false
+    } else if (subscribeModalTarget.value) {
       subscribeModalTarget.value = null
+    } else if (showExtConfig.value) {
+      showExtConfig.value = false
     } else if (detailSubId.value && !shareTarget.value) {
       closeSubDetail()
     }
@@ -561,6 +921,7 @@ function onKeydown(e: KeyboardEvent) {
 onUnmounted(() => {
   cancelDiscoverPrefetch()
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('click', closeHeaderMenus)
   if (pollTimer !== null) {
     window.clearInterval(pollTimer)
     pollTimer = null
@@ -647,9 +1008,183 @@ function splitKeywords(text: string): string[] {
     .filter(Boolean)
 }
 
+const workbenchFollowsDefaults = computed(() => !!editingSubId.value && followsDefaultSources(workbench))
+
+const activeSourceIds = computed(() =>
+  workbenchFollowsDefaults.value ? defaultSourceIds.value : workbench.sources,
+)
+
+const activeSourceCount = computed(() => {
+  const builtin = activeSourceIds.value.filter(id => builtinSources.value.some(s => s.id === id)).length
+  return builtin + (workbench.custom_url.trim() ? 1 : 0)
+})
+
+const searchSourceSummary = computed(() => {
+  const list = searchResult.value?.source_results || []
+  const ok = list.filter(sr => sr.ok).length
+  const failed = list.length - ok
+  return { total: list.length, ok, failed }
+})
+
+interface ActiveFilterChip {
+  key: string
+  label: string
+  warn?: boolean
+  clear: () => void
+}
+
+const activeFilterChips = computed<ActiveFilterChip[]>(() => {
+  const chips: ActiveFilterChip[] = []
+  if (workbench.groups.length) {
+    chips.push({
+      key: 'groups',
+      label: `压制组: ${workbench.groups.join(' / ')}`,
+      warn: true,
+      clear: () => { workbench.groups = [] },
+    })
+  }
+  if (workbench.include_text.trim()) {
+    chips.push({
+      key: 'inc',
+      label: `含: ${workbench.include_text.trim()}`,
+      clear: () => { workbench.include_text = '' },
+    })
+  }
+  if (workbench.exclude_text.trim()) {
+    chips.push({
+      key: 'exc',
+      label: `排: ${workbench.exclude_text.trim()}`,
+      clear: () => { workbench.exclude_text = '' },
+    })
+  }
+  if (workbench.include_regex.trim()) {
+    chips.push({
+      key: 'inc_rx',
+      label: `含正则: ${workbench.include_regex.trim()}`,
+      clear: () => { workbench.include_regex = '' },
+    })
+  }
+  if (workbench.exclude_regex.trim()) {
+    chips.push({
+      key: 'exc_rx',
+      label: `排正则: ${workbench.exclude_regex.trim()}`,
+      clear: () => { workbench.exclude_regex = '' },
+    })
+  }
+  if (workbenchWashMode.value !== 'none') {
+    chips.push({
+      key: 'wash',
+      label: workbenchWashMode.value === 'always' ? '始终洗版' : '未看洗版',
+      clear: () => {
+        workbenchWashMode.value = 'none'
+        if (searchResult.value && workbench.tmdb_id > 0) void runSearch()
+      },
+    })
+  }
+  if (workbench.exclude_batch) {
+    chips.push({
+      key: 'batch',
+      label: '排除合集',
+      clear: () => { workbench.exclude_batch = false },
+    })
+  }
+  if (!workbench.skip_in_library) {
+    chips.push({
+      key: 'skip_lib',
+      label: '显示库内已有',
+      clear: () => { workbench.skip_in_library = true },
+    })
+  }
+  if (workbench.source_season > 0 || workbench.season > 0 || workbench.episode_offset !== 0) {
+    const parts: string[] = []
+    if (workbench.source_season > 0) parts.push(`源S${String(workbench.source_season).padStart(2, '0')}`)
+    if (workbench.season > 0) parts.push(`→S${String(workbench.season).padStart(2, '0')}`)
+    if (workbench.episode_offset !== 0) parts.push(`${workbench.episode_offset > 0 ? '+' : ''}${workbench.episode_offset}集`)
+    chips.push({
+      key: 'map',
+      label: parts.join(' '),
+      clear: () => {
+        workbench.source_season = 0
+        workbench.season = 0
+        workbench.episode_offset = 0
+        if (searchResult.value) void runSearch()
+      },
+    })
+  }
+  if (workbench.custom_url.trim()) {
+    chips.push({
+      key: 'custom_url',
+      label: '临时 RSS',
+      clear: () => { workbench.custom_url = '' },
+    })
+  }
+  const minEp = parseOptNum(epMin.value)
+  const maxEp = parseOptNum(epMax.value)
+  if (minEp !== null || maxEp !== null) {
+    chips.push({
+      key: 'ep_range',
+      label: `集数: ${minEp ?? 1}–${maxEp ?? '最新'}`,
+      clear: () => { epMin.value = ''; epMax.value = '' },
+    })
+  }
+  if (recencyDays.value > 0) {
+    chips.push({
+      key: 'recency',
+      label: recencyDays.value === 1 ? '24 小时内' : `${recencyDays.value} 天内`,
+      clear: () => { recencyDays.value = 0 },
+    })
+  }
+  if (resultSourceFilter.value) {
+    const srName = searchResult.value?.source_results?.find(s => s.id === resultSourceFilter.value)?.name || resultSourceFilter.value
+    chips.push({
+      key: 'result_src',
+      label: `来源: ${srName}`,
+      clear: () => { resultSourceFilter.value = '' },
+    })
+  }
+  if (codecFilter.value) {
+    chips.push({ key: 'codec', label: `编码: ${codecFilter.value}`, clear: () => { codecFilter.value = '' } })
+  }
+  if (hdrFilter.value) {
+    chips.push({ key: 'hdr', label: `HDR: ${hdrFilter.value}`, clear: () => { hdrFilter.value = '' } })
+  }
+  if (fpsFilter.value) {
+    chips.push({ key: 'fps', label: `帧率: ${fpsFilter.value}`, clear: () => { fpsFilter.value = '' } })
+  }
+  if (audioFilter.value) {
+    chips.push({ key: 'audio', label: `音频: ${audioFilter.value}`, clear: () => { audioFilter.value = '' } })
+  }
+  if (onlyVerifiedAlive.value) {
+    chips.push({ key: 'alive', label: '仅已验链有效', clear: () => { onlyVerifiedAlive.value = false } })
+  }
+  return chips
+})
+
+function resetWorkbenchFilters() {
+  workbench.groups = []
+  workbench.include_text = ''
+  workbench.exclude_text = ''
+  workbench.include_regex = ''
+  workbench.exclude_regex = ''
+  workbench.channel_filter = 'all'
+  workbench.min_resolution = 0
+  workbench.exclude_batch = false
+  workbench.skip_in_library = true
+  workbenchWashMode.value = 'none'
+  workbench.source_season = 0
+  workbench.season = 0
+  workbench.episode_offset = 0
+  clearBrowseFilters()
+}
+
 function toggleSource(id: string) {
+  if (workbenchFollowsDefaults.value) workbench.sources = [...defaultSourceIds.value]
   const idx = workbench.sources.indexOf(id)
   if (idx >= 0) {
+    if (editingSubId.value && workbench.sources.length === 1 && !workbench.custom_url.trim()) {
+      pushToast('请至少保留一个检索源', 'warn')
+      return
+    }
     workbench.sources.splice(idx, 1)
   } else {
     workbench.sources.push(id)
@@ -792,6 +1327,26 @@ const evaluatedItems = computed<RSSSearchItem[]>(() => {
         }
       }
     }
+    if (matched && workbench.include_regex.trim()) {
+      try {
+        if (!new RegExp(workbench.include_regex.trim(), 'i').test(item.title)) {
+          matched = false
+          reason = `未匹配包含正则 /${workbench.include_regex.trim()}/`
+        }
+      } catch {
+        // ignore partial regex while typing
+      }
+    }
+    if (matched && workbench.exclude_regex.trim()) {
+      try {
+        if (new RegExp(workbench.exclude_regex.trim(), 'i').test(item.title)) {
+          matched = false
+          reason = `命中排除正则 /${workbench.exclude_regex.trim()}/`
+        }
+      } catch {
+        // ignore partial regex while typing
+      }
+    }
 
     const libStatus = workbench.skip_in_library
       ? item.library_status
@@ -815,11 +1370,229 @@ const evaluatedItems = computed<RSSSearchItem[]>(() => {
   })
 })
 
-const visibleItems = computed(() => {
-  if (viewFilter.value === 'all') return evaluatedItems.value
-  if (viewFilter.value === 'matched') return evaluatedItems.value.filter(i => i.matched)
-  return evaluatedItems.value.filter(i => i.actionable)
+type ResultSortMode = 'default' | 'season_ep_asc' | 'season_ep_desc' | 'pack_first' | 'quality_desc' | 'time_desc'
+const resultSort = ref<ResultSortMode>('default')
+const userPickedSort = ref(false)
+const seasonFilter = ref<number>(0)
+
+function itemSeasonNumber(item: RSSSearchItem): number {
+  if (item.parsed.season && item.parsed.season > 0) return item.parsed.season
+  if (item.parsed.raw_season && item.parsed.raw_season > 0) return item.parsed.raw_season
+  if (item.parsed.has_episode || item.parsed.is_season_pack) return 1
+  return 0
+}
+
+function itemEpRange(item: RSSSearchItem): { season: number; start: number; end: number; hasOrder: boolean } {
+  const season = itemSeasonNumber(item)
+  const isSeasonPack = Boolean(item.parsed.is_season_pack)
+  const rawStart = item.parsed.episode || item.parsed.raw_episode || 0
+  const start = isSeasonPack && rawStart === 0 ? 0 : rawStart
+  const end = item.parsed.episode_end || item.parsed.raw_episode_end || start
+  const hasOrder = season > 0 || start > 0 || isSeasonPack
+  return { season, start, end, hasOrder }
+}
+
+function itemPubMs(item: RSSSearchItem): number {
+  if (!item.pub_date) return 0
+  const t = Date.parse(item.pub_date)
+  return Number.isFinite(t) ? t : 0
+}
+
+const availableSeasons = computed<number[]>(() => {
+  const set = new Set<number>()
+  for (const it of evaluatedItems.value) {
+    const s = itemSeasonNumber(it)
+    if (s > 0) set.add(s)
+  }
+  return [...set].sort((a, b) => a - b)
 })
+
+function compareBySeasonEpAsc(a: RSSSearchItem, b: RSSSearchItem): number {
+  const ra = itemEpRange(a)
+  const rb = itemEpRange(b)
+  if (ra.hasOrder !== rb.hasOrder) return ra.hasOrder ? -1 : 1
+  if (ra.season !== rb.season) return ra.season - rb.season
+  if (ra.start !== rb.start) return ra.start - rb.start
+  const spanDiff = (rb.end - rb.start) - (ra.end - ra.start)
+  if (spanDiff !== 0) return spanDiff
+  const resDiff = (b.parsed.quality?.resolution || 0) - (a.parsed.quality?.resolution || 0)
+  if (resDiff !== 0) return resDiff
+  if ((a.kind === 'share115') !== (b.kind === 'share115')) return a.kind === 'share115' ? -1 : 1
+  return itemPubMs(b) - itemPubMs(a)
+}
+
+const hasShareChecks = computed(() => Object.keys(shareCheckMap.value).length > 0)
+
+const availableQualityFacets = computed(() => {
+  const codecs = new Set<string>()
+  const hdrs = new Set<string>()
+  const fpsSet = new Set<string>()
+  const audios = new Set<string>()
+  for (const it of evaluatedItems.value) {
+    const q = it.parsed.quality
+    if (q?.codec?.trim()) codecs.add(q.codec.trim())
+    if (q?.hdr?.trim()) hdrs.add(q.hdr.trim())
+    if (q?.fps?.trim()) fpsSet.add(q.fps.trim())
+    if (q?.audio?.trim()) audios.add(q.audio.trim())
+  }
+  return {
+    codecs: [...codecs].sort(),
+    hdrs: [...hdrs].sort(),
+    fpsList: [...fpsSet].sort(),
+    audios: [...audios].sort(),
+  }
+})
+
+const hasAnyQualityFacet = computed(() => {
+  const f = availableQualityFacets.value
+  return f.codecs.length > 0 || f.hdrs.length > 0 || f.fpsList.length > 0 || f.audios.length > 0
+})
+
+const availableResultSources = computed(() =>
+  (searchResult.value?.source_results || []).filter(sr => sr.ok && sr.count > 0),
+)
+
+const hasActiveBrowseFilter = computed(() =>
+  packFilter.value !== 'all' ||
+  parseOptNum(epMin.value) !== null ||
+  parseOptNum(epMax.value) !== null ||
+  recencyDays.value > 0 ||
+  Boolean(resultSourceFilter.value) ||
+  Boolean(codecFilter.value) ||
+  Boolean(hdrFilter.value) ||
+  Boolean(fpsFilter.value) ||
+  Boolean(audioFilter.value) ||
+  onlyVerifiedAlive.value ||
+  seasonFilter.value > 0,
+)
+
+const visibleItems = computed(() => {
+  let list =
+    viewFilter.value === 'all'
+      ? evaluatedItems.value
+      : viewFilter.value === 'matched'
+        ? evaluatedItems.value.filter(i => i.matched)
+        : evaluatedItems.value.filter(i => i.actionable)
+  if (seasonFilter.value > 0) {
+    list = list.filter(i => itemSeasonNumber(i) === seasonFilter.value)
+  }
+  if (packFilter.value === 'pack') {
+    list = list.filter(i => {
+      const r = itemEpRange(i)
+      return Boolean(i.parsed.is_season_pack || i.parsed.is_batch || r.end > r.start)
+    })
+  } else if (packFilter.value === 'single') {
+    list = list.filter(i => {
+      const r = itemEpRange(i)
+      return Boolean(!i.parsed.is_season_pack && !i.parsed.is_batch && r.end === r.start && r.start > 0)
+    })
+  }
+  const minEp = parseOptNum(epMin.value)
+  const maxEp = parseOptNum(epMax.value)
+  if (minEp !== null || maxEp !== null) {
+    list = list.filter(i => {
+      const isSeasonPack = Boolean(i.parsed.is_season_pack)
+      const rawStart = i.parsed.episode || i.parsed.raw_episode || 0
+      if (isSeasonPack && rawStart === 0) return true
+      if (rawStart <= 0) return false
+      const end = Math.max(i.parsed.episode_end || i.parsed.raw_episode_end || rawStart, rawStart)
+      if (minEp !== null && end < minEp) return false
+      if (maxEp !== null && rawStart > maxEp) return false
+      return true
+    })
+  }
+  if (recencyDays.value > 0) {
+    const cutoff = Date.now() - recencyDays.value * 86400 * 1000
+    list = list.filter(i => {
+      const ms = itemPubMs(i)
+      return ms > 0 && ms >= cutoff
+    })
+  }
+  if (resultSourceFilter.value) {
+    list = list.filter(i => (i.sources || []).includes(resultSourceFilter.value))
+  }
+  if (codecFilter.value) {
+    const want = codecFilter.value.toLowerCase()
+    list = list.filter(i => (i.parsed.quality?.codec || '').toLowerCase() === want)
+  }
+  if (hdrFilter.value) {
+    const want = hdrFilter.value.toLowerCase()
+    list = list.filter(i => (i.parsed.quality?.hdr || '').toLowerCase() === want)
+  }
+  if (fpsFilter.value) {
+    const want = fpsFilter.value.toLowerCase()
+    list = list.filter(i => (i.parsed.quality?.fps || '').toLowerCase() === want)
+  }
+  if (audioFilter.value) {
+    const want = audioFilter.value.toLowerCase()
+    list = list.filter(i => (i.parsed.quality?.audio || '').toLowerCase() === want)
+  }
+  if (onlyVerifiedAlive.value) {
+    list = list.filter(i => shareCheckMap.value[i.info_hash]?.alive === true)
+  }
+  const mode = resultSort.value
+  if (mode === 'default') return list
+  const copy = [...list]
+  copy.sort((a, b) => {
+    if (mode === 'season_ep_asc') {
+      return compareBySeasonEpAsc(a, b)
+    }
+    if (mode === 'season_ep_desc') {
+      const ra = itemEpRange(a)
+      const rb = itemEpRange(b)
+      if (ra.hasOrder !== rb.hasOrder) return ra.hasOrder ? -1 : 1
+      if (ra.season !== rb.season) return rb.season - ra.season
+      if (ra.end !== rb.end) return rb.end - ra.end
+      if (ra.start !== rb.start) return rb.start - ra.start
+      const resDiff = (b.parsed.quality?.resolution || 0) - (a.parsed.quality?.resolution || 0)
+      if (resDiff !== 0) return resDiff
+      if ((a.kind === 'share115') !== (b.kind === 'share115')) return a.kind === 'share115' ? -1 : 1
+      return itemPubMs(b) - itemPubMs(a)
+    }
+    if (mode === 'pack_first') {
+      const ra = itemEpRange(a)
+      const rb = itemEpRange(b)
+      const rank = (it: RSSSearchItem, r: ReturnType<typeof itemEpRange>) => {
+        if (it.parsed.is_season_pack) return 0
+        if (it.parsed.is_batch || r.end > r.start) return 1
+        if (r.hasOrder) return 2
+        return 3
+      }
+      const rankDiff = rank(a, ra) - rank(b, rb)
+      if (rankDiff !== 0) return rankDiff
+      const spanDiff = (rb.end - rb.start) - (ra.end - ra.start)
+      if (spanDiff !== 0) return spanDiff
+      return compareBySeasonEpAsc(a, b)
+    }
+    if (mode === 'quality_desc') {
+      const resDiff = (b.parsed.quality?.resolution || 0) - (a.parsed.quality?.resolution || 0)
+      if (resDiff !== 0) return resDiff
+      return compareBySeasonEpAsc(a, b)
+    }
+    // time_desc
+    return itemPubMs(b) - itemPubMs(a)
+  })
+  return copy
+})
+
+watch(
+  () => searchResult.value,
+  res => {
+    seasonFilter.value = 0
+    if (!res) {
+      resultSort.value = 'default'
+      userPickedSort.value = false
+      clearBrowseFilters()
+      return
+    }
+    if (!userPickedSort.value) {
+      const lib = res.library_summary
+      const isEmptyTV = Boolean(lib && lib.tmdb_kind !== 'movie' && (lib.total_episodes || 0) === 0)
+      resultSort.value = isEmptyTV ? 'season_ep_asc' : 'default'
+    }
+  },
+  { immediate: true },
+)
 
 // Friendly status digest when local library already covers all matched RSS items (TV or Movie)
 const upToDateInfo = computed(() => {
@@ -937,12 +1710,21 @@ async function loadInitial() {
       settingsApi.listWeComApps().catch(() => ({ items: [] as WeComAppInfo[] })),
     ])
     builtinSources.value = srcRes.sources || []
+    syncWorkbenchCustomSources(builtinSources.value)
     subscriptions.value = subRes.items || []
-    if (!subscriptions.value.length) {
-      panelMode.value = 'discover'
+    if (!rssPanelInitialized.value && !editingSubId.value && !searchResult.value) {
+      if (!subscriptions.value.length) {
+        panelMode.value = 'discover'
+      } else {
+        panelMode.value = 'subs'
+      }
+      rssPanelInitialized.value = true
+    } else {
+      rssPanelInitialized.value = true
+    }
+    if (panelMode.value === 'discover') {
       void loadDiscover()
-    } else if (!editingSubId.value) {
-      panelMode.value = 'subs'
+    } else if (panelMode.value === 'subs') {
       if (subscribingSubs.value.length > 0) subStatusTab.value = 'subscribing'
       else if (incompleteSubs.value.length > 0) subStatusTab.value = 'incomplete'
       else if (completedSubs.value.length > 0) subStatusTab.value = 'completed'
@@ -963,6 +1745,67 @@ async function loadInitial() {
   }
 }
 
+function syncWorkbenchCustomSources(sources: RSSSourceMeta[]) {
+  // Existing subscriptions have their own selection, including the empty follow-defaults list.
+  if (editingSubId.value) return
+  const validIds = new Set(sources.map(s => s.id))
+  workbench.sources = workbench.sources.filter(id => !id.startsWith('rss:') || validIds.has(id))
+  for (const id of [...rssKnownCustomSourceIds]) {
+    if (!validIds.has(id)) rssKnownCustomSourceIds.delete(id)
+  }
+  for (const s of sources) {
+    if (s.id.startsWith('rss:') && !rssKnownCustomSourceIds.has(s.id)) {
+      rssKnownCustomSourceIds.add(s.id)
+      if (s.default_enabled && !workbench.sources.includes(s.id)) {
+        workbench.sources.push(s.id)
+      }
+    }
+  }
+}
+
+function addCustomFeedRow() {
+  extCustomFeeds.value.push({
+    _key: `cf-${customFeedKeySeq++}`,
+    id: '',
+    name: '',
+    url: '',
+    enabled: true,
+    default_enabled: true,
+    strip_trackers: true,
+    has_secret_url: false,
+    testing: false,
+    health: null,
+  })
+}
+
+function removeCustomFeedRow(key: string) {
+  extCustomFeeds.value = extCustomFeeds.value.filter(f => f._key !== key)
+}
+
+async function testCustomFeedRow(feed: EditableCustomFeed) {
+  feed.testing = true
+  try {
+    const res = await rssApi.checkCustomFeed({
+      id: feed.id || undefined,
+      url: feed.url.trim(),
+      strip_trackers: feed.strip_trackers,
+    })
+    feed.health = res
+    if (res.ok) {
+      pushToast(
+        `${feed.name || '自定义 RSS'} 连通正常：解析 ${res.count} 条（直出 Hash ${res.direct_hash_count} · 按需算 Hash ${res.deferred_count}）`,
+        'ok',
+      )
+    } else {
+      pushToast(`测试失败：${res.error || '未知错误'}`, 'danger')
+    }
+  } catch (err) {
+    reportError(err, '测试自定义 RSS 源失败')
+  } finally {
+    feed.testing = false
+  }
+}
+
 function applyExtConfig(cfg: RSSExternalSourcesConfig) {
   extForm.pansou_enabled = Boolean(cfg.pansou_enabled)
   extForm.pansou_url = cfg.pansou_url || ''
@@ -970,6 +1813,12 @@ function applyExtConfig(cfg: RSSExternalSourcesConfig) {
   extForm.pansou_token = ''
   extForm.tg_channels_text = (cfg.tg_channels || []).join(', ')
   extForm.ad_block_text = (cfg.ad_block_words || []).join(', ')
+  extCustomFeeds.value = (cfg.custom_feeds || []).map(f => ({
+    ...f,
+    _key: f.id || `cf-${customFeedKeySeq++}`,
+    testing: false,
+    health: null,
+  }))
   extForm.cms_enabled = Boolean(cfg.cms_enabled)
   extForm.cms_mode = cfg.cms_mode === 'open_api' ? 'open_api' : cfg.cms_forward_url || cfg.cms_mode === 'wecom_forward' ? 'wecom_forward' : 'open_api'
   extForm.cms_url = cfg.cms_url || ''
@@ -981,17 +1830,32 @@ function applyExtConfig(cfg: RSSExternalSourcesConfig) {
   extForm.cms_wecom_token = ''
   extSavedTokens.cmsWeComAESKey = Boolean(cfg.cms_wecom_aes_key)
   extForm.cms_wecom_aes_key = ''
+  extForm.cms_auto_sync_enabled = Boolean(cfg.cms_auto_sync_enabled)
+  extForm.cms_jellyfin_url = cfg.cms_jellyfin_url || ''
+  extSavedTokens.cmsJFKey = Boolean(cfg.cms_jellyfin_api_key)
+  extForm.cms_jellyfin_api_key = ''
   cmsEnabledSaved.value = Boolean(cfg.cms_enabled && (cfg.cms_forward_url || cfg.cms_url))
 }
 
 async function saveExternalConfig() {
   extSaving.value = true
   try {
+    const customFeedsPayload: RSSCustomFeed[] = extCustomFeeds.value
+      .filter(f => f.name.trim() || f.url.trim())
+      .map(f => ({
+        id: f.id,
+        name: f.name.trim(),
+        url: f.url.trim(),
+        enabled: f.enabled,
+        default_enabled: f.default_enabled,
+        strip_trackers: f.strip_trackers,
+      }))
     const saved = await rssApi.saveConfig({
       pansou_enabled: extForm.pansou_enabled,
       pansou_url: extForm.pansou_url.trim(),
       pansou_token: extForm.pansou_token.trim() || (extSavedTokens.pansou ? '********' : ''),
       tg_channels: splitKeywords(extForm.tg_channels_text),
+      custom_feeds: customFeedsPayload,
       ad_block_words: splitKeywords(extForm.ad_block_text),
       cms_enabled: extForm.cms_enabled,
       cms_mode: extForm.cms_mode,
@@ -1001,14 +1865,21 @@ async function saveExternalConfig() {
       cms_wecom_corp_id: extForm.cms_wecom_corp_id.trim(),
       cms_wecom_token: extForm.cms_wecom_token.trim() || (extSavedTokens.cmsWeComToken ? '********' : ''),
       cms_wecom_aes_key: extForm.cms_wecom_aes_key.trim() || (extSavedTokens.cmsWeComAESKey ? '********' : ''),
+      cms_auto_sync_enabled: extForm.cms_auto_sync_enabled,
+      cms_jellyfin_url: extForm.cms_jellyfin_url.trim(),
+      cms_jellyfin_api_key: extForm.cms_jellyfin_api_key.trim() || (extSavedTokens.cmsJFKey ? '********' : ''),
     })
     applyExtConfig(saved)
+    const srcRes = await rssApi.sources()
+    builtinSources.value = srcRes.sources || []
+    syncWorkbenchCustomSources(builtinSources.value)
+    const customCnt = (saved.custom_feeds || []).filter(f => f.enabled).length
     pushToast(
-      `已保存配置（PanSou ${saved.pansou_enabled ? '已启用' : '已关闭'} · TG ${saved.tg_channels.length} 个 · CMS ${saved.cms_enabled ? '已启用' : '未启用'}）`,
+      `已保存配置（PanSou ${saved.pansou_enabled ? '已启用' : '已关闭'} · TG ${saved.tg_channels.length} 个 · 常驻 RSS ${customCnt} 个 · CMS ${saved.cms_enabled ? '已启用' : '未启用'}）`,
       'ok',
     )
   } catch (err) {
-    reportError(err, '保存 PanSou / TG / CMS 配置失败')
+    reportError(err, '保存外部源与常驻 RSS 配置失败')
   } finally {
     extSaving.value = false
   }
@@ -1056,6 +1927,26 @@ async function testCMSConn() {
     reportError(err, '检测 CMS 连通失败')
   } finally {
     cmsChecking.value = false
+  }
+}
+
+async function testCMSJellyfinConn() {
+  cmsJFChecking.value = true
+  try {
+    const res = await rssApi.checkCMSJellyfin({
+      url: extForm.cms_jellyfin_url.trim(),
+      api_key: extForm.cms_jellyfin_api_key.trim() || (extSavedTokens.cmsJFKey ? '********' : ''),
+    })
+    cmsJFHealth.value = res
+    if (res.ok) {
+      pushToast(res.message || 'CMS Jellyfin 连通正常', 'ok')
+    } else {
+      pushToast(`CMS Jellyfin 连接失败：${res.error || '未知错误'}`, 'danger')
+    }
+  } catch (err) {
+    reportError(err, '检测 CMS Jellyfin 连通失败')
+  } finally {
+    cmsJFChecking.value = false
   }
 }
 
@@ -1177,27 +2068,52 @@ async function checkSharesValidity() {
   }
 }
 
+function clearSearchBindingState() {
+  workbench.tmdb_id = 0
+  workbench.tmdb_title = ''
+  workbench.tmdb_kind = ''
+  workbench.source_season = 0
+  workbench.season = 0
+  workbench.episode_offset = 0
+  workbench.groups = []
+  workbench.include_regex = ''
+  workbench.exclude_regex = ''
+  saveForm.name = ''
+  userUnboundTmdb.value = false
+  showTmdbPicker.value = false
+  clearBrowseFilters()
+}
+
+const editingSubQueryMismatch = computed(() => {
+  if (!editingSubId.value) return false
+  const q = workbench.query.trim()
+  return Boolean(q && lastSearchedQuery.value && q !== lastSearchedQuery.value)
+})
+
+async function searchAsNewTitle() {
+  cancelEditSub(true)
+  await runSearch()
+}
+
 async function runSearch() {
   const q = workbench.query.trim()
-  if (!q && !workbench.custom_url.trim()) {
-    pushToast('请输入剧名/片名关键字，或展开填写自定义 RSS 链接', 'warn')
+  if (!q && !workbench.custom_url.trim() && !hasSelectedCustomFeed.value) {
+    pushToast('请输入剧名/片名关键字、勾选常驻自定义 RSS 源，或填写自定义 RSS 链接', 'warn')
     return
   }
   // Whenever user switches to a different keyword (outside editing a saved subscription),
   // clear stale TMDB binding, season/offset rules, and group filters from the previous title!
-  if (lastSearchedQuery.value && q !== lastSearchedQuery.value && !editingSubId.value) {
-    workbench.tmdb_id = 0
-    workbench.tmdb_title = ''
-    workbench.tmdb_kind = ''
-    workbench.source_season = 0
-    workbench.season = 0
-    workbench.episode_offset = 0
-    workbench.groups = []
-    saveForm.name = ''
-    userUnboundTmdb.value = false
-    showTmdbPicker.value = false
+  if (
+    !editingSubId.value &&
+    q &&
+    ((lastSearchedQuery.value && q !== lastSearchedQuery.value) ||
+      (!lastSearchedQuery.value && workbench.tmdb_id > 0))
+  ) {
+    clearSearchBindingState()
   }
-  lastSearchedQuery.value = q
+  if (!editingSubId.value) {
+    lastSearchedQuery.value = q
+  }
   searching.value = true
   try {
     const autoMatch = Boolean(q && workbench.tmdb_id === 0 && !userUnboundTmdb.value)
@@ -1207,6 +2123,8 @@ async function runSearch() {
       custom_url: workbench.custom_url.trim() || undefined,
       include_keywords: splitKeywords(workbench.include_text),
       exclude_keywords: splitKeywords(workbench.exclude_text),
+      include_regex: workbench.include_regex.trim() || undefined,
+      exclude_regex: workbench.exclude_regex.trim() || undefined,
       groups: workbench.groups,
       min_resolution: workbench.min_resolution,
       exclude_batch: workbench.exclude_batch,
@@ -1243,7 +2161,13 @@ async function runSearch() {
 }
 
 function buildSuggestedName(): string {
-  const base = workbench.tmdb_title || workbench.query.trim() || 'RSS 追更'
+  const selectedFeedNames = builtinSources.value
+    .filter(s => s.id.startsWith('rss:') && workbench.sources.includes(s.id))
+    .map(s => s.name)
+  const base =
+    workbench.tmdb_title ||
+    workbench.query.trim() ||
+    (selectedFeedNames.length ? selectedFeedNames.join(' + ') : 'RSS 追更')
   const tags: string[] = []
   if (workbench.season > 0) tags.push(`S${String(workbench.season).padStart(2, '0')}`)
   if (workbench.min_resolution === 2160) tags.push('4K')
@@ -1354,6 +2278,57 @@ async function offlineSelected(single?: RSSSearchItem) {
   }
 }
 
+function canSendToQB(item: RSSSearchItem): boolean {
+  if (!qbEnabledSaved.value) return false
+  if (item.kind === 'share115') return false
+  const m = (item.magnet || '').trim().toLowerCase()
+  if (m.startsWith('ed2k://')) return false
+  return Boolean(item.info_hash || m)
+}
+
+async function submitSelectedToQB(single?: RSSSearchItem) {
+  const rawTargets = single ? [single] : evaluatedItems.value.filter(it => selectedSet.value.has(it.info_hash))
+  const targets = rawTargets.filter(canSendToQB)
+  if (!targets.length) {
+    pushToast('所选条目中没有可交给 qBittorrent 的 PT 种子或磁力链接', 'warn')
+    return
+  }
+  submittingQB.value = true
+  try {
+    const res = await rssApi.submitQB({
+      items: targets.map(it => ({
+        kind: it.kind || 'magnet',
+        info_hash: it.info_hash,
+        title: it.title,
+        magnet: it.magnet || '',
+        share_url: it.share_url || '',
+        share_code: it.share_code || '',
+        source: it.sources[0] || '',
+        season: it.parsed.season || workbench.season || 0,
+        episode: it.parsed.episode || 0,
+        episode_end: it.parsed.episode_end || 0,
+        quality_label: it.parsed.quality_label || '',
+        pub_date: it.pub_date,
+      })),
+      tmdb_kind: workbench.tmdb_id > 0 ? workbench.tmdb_kind : '',
+      tmdb_id: workbench.tmdb_id > 0 ? workbench.tmdb_id : 0,
+      season: workbench.season,
+      auto_organize: workbench.auto_organize,
+    })
+    pushToast(
+      `已提交 ${res.submitted} 条任务至 qBittorrent（标签 ${qbTagSaved.value}），下完自动上传 115 入库`,
+      'ok',
+    )
+    if (!single) {
+      selectedHashes.value = []
+    }
+  } catch (err) {
+    reportError(err, '提交至 qBittorrent 失败')
+  } finally {
+    submittingQB.value = false
+  }
+}
+
 const distinctActionableEpisodes = computed(() => {
   const seen = new Set<string>()
   let count = 0
@@ -1378,8 +2353,8 @@ const isEmptyLibraryShow = computed(() => {
 })
 
 async function openSaveDrawer() {
-  if (!workbench.query.trim() && !workbench.custom_url.trim()) {
-    pushToast('请先输入关键字或自定义 RSS 地址', 'warn')
+  if (!workbench.query.trim() && !workbench.custom_url.trim() && !hasSelectedCustomFeed.value) {
+    pushToast('请先输入关键字、勾选常驻自定义 RSS 源或填写自定义 RSS 地址', 'warn')
     return
   }
   if (!editingSubId.value) {
@@ -1393,8 +2368,6 @@ async function openSaveDrawer() {
     }
   }
   showSaveDrawer.value = true
-  await nextTick()
-  saveDrawerRef.value?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
 }
 
 async function saveSubscription() {
@@ -1411,6 +2384,8 @@ async function saveSubscription() {
         include_set: true,
         exclude_keywords: splitKeywords(workbench.exclude_text),
         exclude_set: true,
+        include_regex: workbench.include_regex.trim(),
+        exclude_regex: workbench.exclude_regex.trim(),
         groups: [...workbench.groups],
         groups_set: true,
         min_resolution: workbench.min_resolution,
@@ -1429,8 +2404,7 @@ async function saveSubscription() {
         interval_minutes: saveForm.interval_minutes,
       })
       pushToast(`已更新追更订阅：${res.item.name}`, 'ok')
-      editingSubId.value = ''
-      showSaveDrawer.value = false
+      cancelEditSub()
     } else {
       const res = await rssApi.createSubscription({
         name: saveForm.name.trim() || buildSuggestedName(),
@@ -1439,6 +2413,8 @@ async function saveSubscription() {
         custom_url: workbench.custom_url.trim() || undefined,
         include_keywords: splitKeywords(workbench.include_text),
         exclude_keywords: splitKeywords(workbench.exclude_text),
+        include_regex: workbench.include_regex.trim() || undefined,
+        exclude_regex: workbench.exclude_regex.trim() || undefined,
         groups: [...workbench.groups],
         min_resolution: workbench.min_resolution,
         exclude_batch: workbench.exclude_batch,
@@ -1462,7 +2438,12 @@ async function saveSubscription() {
       const submitted = res.summary?.submitted || 0
       const failed = res.summary?.failed || 0
       const skipped = res.summary?.skipped_seen || 0
-      const targetText = saveForm.delivery_target === 'cms' ? '推送至 CMS' : '提交 115 入库'
+      const targetText =
+        saveForm.delivery_target === 'cms'
+          ? '推送至 CMS'
+          : saveForm.delivery_target === 'both'
+            ? '双端同步（115 入库 + 校验同步 CMS）'
+            : '提交 115 入库'
       const failNote = failed > 0 ? `（自动排除 ${failed} 条失效链接并兜底）` : ''
       pushToast(
         submitted > 0
@@ -1502,6 +2483,8 @@ async function loadSubIntoWorkbench(sub: RSSSubscription) {
   workbench.groups = sub.groups ? [...sub.groups] : []
   workbench.include_text = (sub.include_keywords || []).join(', ')
   workbench.exclude_text = (sub.exclude_keywords || []).join(', ')
+  workbench.include_regex = sub.include_regex || ''
+  workbench.exclude_regex = sub.exclude_regex || ''
   workbench.exclude_batch = sub.exclude_batch
   workbench.tmdb_kind = (sub.tmdb_kind as 'tv' | 'movie' | '') || ''
   workbench.tmdb_id = sub.tmdb_id || 0
@@ -1515,16 +2498,28 @@ async function loadSubIntoWorkbench(sub: RSSSubscription) {
   workbench.auto_organize = sub.auto_organize
   lastSearchedQuery.value = sub.query || ''
   saveForm.name = sub.name
-  saveForm.delivery_target = sub.delivery_target === 'cms' ? 'cms' : '115'
+  saveForm.delivery_target =
+    sub.delivery_target === 'cms' || sub.delivery_target === 'both' ? sub.delivery_target : '115'
   saveForm.interval_minutes = sub.interval_minutes || 60
   showSaveDrawer.value = false
   pushToast(`已载入「${sub.name}」到搜索调试台，修改后可保存更新`, 'info')
   await runSearch()
 }
 
-function cancelEditSub() {
+function cancelEditSub(resetBinding = false) {
+  if (workbenchFollowsDefaults.value) workbench.sources = [...defaultSourceIds.value]
+  const queryChanged = Boolean(
+    workbench.query.trim() && lastSearchedQuery.value && workbench.query.trim() !== lastSearchedQuery.value,
+  )
   editingSubId.value = ''
   showSaveDrawer.value = false
+  if (resetBinding || queryChanged) {
+    clearSearchBindingState()
+    lastSearchedQuery.value = ''
+    searchResult.value = null
+    selectedHashes.value = []
+    showSourceDiagnostics.value = false
+  }
 }
 
 async function toggleSubEnabled(sub: RSSSubscription) {
@@ -1695,96 +2690,152 @@ function formatEpisode(season?: number, ep?: number, epEnd?: number): string {
 
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener('click', closeHeaderMenus)
   void loadInitial()
+  void qbApi
+    .getConfig()
+    .then(cfg => {
+      qbEnabledSaved.value = Boolean(cfg.enabled && cfg.url)
+      qbTagSaved.value = cfg.tag || '115-direct'
+    })
+    .catch(() => {})
 })
 </script>
 
 <template>
   <div class="rss-stack">
-    <!-- Top Mode Switcher: My Subscriptions | TMDB/Douban Discover & Subscribe | Manual Resource Search -->
+    <!-- Unified Single-Row Mode & Action Bar (Scheme A) -->
     <div class="rss-mode-bar">
-      <div class="mode-seg" role="tablist">
+      <div class="sub-seg-bar rss-top-seg" role="tablist">
         <button
           type="button"
           role="tab"
-          class="mode-seg-btn"
-          :class="{ active: panelMode === 'subs' }"
-          @click="panelMode = 'subs'"
+          class="sub-seg-btn"
+          :class="{ active: props.topMode === 'rss' && panelMode === 'subs' }"
+          @click="selectTopView('subs')"
         >
-          <Rss :size="14" />
+          <Rss :size="13" />
           <span>我的订阅</span>
-          <span v-if="subscribingSubs.length + incompleteSubs.length > 0" class="mode-badge num">
-            {{ subscribingSubs.length + incompleteSubs.length }}
-          </span>
+          <span v-if="activeRssCount > 0" class="seg-cnt num">{{ activeRssCount }}</span>
         </button>
         <button
           type="button"
           role="tab"
-          class="mode-seg-btn"
-          :class="{ active: panelMode === 'discover' }"
-          @click="panelMode = 'discover'"
+          class="sub-seg-btn"
+          :class="{ active: props.topMode === 'share' }"
+          @click="selectTopView('share')"
         >
-          <Compass :size="14" />
-          <span>发现 / 新增追更</span>
+          <Link2 :size="13" />
+          <span>115 分享</span>
+          <span v-if="props.shareCount > 0" class="seg-cnt num">{{ props.shareCount }}</span>
         </button>
         <button
           type="button"
           role="tab"
-          class="mode-seg-btn"
-          :class="{ active: panelMode === 'search' }"
-          @click="panelMode = 'search'"
+          class="sub-seg-btn"
+          :class="{ active: props.topMode === 'rss' && panelMode === 'discover' }"
+          @click="selectTopView('discover')"
         >
-          <Search :size="14" />
-          <span>{{ editingSubId ? '调试订阅规则' : '资源直搜' }}</span>
+          <Compass :size="13" />
+          <span>发现</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="sub-seg-btn"
+          :class="{ active: props.topMode === 'rss' && panelMode === 'search' }"
+          @click="selectTopView('search')"
+        >
+          <Search :size="13" />
+          <span>{{ editingSubId ? '调试规则' : '资源直搜' }}</span>
         </button>
       </div>
-      <div class="page-actions">
-        <template v-if="panelMode === 'subs'">
-          <div class="view-seg" role="tablist" aria-label="视图切换">
+
+      <div class="page-actions rss-top-actions" @click.stop>
+        <button type="button" class="btn btn-sm" @click="openExtDrawer('rss')">
+          <Settings2 :size="13" />
+          <span>外部源</span>
+          <span v-if="enabledCustomFeedCount > 0" class="seg-cnt num">{{ enabledCustomFeedCount }}</span>
+        </button>
+
+        <div class="hdr-menu-wrap">
+          <button type="button" class="btn btn-sm" @click="toggleHeaderMenu('maint')">
+            <RefreshCw :size="13" :class="{ spin: checkingAll || syncingOffline || props.shareCheckingAll }" />
+            <span>维护</span>
+            <ChevronDown :size="13" />
+          </button>
+          <div v-if="openHeaderMenu === 'maint'" class="hdr-dropdown" role="menu">
             <button
               type="button"
-              class="view-seg-btn"
-              :class="{ active: subViewMode === 'grid' }"
-              title="海报卡片墙"
-              @click="subViewMode = 'grid'"
+              class="hdr-drop-item"
+              role="menuitem"
+              :disabled="!canWrite || checkingAll || !activeRssCount"
+              @click="openHeaderMenu = ''; checkAllSubs()"
             >
-              <LayoutGrid :size="13" /> 海报墙
+              <RefreshCw :size="14" :class="{ spin: checkingAll }" />
+              <span><strong>巡检全部 RSS 订阅</strong><small>核对订阅中与未完成的聚合追更</small></span>
+            </button>
+            <button
+              v-if="props.shareCount > 0"
+              type="button"
+              class="hdr-drop-item"
+              role="menuitem"
+              :disabled="!canWrite || props.shareCheckingAll"
+              @click="openHeaderMenu = ''; emit('check-all-shares')"
+            >
+              <Link2 :size="14" />
+              <span><strong>巡检全部 115 分享</strong><small>检查固定分享链接是否有新增集数</small></span>
             </button>
             <button
               type="button"
-              class="view-seg-btn"
-              :class="{ active: subViewMode === 'list' }"
-              title="紧凑列表"
-              @click="subViewMode = 'list'"
+              class="hdr-drop-item"
+              role="menuitem"
+              :disabled="!canWrite || syncingOffline"
+              @click="openHeaderMenu = ''; triggerSyncOffline()"
             >
-              <List :size="13" /> 列表
+              <CloudDownload :size="14" :class="{ spin: syncingOffline }" />
+              <span><strong>同步离线下载进度</strong><small>拉取最新 115 云离线状态</small></span>
+            </button>
+            <button
+              type="button"
+              class="hdr-drop-item"
+              role="menuitem"
+              @click="openExtDrawer('webhook')"
+            >
+              <Webhook :size="14" />
+              <span><strong>外部 Webhook 接入</strong><small>管理第三方自动投递入口与 Token</small></span>
             </button>
           </div>
-          <button type="button" class="btn btn-sm" :disabled="!canWrite || syncingOffline" @click="triggerSyncOffline">
-            <CloudDownload :size="13" :class="{ spin: syncingOffline }" />
-            {{ syncingOffline ? '同步中…' : '同步离线' }}
+        </div>
+
+        <div class="hdr-menu-wrap">
+          <button type="button" class="btn btn-primary btn-sm" @click="toggleHeaderMenu('add')">
+            <Plus :size="14" />
+            <span>新增追更</span>
+            <ChevronDown :size="13" />
           </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="!canWrite || checkingAll || !(subscribingSubs.length + incompleteSubs.length)"
-            @click="checkAllSubs"
-          >
-            <RefreshCw :size="13" :class="{ spin: checkingAll }" />
-            {{ checkingAll ? '巡检中…' : '巡检全部' }}
-          </button>
-          <button type="button" class="btn btn-primary btn-sm" @click="panelMode = 'discover'">
-            <Plus :size="13" /> 新增追更
-          </button>
-        </template>
-        <template v-else>
-          <button v-if="subscriptions.length" type="button" class="btn btn-sm" @click="panelMode = 'subs'">
-            返回我的订阅 ({{ subscriptions.length }})
-          </button>
-        </template>
+          <div v-if="openHeaderMenu === 'add'" class="hdr-dropdown" role="menu">
+            <button type="button" class="hdr-drop-item" role="menuitem" @click="handleAddAction('discover')">
+              <Compass :size="14" />
+              <span><strong>从 TMDB / 豆瓣发现</strong><small>选定作品与季号，后台自动搜源</small></span>
+            </button>
+            <button type="button" class="hdr-drop-item" role="menuitem" @click="handleAddAction('search')">
+              <Search :size="14" />
+              <span><strong>关键字资源直搜</strong><small>按画质与压制组精准建立追更规则</small></span>
+            </button>
+            <button type="button" class="hdr-drop-item" role="menuitem" @click="handleAddAction('share')">
+              <Link2 :size="14" />
+              <span><strong>粘贴 115 分享链接</strong><small>监控固定分享文件夹增量更新</small></span>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
 
+    <!-- 115 Fixed Share Subscriptions Slot -->
+    <slot v-if="props.topMode === 'share'" name="share" />
+
+    <template v-else>
     <!-- TMDB + Douban Discovery & Media-First Subscribe Wall -->
     <section v-if="panelMode === 'discover'" class="card discover-panel">
       <div class="discover-head">
@@ -1931,181 +2982,30 @@ onMounted(() => {
     </section>
 
     <!-- Aggregated Search & Real-time Filter Workbench -->
-    <section v-if="panelMode === 'search'" class="card rss-workbench">
-      <div class="card-header">
-        <div>
-          <span class="page-kicker">RSS MAGNET AGGREGATOR &amp; AUTO-OFFLINE</span>
-          <h2 class="card-title">
-            {{ editingSubId ? '正在调试已保存的 RSS 订阅规则' : '关键字聚合搜索 · 一键过滤并追更' }}
-          </h2>
-          <p class="card-desc">
-            输入剧名/番名实时聚合多源 BT 磁力，所见即所得筛选画质、压制组与本地库已有集数，一键保存为 115 自动离线追更并在完成后自动刮削入库。
-          </p>
-        </div>
-        <div class="page-actions">
-          <button v-if="editingSubId" type="button" class="btn btn-sm" @click="cancelEditSub">
+    <section v-if="panelMode === 'search'" class="card sw-shell">
+      <!-- Compact Editing Banner (only when debugging an existing subscription) -->
+      <div v-if="editingSubId" class="sw-editing-bar" :class="{ warn: editingSubQueryMismatch }">
+        <span>
+          <SlidersHorizontal :size="13" />
+          <template v-if="editingSubQueryMismatch">
+            当前仍在调试<strong>{{ saveForm.name ? `「${saveForm.name}」` : '旧订阅' }}</strong>，TMDB 不会自动更换。
+          </template>
+          <template v-else>
+            正在调试已保存的订阅规则<strong>{{ saveForm.name ? `「${saveForm.name}」` : '' }}</strong>
+          </template>
+        </span>
+        <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0">
+          <button v-if="editingSubQueryMismatch" type="button" class="btn btn-primary btn-sm" @click="searchAsNewTitle">
+            <Search :size="12" /> 按新片搜索
+          </button>
+          <button type="button" class="btn btn-sm" @click="cancelEditSub(false)">
             <X :size="13" /> 退出编辑
           </button>
-          <button type="button" class="btn btn-sm" @click="showExtConfig = !showExtConfig">
-            <Settings2 :size="13" /> {{ showExtConfig ? '收起 PanSou / TG / CMS 配置' : 'PanSou / TG / CMS 配置' }}
-          </button>
-          <button type="button" class="btn btn-sm" @click="workbench.show_custom = !workbench.show_custom">
-            <Link2 :size="13" /> {{ workbench.show_custom ? '收起自定义 RSS' : '自定义 RSS 链接' }}
-          </button>
         </div>
       </div>
 
-      <!-- Collapsible External Sources Config (PanSou + Public TG Channels + Ad Blocker) -->
-      <div v-if="showExtConfig" class="ext-config-panel">
-        <div class="ext-config-head">
-          <strong>PanSou 盘搜 &amp; TG 公开频道配置（内置互推/机场/成人广告自动过滤）</strong>
-          <span v-if="panSouHealth" class="chip" :class="panSouHealth.ok ? 'ok-chip' : 'warn-chip'">
-            {{ panSouHealth.ok ? `已连通 · ${panSouHealth.channels_count} 频道 + ${panSouHealth.plugin_count} 插件` : `连接异常：${panSouHealth.error}` }}
-          </span>
-        </div>
-        <div class="form-grid">
-          <label class="field">
-            <span class="field-label">PanSou 服务地址（115 分享秒转存 + 磁力双通道）</span>
-            <div class="input-group">
-              <input v-model="extForm.pansou_url" class="input mono" placeholder="http://192.168.31.142:7124" :disabled="!canWrite" />
-              <button type="button" class="btn btn-sm" :disabled="panSouChecking" @click="testPanSouConn">
-                <RefreshCw v-if="panSouChecking" :size="13" class="spin" />
-                {{ panSouChecking ? '测试中…' : '测试连通' }}
-              </button>
-            </div>
-          </label>
-          <label class="field">
-            <span class="field-label">
-              PanSou 鉴权 Token（未开启鉴权可留空）
-              <span v-if="extSavedTokens.pansou" class="chip accent" style="margin-left: 6px">已保存</span>
-            </span>
-            <input
-              v-model="extForm.pansou_token"
-              type="password"
-              class="input mono"
-              :placeholder="extSavedTokens.pansou ? '留空保持已保存 Token' : '可选 Bearer Token'"
-              :disabled="!canWrite"
-            />
-          </label>
-          <label class="field">
-            <span class="field-label">直连公开 TG 频道（逗号分隔，自动跟进 Lsp115 的 telegra.ph）</span>
-            <input v-model="extForm.tg_channels_text" class="input mono" placeholder="QukanMovie, Lsp115" :disabled="!canWrite" />
-          </label>
-          <label class="field">
-            <span class="field-label">额外广告屏蔽词（选填，逗号分隔）</span>
-            <input v-model="extForm.ad_block_text" class="input" placeholder="已内置过滤互推/机场/@kuai/成人推广" :disabled="!canWrite" />
-          </label>
-        </div>
-
-        <div class="cms-push-divider">
-          <div class="ext-config-head" style="margin-bottom: 8px">
-            <strong>Cloud Media Sync (CMS) 一键转存目标（独立 115 账号直连）</strong>
-            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-              <div class="view-seg">
-                <button
-                  type="button"
-                  class="view-seg-btn"
-                  :class="{ active: extForm.cms_mode === 'wecom_forward' }"
-                  @click="extForm.cms_mode = 'wecom_forward'"
-                >
-                  企微加密转发（兼容 V2）
-                </button>
-                <button
-                  type="button"
-                  class="view-seg-btn"
-                  :class="{ active: extForm.cms_mode === 'open_api' }"
-                  @click="extForm.cms_mode = 'open_api'"
-                >
-                  CMS Open API
-                </button>
-              </div>
-              <button type="button" class="btn btn-sm" :disabled="cmsChecking" @click="testCMSConn">
-                <RefreshCw v-if="cmsChecking" :size="13" class="spin" />
-                {{ cmsChecking ? '测试中…' : '测试连通' }}
-              </button>
-              <span v-if="cmsHealth" class="chip" :class="cmsHealth.ok ? 'ok-chip' : 'warn-chip'">
-                {{ cmsHealth.ok ? cmsHealth.message : `连接异常：${cmsHealth.error}` }}
-              </span>
-            </div>
-          </div>
-
-          <div v-if="extForm.cms_mode === 'wecom_forward'" class="form-grid">
-            <label class="field">
-              <span class="field-label">CMS 企微转发地址（FORWARD_URL，如 http://cms:9527/api/wx/message?source=wx）</span>
-              <input v-model="extForm.cms_forward_url" class="input mono" placeholder="http://qise.vip:9527/api/wx/message?source=wx" :disabled="!canWrite" />
-            </label>
-            <label class="field">
-              <span class="field-label">CMS 企业微信 CorpID（WECOM_CORP_ID）</span>
-              <input v-model="extForm.cms_wecom_corp_id" class="input mono" placeholder="wwxxxxxxxxxxxxxxxx" :disabled="!canWrite" />
-            </label>
-            <label class="field">
-              <span class="field-label">
-                CMS 企微签名 Token（WECOM_TOKEN）
-                <span v-if="extSavedTokens.cmsWeComToken" class="chip accent" style="margin-left: 6px">已保存</span>
-              </span>
-              <input
-                v-model="extForm.cms_wecom_token"
-                type="password"
-                class="input mono"
-                :placeholder="extSavedTokens.cmsWeComToken ? '留空保持已保存 Token' : 'CMS 企微回调 Token'"
-                :disabled="!canWrite"
-              />
-            </label>
-            <label class="field">
-              <span class="field-label">
-                CMS 企微 EncodingAESKey（43 位密钥）
-                <span v-if="extSavedTokens.cmsWeComAESKey" class="chip accent" style="margin-left: 6px">已保存</span>
-              </span>
-              <input
-                v-model="extForm.cms_wecom_aes_key"
-                type="password"
-                class="input mono"
-                :placeholder="extSavedTokens.cmsWeComAESKey ? '留空保持已保存密钥' : '43 位 EncodingAESKey'"
-                :disabled="!canWrite"
-              />
-            </label>
-          </div>
-
-          <div v-else class="form-grid">
-            <label class="field">
-              <span class="field-label">CMS 服务地址（调用 /api/cloud/add_share_down_by_token，支持 115 分享与磁力）</span>
-              <input v-model="extForm.cms_url" class="input mono" placeholder="http://192.168.31.xxx:9527" :disabled="!canWrite" />
-            </label>
-            <label class="field">
-              <span class="field-label">
-                CMS_API_TOKEN（CMS 启动环境变量，默认 cloud_media_sync）
-                <span v-if="extSavedTokens.cms" class="chip accent" style="margin-left: 6px">已保存</span>
-              </span>
-              <input
-                v-model="extForm.cms_token"
-                type="password"
-                class="input mono"
-                :placeholder="extSavedTokens.cms ? '留空保持已保存 Token' : 'cloud_media_sync'"
-                :disabled="!canWrite"
-              />
-            </label>
-          </div>
-        </div>
-
-        <div class="toolbar" style="margin-top: 10px">
-          <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap">
-            <label class="check-inline">
-              <input v-model="extForm.pansou_enabled" type="checkbox" :disabled="!canWrite" />
-              启用 PanSou 盘搜通道
-            </label>
-            <label class="check-inline">
-              <input v-model="extForm.cms_enabled" type="checkbox" :disabled="!canWrite" />
-              启用「一键转存到 CMS」按钮
-            </label>
-          </div>
-          <button type="button" class="btn btn-primary btn-sm" :disabled="!canWrite || extSaving" @click="saveExternalConfig">
-            <Check :size="13" /> {{ extSaving ? '保存中…' : '保存全部外部配置' }}
-          </button>
-        </div>
-      </div>
-
-      <!-- Search Bar -->
-      <form class="search-bar" @submit.prevent="runSearch">
+      <!-- Row 1: Single Dominant Search Bar -->
+      <form class="sw-search-bar" @submit.prevent="runSearch">
         <div class="search-input-wrap">
           <Search :size="16" class="search-icon" />
           <input
@@ -2114,55 +3014,215 @@ onMounted(() => {
             placeholder="输入剧名 / 国漫 / 番名关键字，例如：沧元图、凡人修仙传、仙逆…"
           />
         </div>
-        <button type="submit" class="btn btn-primary" :disabled="searching">
+        <button
+          type="button"
+          class="btn sw-toggle-btn"
+          :class="{ active: showSourcesTray }"
+          @click="showSourcesTray = !showSourcesTray; if (showSourcesTray) showFilterTray = false"
+        >
+          <Rss :size="14" />
+          <span>检索源</span>
+          <span class="sw-count num">{{ activeSourceCount }}/{{ builtinSources.length }}</span>
+          <ChevronDown :size="13" class="sw-chevron" :class="{ open: showSourcesTray }" />
+        </button>
+        <button type="submit" class="btn btn-primary sw-submit-btn" :disabled="searching">
           <RefreshCw v-if="searching" :size="14" class="spin" />
           <Search v-else :size="14" />
-          {{ searching ? '多源聚合中…' : '聚合搜索' }}
+          {{ searching ? '搜索中…' : '聚合搜索' }}
         </button>
       </form>
 
-      <!-- Source Selector Pills -->
-      <div class="pill-row">
-        <span class="row-label">检索源</span>
+      <!-- Collapsible Sources Tray (includes optional custom RSS URL) -->
+      <div v-if="showSourcesTray" class="sw-tray">
+        <div class="sw-tray-head">
+          <strong>{{ workbenchFollowsDefaults ? '检索源（当前跟随默认，点击可自定义）' : '选择参与聚合搜索的检索源' }}</strong>
+          <button type="button" class="btn btn-sm btn-ghost btn-icon" @click="showSourcesTray = false"><X :size="13" /></button>
+        </div>
         <div class="pill-group">
           <button
             v-for="src in builtinSources"
             :key="src.id"
             type="button"
             class="filter-pill"
-            :class="{ active: workbench.sources.includes(src.id) }"
+            :class="{ active: activeSourceIds.includes(src.id) }"
             :title="src.description"
             @click="toggleSource(src.id)"
           >
             {{ src.name }}
           </button>
         </div>
-      </div>
-
-      <!-- Optional Custom RSS URL -->
-      <div v-if="workbench.show_custom" class="custom-rss-row">
-        <label class="field full">
-          <span class="field-label">自定义 RSS / Atom 地址（支持自建 RSSHub 或任意磁力/种子 RSS）</span>
+        <label class="sw-custom-url">
+          <Link2 :size="13" />
           <input
             v-model="workbench.custom_url"
-            class="input mono"
-            placeholder="https://example.com/rss.xml"
+            class="input mono sw-url-input"
+            placeholder="可选：临时 RSS / Atom 链接（例如 https://example.com/rss.xml）"
           />
         </label>
       </div>
 
-      <!-- TMDB Binding Bar (Direction 2: Library Episode Awareness) -->
-      <div class="tmdb-bar">
-        <div class="tmdb-left">
-          <span class="row-label">TMDB 库去重</span>
+      <!-- Row 2: Slim Inline Quick-Filter & TMDB Strip -->
+      <div class="sw-quick-bar">
+        <div class="sw-seg" role="group" aria-label="资源通道">
+          <button type="button" class="sw-seg-btn" :class="{ active: workbench.channel_filter === 'all' }" @click="workbench.channel_filter = 'all'">全部</button>
+          <button type="button" class="sw-seg-btn" :class="{ active: workbench.channel_filter === 'share115' }" @click="workbench.channel_filter = 'share115'">115 秒存</button>
+          <button type="button" class="sw-seg-btn" :class="{ active: workbench.channel_filter === 'magnet' }" @click="workbench.channel_filter = 'magnet'">磁力离线</button>
+        </div>
+
+        <div class="sw-seg" role="group" aria-label="最低画质">
+          <button
+            v-for="opt in resolutionOptions"
+            :key="opt.value"
+            type="button"
+            class="sw-seg-btn"
+            :class="{ active: workbench.min_resolution === opt.value }"
+            @click="workbench.min_resolution = opt.value"
+          >
+            {{ opt.value === 0 ? '不限' : opt.value === 2160 ? '4K' : `${opt.value}P+` }}
+          </button>
+        </div>
+
+        <div class="sw-seg" role="group" aria-label="资源形态">
+          <button type="button" class="sw-seg-btn" :class="{ active: packFilter === 'all' }" @click="packFilter = 'all'">全部形态</button>
+          <button type="button" class="sw-seg-btn" :class="{ active: packFilter === 'pack' }" @click="packFilter = 'pack'">全季·合集</button>
+          <button type="button" class="sw-seg-btn" :class="{ active: packFilter === 'single' }" @click="packFilter = 'single'">仅单集</button>
+        </div>
+
+        <!-- Inline TMDB Binding Pill -->
+        <div class="sw-tmdb-pill">
           <template v-if="workbench.tmdb_id > 0">
-            <span class="chip accent">
-              <Tv v-if="workbench.tmdb_kind === 'tv'" :size="12" />
-              <Film v-else :size="12" />
-              {{ workbench.tmdb_title || `TMDB #${workbench.tmdb_id}` }}
-              <span class="mono">({{ workbench.tmdb_kind }}:{{ workbench.tmdb_id }})</span>
+            <Tv v-if="workbench.tmdb_kind === 'tv'" :size="12" />
+            <Film v-else :size="12" />
+            <span class="sw-tmdb-name" :title="`${workbench.tmdb_kind}:${workbench.tmdb_id}`">
+              {{ workbench.tmdb_title || `#${workbench.tmdb_id}` }}
             </span>
-            <label v-if="workbench.tmdb_kind === 'tv'" class="inline-mini">
+            <span v-if="searchResult?.library_summary" class="sw-tmdb-lib">
+              <template v-if="searchResult.library_summary.tmdb_kind === 'movie'">
+                {{ searchResult.library_summary.has_movie ? '库内已有' : '未收录' }}
+              </template>
+              <template v-else>库内 {{ searchResult.library_summary.total_episodes }} 集</template>
+            </span>
+            <button type="button" class="sw-mini-action" :disabled="tmdbLookupBusy" @click="lookupTMDB">换</button>
+            <button type="button" class="sw-mini-action" title="解除 TMDB 绑定" @click="clearTMDB"><X :size="12" /></button>
+          </template>
+          <template v-else>
+            <select v-model="workbench.tmdb_kind" class="sw-kind-select" aria-label="媒体类型">
+              <option value="">自动</option>
+              <option value="tv">剧集</option>
+              <option value="movie">电影</option>
+            </select>
+            <button type="button" class="sw-mini-action accent" :disabled="tmdbLookupBusy" @click="lookupTMDB">
+              <Sparkles :size="12" /> {{ tmdbLookupBusy ? '匹配中…' : '绑定 TMDB' }}
+            </button>
+          </template>
+        </div>
+
+        <button
+          type="button"
+          class="btn btn-sm sw-filter-toggle"
+          :class="{ active: showFilterTray || activeFilterChips.length > 0 }"
+          @click="showFilterTray = !showFilterTray; if (showFilterTray) showSourcesTray = false"
+        >
+          <Filter :size="13" />
+          <span>筛选规则</span>
+          <span v-if="activeFilterChips.length" class="sw-count num">{{ activeFilterChips.length }}</span>
+          <ChevronDown :size="13" class="sw-chevron" :class="{ open: showFilterTray }" />
+        </button>
+      </div>
+
+      <!-- Active Non-Default Filter Summary Chips -->
+      <div v-if="activeFilterChips.length && !showFilterTray" class="sw-active-chips">
+        <button
+          v-for="chip in activeFilterChips"
+          :key="chip.key"
+          type="button"
+          class="sw-active-chip"
+          :class="{ warn: chip.warn }"
+          :title="`点击移除：${chip.label}`"
+          @click="chip.clear()"
+        >
+          <span>{{ chip.label }}</span>
+          <X :size="11" />
+        </button>
+        <button type="button" class="link-btn" style="font-size: 11.5px" @click="resetWorkbenchFilters">重置</button>
+      </div>
+
+      <!-- Collapsible Advanced Filter Tray -->
+      <div v-if="showFilterTray" class="sw-tray sw-filter-tray">
+        <div class="sw-tray-head">
+          <strong>订阅规则与即时筛选（0ms 生效，无需重新搜索）</strong>
+          <div style="display: flex; align-items: center; gap: 8px">
+            <button v-if="activeFilterChips.length || packFilter !== 'all'" type="button" class="link-btn" style="font-size: 12px" @click="resetWorkbenchFilters">重置全部</button>
+            <button type="button" class="btn btn-sm btn-ghost btn-icon" @click="showFilterTray = false"><X :size="13" /></button>
+          </div>
+        </div>
+
+        <div class="sw-tray-group-label">订阅规则（保存追更订阅时一并生效）</div>
+
+        <div v-if="searchResult?.groups?.length" class="sw-tray-section">
+          <span class="sw-tray-label">压制组</span>
+          <div class="pill-group">
+            <button
+              v-for="g in searchResult.groups"
+              :key="g.name"
+              type="button"
+              class="filter-pill"
+              :class="{ active: workbench.groups.includes(g.name) }"
+              @click="toggleGroup(g.name)"
+            >
+              {{ g.name }} <span class="pill-cnt">{{ g.count }}</span>
+            </button>
+            <button v-if="workbench.groups.length" type="button" class="filter-pill clear" @click="workbench.groups = []">
+              清空
+            </button>
+          </div>
+        </div>
+
+        <div class="kw-grid">
+          <label class="field">
+            <span class="field-label">必须包含关键词（逗号分隔，支持 /正则/）</span>
+            <input v-model="workbench.include_text" class="input" placeholder="例如：4K, HEVC 或 /10Bit|HDR/" />
+          </label>
+          <label class="field">
+            <span class="field-label">排除关键词（命中即过滤，支持 /正则/）</span>
+            <input v-model="workbench.exclude_text" class="input" placeholder="例如：720P, 繁中, BIG5" />
+          </label>
+          <label class="field">
+            <span class="field-label">包含正则（可选，同步保存至订阅）</span>
+            <input v-model="workbench.include_regex" class="input mono" placeholder="例如：S01E(0[1-9]|1[0-2])" />
+          </label>
+          <label class="field">
+            <span class="field-label">排除正则（可选，同步保存至订阅）</span>
+            <input v-model="workbench.exclude_regex" class="input mono" placeholder="例如：\\b(CAM|TS)\\b" />
+          </label>
+        </div>
+
+        <div class="sw-tray-bottom">
+          <div class="sw-tray-toggles">
+            <label class="check-inline">
+              <input v-model="workbench.exclude_batch" type="checkbox" />
+              排除合集/全集
+            </label>
+            <label class="check-inline">
+              <input v-model="workbench.skip_in_library" type="checkbox" />
+              跳过库中已有集
+            </label>
+            <label class="inline-mini" title="按订阅独立决定洗版策略（默认不覆盖；开启后仅在画质严格更高时替换旧版）">
+              <span>洗版策略</span>
+              <select
+                v-model="workbenchWashMode"
+                class="select mini-select"
+                @change="searchResult && workbench.tmdb_id > 0 && runSearch()"
+              >
+                <option value="none">不洗版</option>
+                <option value="unwatched">仅未看高画质</option>
+                <option value="always">始终高画质</option>
+              </select>
+            </label>
+          </div>
+
+          <div v-if="workbench.tmdb_id > 0 && workbench.tmdb_kind === 'tv'" class="sw-map-inputs">
+            <label class="inline-mini">
               <span>只抓源季</span>
               <input
                 v-model.number="workbench.source_season"
@@ -2170,11 +3230,10 @@ onMounted(() => {
                 min="0"
                 max="50"
                 class="input mini-num mono"
-                title="只抓取 RSS 标题中标明的第几季（如第3季填 3，0 表示不限）"
                 @change="searchResult && runSearch()"
               />
             </label>
-            <label v-if="workbench.tmdb_kind === 'tv'" class="inline-mini">
+            <label class="inline-mini">
               <span>映射TMDB季</span>
               <input
                 v-model.number="workbench.season"
@@ -2182,11 +3241,10 @@ onMounted(() => {
                 min="0"
                 max="50"
                 class="input mini-num mono"
-                title="强制归入 TMDB 的第几季（如 TMDB 合并为第1季就填 1，0 表示沿用源季号）"
                 @change="searchResult && runSearch()"
               />
             </label>
-            <label v-if="workbench.tmdb_kind === 'tv'" class="inline-mini">
+            <label class="inline-mini">
               <span>集数偏移</span>
               <input
                 v-model.number="workbench.episode_offset"
@@ -2194,101 +3252,121 @@ onMounted(() => {
                 min="-500"
                 max="2000"
                 class="input mini-num mono"
-                title="将源集号加上偏移量以对齐 TMDB 连续集号（例如 37+69=106）"
                 @change="searchResult && runSearch()"
               />
             </label>
-            <button type="button" class="btn btn-sm" :disabled="tmdbLookupBusy" @click="lookupTMDB">
-              换一个
-            </button>
-            <button type="button" class="btn btn-sm btn-icon" title="解除 TMDB 绑定" @click="clearTMDB">
-              <X :size="13" />
-            </button>
-          </template>
-          <template v-else>
-            <select v-model="workbench.tmdb_kind" class="select mini-select">
-              <option value="">自动识别</option>
-              <option value="tv">剧集 / 动漫</option>
-              <option value="movie">电影</option>
-            </select>
-            <button type="button" class="btn btn-sm" :disabled="tmdbLookupBusy" @click="lookupTMDB">
-              <Sparkles :size="13" /> {{ tmdbLookupBusy ? '匹配中…' : '手动选 TMDB' }}
-            </button>
-          </template>
+          </div>
         </div>
 
-        <!-- Library Summary Digest if TMDB bound -->
-        <div v-if="searchResult?.library_summary" class="lib-digest">
-          <template v-if="searchResult.library_summary.tmdb_kind === 'movie'">
-            <span class="chip" :class="searchResult.library_summary.has_movie ? 'ok-chip' : ''">
-              {{
-                searchResult.library_summary.has_movie
-                  ? `本地库已有该电影${searchResult.library_summary.movie_best_quality ? ` · ${searchResult.library_summary.movie_best_quality}` : ''}`
-                  : '本地库尚未收录该电影'
-              }}
-            </span>
-          </template>
-          <template v-else>
-            <span class="chip">本地库已收 {{ searchResult.library_summary.total_episodes }} 集</span>
-            <span
-              v-for="sd in (searchResult.library_summary.seasons || []).slice(0, 4)"
-              :key="sd.season"
-              class="chip mono"
-            >
-              S{{ String(sd.season).padStart(2, '0') }}: {{ sd.count }}集 (至E{{ sd.max_episode }})
-            </span>
-          </template>
-        </div>
-      </div>
+        <div class="sw-tray-divider" />
+        <div class="sw-tray-group-label">本次浏览筛选（仅过滤当前结果，不影响订阅规则）</div>
 
-      <!-- Automatic TMDB Air-Date Alignment Banner -->
-      <div v-if="searchResult?.auto_align?.length" class="auto-align-banner">
-        <div class="align-copy">
-          <Sparkles :size="14" style="color: #10b981; flex-shrink: 0" />
-          <strong>已通过 TMDB 播出日期自动校准（无需手动算偏移）：</strong>
-          <span v-for="m in searchResult.auto_align" :key="`${m.source_season}-${m.target_season}`" class="chip ok-chip mono">
-            源S{{ String(m.source_season).padStart(2, '0') }} → TMDB S{{ String(m.target_season).padStart(2, '0') }} ({{ m.episode_offset >= 0 ? '+' : '' }}{{ m.episode_offset }}) · 命中 {{ m.matched_count }}/{{ m.total_dated }} 集
-          </span>
-          <span v-if="searchResult.auto_align[0]?.sample" class="mono" style="opacity: 0.85">
-            例：{{ searchResult.auto_align[0].sample }}
-          </span>
-        </div>
-        <small style="color: var(--text-muted)">
-          保留「映射TMDB季 / 集数偏移」为 0 即可持续自动对齐（跨季也有效）；离线入库时 115 云端视频与本地 STRM 将同步规范命名。
-        </small>
-      </div>
+        <div class="sw-browse-grid">
+          <div class="sw-tray-section">
+            <span class="sw-tray-label">集数区间（按覆盖范围匹配）</span>
+            <div class="sw-ep-range">
+              <span>第</span>
+              <input v-model="epMin" type="number" min="1" class="input mini-num mono" placeholder="起" />
+              <span>至</span>
+              <input v-model="epMax" type="number" min="1" class="input mini-num mono" placeholder="止" />
+              <span>集</span>
+              <button v-if="epMin !== '' || epMax !== ''" type="button" class="link-btn" style="font-size: 11.5px" @click="epMin = ''; epMax = ''">清空</button>
+            </div>
+          </div>
 
-      <!-- Fallback Manual Quick-Align Helper when TMDB air_dates are unavailable -->
-      <div v-else-if="alignSuggestion && (alignSuggestion.mismatch || workbench.episode_offset !== 0 || workbench.season > 0)" class="align-bar">
-        <div class="align-copy">
-          <strong>TMDB 合并季一键对齐：</strong>
-          <span>
-            RSS 最新 <code class="mono">{{ alignSuggestion.rawLabel }}</code>，本地库最新
-            <code class="mono">S{{ String(alignSuggestion.libSeason).padStart(2, '0') }}E{{ String(alignSuggestion.libMaxEp).padStart(2, '0') }}</code>
-          </span>
+          <div class="sw-tray-section">
+            <span class="sw-tray-label">发布时间</span>
+            <div class="pill-group">
+              <button
+                v-for="r in recencyOptions"
+                :key="r.value"
+                type="button"
+                class="filter-pill sw-pill-sm"
+                :class="{ active: recencyDays === r.value }"
+                @click="recencyDays = r.value"
+              >
+                {{ r.label }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="availableResultSources.length > 1 || hasShareChecks" class="sw-tray-section sw-browse-wide">
+            <div class="sw-tray-toggles">
+              <label v-if="availableResultSources.length > 1" class="inline-mini">
+                <span>结果来源</span>
+                <select v-model="resultSourceFilter" class="select mini-select">
+                  <option value="">全部来源</option>
+                  <option v-for="sr in availableResultSources" :key="sr.id" :value="sr.id">{{ sr.name }} ({{ sr.count }})</option>
+                </select>
+              </label>
+              <label v-if="hasShareChecks" class="check-inline">
+                <input v-model="onlyVerifiedAlive" type="checkbox" />
+                仅看已验链有效的 115 链接
+              </label>
+            </div>
+          </div>
         </div>
-        <div class="align-actions">
-          <button
-            type="button"
-            class="btn btn-sm"
-            @click="applyAlign(alignSuggestion.libSeason, alignSuggestion.rawSeason, alignSuggestion.sameOffset)"
-          >
-            对齐为同集 ({{ alignSuggestion.rawLabel }} → S{{ String(alignSuggestion.libSeason).padStart(2, '0') }}E{{ String(alignSuggestion.libMaxEp).padStart(2, '0') }}, 偏移 {{ alignSuggestion.sameOffset >= 0 ? '+' : '' }}{{ alignSuggestion.sameOffset }})
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            @click="applyAlign(alignSuggestion.libSeason, alignSuggestion.rawSeason, alignSuggestion.nextOffset)"
-          >
-            对齐为下一集 (偏移 {{ alignSuggestion.nextOffset >= 0 ? '+' : '' }}{{ alignSuggestion.nextOffset }})
-          </button>
+
+        <div v-if="hasAnyQualityFacet" class="sw-quality-facets">
+          <div v-if="availableQualityFacets.codecs.length" class="sw-facet-row">
+            <span class="sw-tray-label">编码</span>
+            <div class="pill-group">
+              <button
+                v-for="c in availableQualityFacets.codecs"
+                :key="c"
+                type="button"
+                class="filter-pill sw-pill-sm mono"
+                :class="{ active: codecFilter === c }"
+                @click="codecFilter = codecFilter === c ? '' : c"
+              >{{ c }}</button>
+            </div>
+          </div>
+          <div v-if="availableQualityFacets.hdrs.length" class="sw-facet-row">
+            <span class="sw-tray-label">HDR</span>
+            <div class="pill-group">
+              <button
+                v-for="h in availableQualityFacets.hdrs"
+                :key="h"
+                type="button"
+                class="filter-pill sw-pill-sm mono"
+                :class="{ active: hdrFilter === h }"
+                @click="hdrFilter = hdrFilter === h ? '' : h"
+              >{{ h }}</button>
+            </div>
+          </div>
+          <div v-if="availableQualityFacets.fpsList.length" class="sw-facet-row">
+            <span class="sw-tray-label">帧率</span>
+            <div class="pill-group">
+              <button
+                v-for="f in availableQualityFacets.fpsList"
+                :key="f"
+                type="button"
+                class="filter-pill sw-pill-sm mono"
+                :class="{ active: fpsFilter === f }"
+                @click="fpsFilter = fpsFilter === f ? '' : f"
+              >{{ f }}</button>
+            </div>
+          </div>
+          <div v-if="availableQualityFacets.audios.length" class="sw-facet-row">
+            <span class="sw-tray-label">音频</span>
+            <div class="pill-group">
+              <button
+                v-for="a in availableQualityFacets.audios"
+                :key="a"
+                type="button"
+                class="filter-pill sw-pill-sm mono"
+                :class="{ active: audioFilter === a }"
+                @click="audioFilter = audioFilter === a ? '' : a"
+              >{{ a }}</button>
+            </div>
+          </div>
         </div>
       </div>
 
       <!-- TMDB Candidates Picker -->
       <div v-if="showTmdbPicker && tmdbCandidates.length" class="tmdb-picker">
         <div class="tmdb-picker-head">
-          <span>选择要绑定的 TMDB 作品（用于自动跳过库中已有集数 &amp; 离线后精准整理）</span>
+          <span>选择要绑定的 TMDB 作品（用于库内去重 &amp; 精准整理）</span>
           <button type="button" class="btn btn-sm btn-icon" @click="showTmdbPicker = false"><X :size="13" /></button>
         </div>
         <div class="tmdb-cand-grid">
@@ -2305,215 +3383,138 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- Real-time Filter Controls -->
-      <div class="filter-panel">
-        <div class="pill-row">
-          <span class="row-label">通道</span>
-          <div class="pill-group">
-            <button
-              type="button"
-              class="filter-pill"
-              :class="{ active: workbench.channel_filter === 'all' }"
-              @click="workbench.channel_filter = 'all'"
-            >
-              全部通道
-            </button>
-            <button
-              type="button"
-              class="filter-pill"
-              :class="{ active: workbench.channel_filter === 'share115' }"
-              @click="workbench.channel_filter = 'share115'"
-            >
-              仅 115 秒转存
-            </button>
-            <button
-              type="button"
-              class="filter-pill"
-              :class="{ active: workbench.channel_filter === 'magnet' }"
-              @click="workbench.channel_filter = 'magnet'"
-            >
-              仅磁力离线
-            </button>
-          </div>
-        </div>
-
-        <div class="pill-row">
-          <span class="row-label"><Filter :size="12" /> 清晰度</span>
-          <div class="pill-group">
-            <button
-              v-for="opt in resolutionOptions"
-              :key="opt.value"
-              type="button"
-              class="filter-pill"
-              :class="{ active: workbench.min_resolution === opt.value }"
-              @click="workbench.min_resolution = opt.value"
-            >
-              {{ opt.label }}
-            </button>
-          </div>
-
-          <div class="toggle-group">
-            <label class="check-inline">
-              <input v-model="workbench.exclude_batch" type="checkbox" />
-              排除合集/全集
-            </label>
-            <label class="check-inline">
-              <input v-model="workbench.skip_in_library" type="checkbox" />
-              跳过库中已有集
-            </label>
-            <label class="check-inline" title="按订阅独立决定洗版策略（默认不覆盖；开启后仅在画质严格更高时替换旧版）">
-              <span style="white-space: nowrap">洗版策略</span>
-              <select
-                v-model="workbenchWashMode"
-                class="select"
-                style="height: 28px; padding: 0 24px 0 8px; font-size: 12px; width: auto"
-                @change="searchResult && workbench.tmdb_id > 0 && runSearch()"
-              >
-                <option value="none">不洗版（默认）</option>
-                <option value="unwatched">仅未看高画质洗版</option>
-                <option value="always">始终高画质洗版</option>
-              </select>
-            </label>
-          </div>
-        </div>
-
-        <!-- Extracted Release Groups -->
-        <div v-if="searchResult?.groups?.length" class="pill-row">
-          <span class="row-label">压制组</span>
-          <div class="pill-group">
-            <button
-              v-for="g in searchResult.groups"
-              :key="g.name"
-              type="button"
-              class="filter-pill"
-              :class="{ active: workbench.groups.includes(g.name) }"
-              @click="toggleGroup(g.name)"
-            >
-              {{ g.name }} <span class="pill-cnt">{{ g.count }}</span>
-            </button>
-            <button
-              v-if="workbench.groups.length"
-              type="button"
-              class="filter-pill clear"
-              @click="workbench.groups = []"
-            >
-              清空组筛选
-            </button>
-          </div>
-        </div>
-
-        <!-- Keyword Include / Exclude -->
-        <div class="kw-grid">
-          <label class="field">
-            <span class="field-label">必须包含关键词（逗号分隔，支持 /正则/）</span>
-            <input
-              v-model="workbench.include_text"
-              class="input"
-              placeholder="例如：4K, HEVC 或 /10Bit|HDR/"
-            />
-          </label>
-          <label class="field">
-            <span class="field-label">排除关键词（命中任一即过滤，支持 /正则/）</span>
-            <input
-              v-model="workbench.exclude_text"
-              class="input"
-              placeholder="例如：720P, 繁中, BIG5"
-            />
-          </label>
-        </div>
-      </div>
-
-      <!-- Source Status Strip -->
-      <div v-if="searchResult" class="source-status-bar">
-        <span
-          v-for="sr in searchResult.source_results"
-          :key="sr.id"
-          class="src-badge"
-          :class="sr.ok ? 'ok' : 'err'"
-          :title="sr.error || `${sr.elapsed_ms} ms`"
-        >
-          {{ sr.name }}: {{ sr.ok ? `${sr.count} 条 (${sr.elapsed_ms}ms)` : `失败 (${sr.error})` }}
+      <!-- Compact Alignment Notice (only when relevant) -->
+      <div v-if="searchResult?.auto_align?.length" class="sw-align-strip ok">
+        <Sparkles :size="13" />
+        <span>已自动校准：</span>
+        <span v-for="m in searchResult.auto_align" :key="`${m.source_season}-${m.target_season}`" class="mono">
+          源S{{ String(m.source_season).padStart(2, '0') }}→S{{ String(m.target_season).padStart(2, '0') }} ({{ m.episode_offset >= 0 ? '+' : '' }}{{ m.episode_offset }}，{{ m.matched_count }}/{{ m.total_dated }})
         </span>
       </div>
+      <div v-else-if="alignSuggestion && (alignSuggestion.mismatch || workbench.episode_offset !== 0 || workbench.season > 0)" class="sw-align-strip warn">
+        <span>
+          RSS 最新 <code class="mono">{{ alignSuggestion.rawLabel }}</code> · 本地库最新
+          <code class="mono">S{{ String(alignSuggestion.libSeason).padStart(2, '0') }}E{{ String(alignSuggestion.libMaxEp).padStart(2, '0') }}</code>
+        </span>
+        <div class="sw-align-btns">
+          <button type="button" class="btn btn-sm" @click="applyAlign(alignSuggestion.libSeason, alignSuggestion.rawSeason, alignSuggestion.sameOffset)">
+            同集 ({{ alignSuggestion.sameOffset >= 0 ? '+' : '' }}{{ alignSuggestion.sameOffset }})
+          </button>
+          <button type="button" class="btn btn-sm" @click="applyAlign(alignSuggestion.libSeason, alignSuggestion.rawSeason, alignSuggestion.nextOffset)">
+            下一集 ({{ alignSuggestion.nextOffset >= 0 ? '+' : '' }}{{ alignSuggestion.nextOffset }})
+          </button>
+        </div>
+      </div>
 
-      <!-- Live Search Results Preview -->
-      <div v-if="searchResult" class="results-wrap">
-        <div class="results-toolbar">
-          <div class="stats-pills">
-            <span class="chip num">去重总计 {{ liveStats.total }}</span>
-            <span class="chip accent num">命中规则 {{ liveStats.matched }}</span>
-            <span class="chip ok-chip num">可离线新集 {{ liveStats.actionable }}</span>
-            <span v-if="liveStats.inLib > 0" class="chip num">库中已有 {{ liveStats.inLib }}</span>
-            <span v-if="liveStats.upgrade > 0" class="chip accent num">可洗版 {{ liveStats.upgrade }}</span>
-            <span v-if="liveStats.seen > 0" class="chip num">已记录 {{ liveStats.seen }}</span>
-          </div>
-
-          <div class="page-actions">
-            <div class="view-seg" role="tablist">
-              <button
-                type="button"
-                class="view-seg-btn"
-                :class="{ active: viewFilter === 'actionable' }"
-                @click="viewFilter = 'actionable'"
-              >
-                仅看新集 ({{ liveStats.actionable }})
+      <!-- Live Search Results -->
+      <div v-if="searchResult" class="sw-results">
+        <div class="sw-results-bar">
+          <div class="sw-results-left">
+            <div class="sw-seg" role="tablist">
+              <button type="button" class="sw-seg-btn" :class="{ active: viewFilter === 'actionable' }" @click="viewFilter = 'actionable'">
+                新集 <span class="num">{{ liveStats.actionable }}</span>
               </button>
-              <button
-                type="button"
-                class="view-seg-btn"
-                :class="{ active: viewFilter === 'matched' }"
-                @click="viewFilter = 'matched'"
-              >
-                全部命中 ({{ liveStats.matched }})
+              <button type="button" class="sw-seg-btn" :class="{ active: viewFilter === 'matched' }" @click="viewFilter = 'matched'">
+                命中 <span class="num">{{ liveStats.matched }}</span>
               </button>
-              <button
-                type="button"
-                class="view-seg-btn"
-                :class="{ active: viewFilter === 'all' }"
-                @click="viewFilter = 'all'"
-              >
-                全部含过滤 ({{ liveStats.total }})
+              <button type="button" class="sw-seg-btn" :class="{ active: viewFilter === 'all' }" @click="viewFilter = 'all'">
+                全部 <span class="num">{{ liveStats.total }}</span>
               </button>
             </div>
-            <label v-if="wecomApps.length > 1" class="inline-mini" title="选择点击「推企微」时默认推送到的企业微信应用">
-              <span>推企微至</span>
-              <select v-model="selectedWeComAppId" class="select mini-select">
-                <option v-for="app in wecomApps" :key="app.id" :value="app.id">{{ app.name }}</option>
-              </select>
-            </label>
+            <select
+              v-if="availableSeasons.length > 1"
+              v-model.number="seasonFilter"
+              class="select mini-select sw-sort-select"
+              aria-label="按季筛选"
+            >
+              <option :value="0">全部季 ({{ availableSeasons.length }})</option>
+              <option v-for="s in availableSeasons" :key="s" :value="s">第 {{ s }} 季</option>
+            </select>
+            <select
+              v-model="resultSort"
+              class="select mini-select sw-sort-select"
+              aria-label="结果排序"
+              title="按季集、合集包、画质或发布时间排序（库内 0 集剧集默认按季集升序）"
+              @change="userPickedSort = true"
+            >
+              <option value="default">默认排序</option>
+              <option value="season_ep_asc">按季/集升序</option>
+              <option value="season_ep_desc">按季/集降序</option>
+              <option value="pack_first">全季/合集优先</option>
+              <option value="quality_desc">画质最高优先</option>
+              <option value="time_desc">最新发布优先</option>
+            </select>
+            <button
+              type="button"
+              class="sw-src-summary"
+              :class="{ warn: searchSourceSummary.failed > 0 }"
+              :title="showSourceDiagnostics ? '收起源耗时详情' : '查看各检索源耗时与错误'"
+              @click="showSourceDiagnostics = !showSourceDiagnostics"
+            >
+              <span>{{ searchSourceSummary.ok }}/{{ searchSourceSummary.total }} 源正常</span>
+              <span v-if="searchSourceSummary.failed > 0">· {{ searchSourceSummary.failed }} 失败</span>
+              <ChevronDown :size="12" class="sw-chevron" :class="{ open: showSourceDiagnostics }" />
+            </button>
+            <button
+              type="button"
+              class="link-btn"
+              style="font-size: 12px"
+              title="清空本次搜索结果"
+              @click="searchResult = null; selectedHashes = []; lastSearchedQuery = ''; showSourceDiagnostics = false; if (!editingSubId) clearSearchBindingState()"
+            >
+              清空
+            </button>
+            <span v-if="hasActiveBrowseFilter" class="sw-muted" style="font-size: 11.5px">
+              显示 {{ visibleItems.length }} 条
+            </span>
+          </div>
+
+          <div class="sw-results-right">
             <button
               v-if="share115Count > 0"
               type="button"
               class="btn btn-sm"
-              title="批量检测搜索结果中的 115 分享链接是否已过期或取消，并自动排除失效链接"
+              title="批量检测前 30 条 115 分享链接是否有效"
               :disabled="checkingShares"
               @click="checkSharesValidity"
             >
               <ShieldCheck :size="13" />
-              {{ checkingShares ? '检测中…' : `检测 115 链接 (${Math.min(share115Count, 30)})` }}
+              {{ checkingShares ? '检测中…' : `验链 (${Math.min(share115Count, 30)})` }}
             </button>
             <button type="button" class="btn btn-sm" :disabled="!liveStats.actionable" @click="selectAllActionable">
-              <Check :size="13" /> 全选新集 ({{ liveStats.actionable }})
+              <Check :size="13" /> 全选新集
             </button>
             <button type="button" class="btn btn-primary btn-sm" :disabled="!canWrite" @click="openSaveDrawer">
-              <Plus :size="13" /> {{ editingSubId ? '更新此追更订阅' : '一键追更订阅' }}
+              <Plus :size="13" /> {{ editingSubId ? '更新订阅规则' : '保存追更订阅' }}
             </button>
           </div>
         </div>
 
-        <!-- Friendly catch-up guide when local library does not yet have this show -->
-        <div v-if="isEmptyLibraryShow && visibleItems.length" class="new-show-guide">
-          <Sparkles :size="14" style="color: var(--accent); flex-shrink: 0" />
-          <span>
-            <strong>媒体库暂未收录此剧：无需手动勾选！</strong>直接点右上角「<strong>一键追更订阅</strong>」并确认保存即可——系统会自动用合集包补齐早期缺失集（如 1-18）+ 单集补齐到最新集，遇到已过期/取消的 115 链接会自动排除并兜底切换至有效分享或磁力离线，今后持续按集号自动追新。
+        <!-- Expandable Source Latency / Error Diagnostics -->
+        <div v-if="showSourceDiagnostics" class="source-status-bar">
+          <span
+            v-for="sr in searchResult.source_results"
+            :key="sr.id"
+            class="src-badge"
+            :class="sr.ok ? 'ok' : 'err'"
+            :title="sr.error || `${sr.elapsed_ms} ms`"
+          >
+            {{ sr.name }}: {{ sr.ok ? `${sr.count} 条 (${sr.elapsed_ms}ms)` : `失败 (${sr.error})` }}
           </span>
         </div>
 
-        <div v-if="visibleItems.length" class="result-list">
+        <!-- Slim New-Show Catch-Up Hint -->
+        <div v-if="isEmptyLibraryShow && visibleItems.length" class="sw-guide-line">
+          <Sparkles :size="13" />
+          <span>媒体库尚未收录此剧：无需手动勾选，直接点「<strong>保存追更订阅</strong>」即可自动补齐缺失集并持续追新。</span>
+        </div>
+
+        <!-- Clean 2-Line Scannable Result List -->
+        <div v-if="visibleItems.length" class="sw-result-list">
           <div
-            v-for="item in visibleItems"
+            v-for="(item, idx) in visibleItems"
             :key="item.info_hash"
-            class="result-row"
+            class="sw-row"
             :class="{
               dimmed: !item.matched || item.library_status === 'in_library' || item.library_status === 'seen_hash',
               selected: selectedSet.has(item.info_hash),
@@ -2526,105 +3527,137 @@ onMounted(() => {
               :disabled="!canWrite"
               @change="toggleSelect(item.info_hash)"
             />
-            <div class="result-main">
-              <div class="result-title">{{ item.title }}</div>
-              <div v-if="item.kind === 'share115' && item.share_url" class="result-share-line">
+
+            <div class="sw-row-main">
+              <div class="sw-row-title" :title="item.title">{{ item.title }}</div>
+              <div class="sw-row-meta">
+                <span v-if="item.kind === 'share115'" class="sw-tag ok"><Zap :size="10" /> 115 秒存</span>
+                <span v-else-if="item.magnet?.toLowerCase().startsWith('ed2k://')" class="sw-tag">电驴</span>
+                <span v-else-if="item.deferred_torrent" class="sw-tag accent" title="提交时本地计算纯 InfoHash，绝不传递 Passkey">
+                  <ShieldCheck :size="10" /> PT 纯Hash
+                </span>
+                <span v-else class="sw-tag">磁力</span>
+
+                <span v-if="item.parsed.mapped && item.parsed.raw_episode_label" class="sw-tag accent mono">
+                  {{ item.parsed.raw_episode_label }}→{{ item.parsed.episode_label }}
+                </span>
+                <span v-else-if="item.parsed.episode_label" class="sw-tag accent mono">{{ item.parsed.episode_label }}</span>
+                <span v-if="item.parsed.quality_label" class="sw-tag mono">{{ item.parsed.quality_label }}</span>
+                <span v-if="item.parsed.group" class="sw-tag">{{ item.parsed.group }}</span>
+                <span v-if="item.parsed.is_season_pack" class="sw-tag ok">全季包</span>
+                <span v-else-if="item.parsed.is_batch" class="sw-tag warn">合集</span>
+
                 <a
+                  v-if="item.kind === 'share115' && item.share_url"
                   :href="item.share_url"
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="share-link mono"
-                  title="在新标签页打开 115 分享链接检查内容"
+                  class="sw-inline-link"
+                  title="在新标签页打开 115 分享链接"
                 >
-                  <ExternalLink :size="11" />
-                  <span>{{ item.share_url }}</span>
+                  <ExternalLink :size="11" /> 原链
                 </a>
-                <span v-if="item.share_code" class="chip mono subtle-chip">提取码: {{ item.share_code }}</span>
-                <span v-if="shareCheckMap[item.info_hash]?.alive === true" class="chip ok-chip">✓ 有效</span>
-              </div>
-              <div class="result-tags">
-                <span v-if="item.kind === 'share115'" class="chip ok-chip">
-                  <Zap :size="11" /> 115 秒转存
-                </span>
-                <span v-else-if="item.magnet?.toLowerCase().startsWith('ed2k://')" class="chip subtle-chip">电驴离线</span>
-                <span v-else class="chip subtle-chip">磁力离线</span>
-                <span v-if="item.parsed.mapped && item.parsed.raw_episode_label" class="chip accent mono" title="已自动映射为 TMDB 季集">
-                  {{ item.parsed.raw_episode_label }} → {{ item.parsed.episode_label }}
-                </span>
-                <span v-else-if="item.parsed.episode_label" class="chip accent mono">{{ item.parsed.episode_label }}</span>
-                <span v-if="item.parsed.quality_label" class="chip mono">{{ item.parsed.quality_label }}</span>
-                <span v-if="item.parsed.group" class="chip">{{ item.parsed.group }}</span>
-                <span v-if="item.parsed.is_season_pack" class="chip ok-chip">全季包</span>
-                <span v-else-if="item.parsed.is_batch" class="chip warn-chip">合集</span>
-                <span v-for="sn in item.source_names" :key="sn" class="chip subtle-chip">{{ sn }}</span>
-                <span v-if="item.pub_date" class="pub-time">{{ formatDateTime(item.pub_date) }}</span>
+                <span v-if="item.kind === 'share115' && item.share_code" class="sw-muted mono">码:{{ item.share_code }}</span>
+                <span v-if="shareCheckMap[item.info_hash]?.alive === true" class="sw-ok-text">✓有效</span>
+                <span class="sw-muted">{{ (item.source_names || []).join(' / ') }}</span>
+                <span v-if="item.pub_date" class="sw-muted">{{ formatDateTime(item.pub_date) }}</span>
               </div>
             </div>
 
-            <div class="result-right">
+            <div class="sw-row-right">
               <span
                 v-if="!item.matched"
                 class="status-tag"
                 :class="item.filter_reason?.startsWith('115 链接已失效') ? 'dead' : 'filtered'"
+                :title="item.filter_reason"
               >{{ item.filter_reason }}</span>
               <span v-else-if="item.library_status === 'upgrade'" class="status-tag upgrade">{{ item.library_note || '可洗版' }}</span>
-              <span v-else-if="item.library_status === 'in_library'" class="status-tag inlib">{{ item.library_note || '库中已有' }}</span>
+              <span v-else-if="item.library_status === 'in_library'" class="status-tag inlib">{{ item.library_note || '已有' }}</span>
               <span v-else-if="item.library_status === 'seen_hash'" class="status-tag seen">{{ item.library_note || '已处理' }}</span>
-              <span v-else class="status-tag ready" :title="item.library_note || ''">
-                {{ item.library_note || (item.kind === 'share115' ? '新资源可秒存' : '新集可离线') }}
-              </span>
+              <span v-else class="status-tag ready">{{ item.library_note || (item.kind === 'share115' ? '可秒存' : '可离线') }}</span>
+
+              <button
+                type="button"
+                class="btn btn-sm sw-act-btn"
+                :class="item.kind === 'share115' && item.matched && item.library_status !== 'in_library' ? 'btn-primary' : ''"
+                :disabled="!canWrite || submittingOffline"
+                @click="offlineSelected(item)"
+              >
+                <Zap v-if="item.kind === 'share115'" :size="12" />
+                <CloudDownload v-else :size="12" />
+                {{ item.kind === 'share115' ? '秒转存' : '离线' }}
+              </button>
 
               <button
                 v-if="item.kind === 'share115' ? item.share_url : item.magnet"
                 type="button"
-                class="btn btn-sm"
-                :title="item.kind === 'share115' ? '复制 115 分享链接（含提取码）' : item.magnet?.toLowerCase().startsWith('ed2k://') ? '复制电驴链接' : '复制磁力链接'"
+                class="btn btn-sm btn-ghost btn-icon"
+                :title="item.kind === 'share115' ? '复制 115 分享链接' : item.magnet?.toLowerCase().startsWith('ed2k://') ? '复制电驴链接' : '复制磁力链接'"
                 @click="copyResourceLink(item.info_hash, item.kind === 'share115' ? item.share_url! : item.magnet!, item.kind === 'share115' ? ' 115 分享链接' : item.magnet?.toLowerCase().startsWith('ed2k://') ? '电驴链接' : '磁力链接')"
               >
                 <Check v-if="copiedKey === item.info_hash" :size="13" />
                 <Copy v-else :size="13" />
-                {{ copiedKey === item.info_hash ? '已复制' : item.kind === 'share115' ? '复制链接' : item.magnet?.toLowerCase().startsWith('ed2k://') ? '复制电驴' : '复制磁力' }}
               </button>
 
-              <button
-                v-if="wecomApps.length > 0 && itemResourceURL(item)"
-                type="button"
-                class="btn btn-sm"
-                :title="`把该链接推送到企业微信（${wecomApps.find(a => a.id === selectedWeComAppId)?.name || wecomApps[0].name}）`"
-                :disabled="!canWrite || pushingWeCom"
-                @click="pushSelectedToWeCom(item)"
-              >
-                <Send :size="13" />
-                推企微
-              </button>
-
-              <button
-                v-if="cmsEnabledSaved && itemResourceURL(item)"
-                type="button"
-                class="btn btn-sm"
-                title="直接调用 Cloud Media Sync Open API 提交转存"
-                :disabled="!canWrite || pushingCMS"
-                @click="pushSelectedToCMS(item)"
-              >
-                <Share2 :size="13" />
-                转存 CMS
-              </button>
-
-              <button
-                type="button"
-                class="btn btn-sm"
-                :class="item.kind === 'share115' ? 'btn-primary' : ''"
-                :title="item.kind === 'share115' ? '立即 115 分享秒转存并刮削整理' : '立即提交此条到 115 离线下载'"
-                :disabled="!canWrite || submittingOffline"
-                @click="offlineSelected(item)"
-              >
-                <Zap v-if="item.kind === 'share115'" :size="13" />
-                <CloudDownload v-else :size="13" />
-                {{ item.kind === 'share115' ? '秒转存' : '离线' }}
-              </button>
+              <div class="sw-more-wrap" @click.stop>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost btn-icon"
+                  aria-label="更多操作"
+                  title="更多投递方式"
+                  @click="toggleRowMenu(item.info_hash)"
+                >
+                  <MoreHorizontal :size="14" />
+                </button>
+                <div
+                  v-if="openRowMenuHash === item.info_hash"
+                  class="sw-row-menu"
+                  :class="{ up: idx >= visibleItems.length - 2 && visibleItems.length > 2 }"
+                  role="menu"
+                >
+                  <button
+                    v-if="canSendToQB(item)"
+                    type="button"
+                    class="sw-menu-item"
+                    :disabled="!canWrite || submittingQB"
+                    @click="openRowMenuHash = ''; submitSelectedToQB(item)"
+                  >
+                    <Download :size="13" /> qB 下载（{{ qbTagSaved }}）
+                  </button>
+                  <button
+                    v-if="cmsEnabledSaved && itemResourceURL(item)"
+                    type="button"
+                    class="sw-menu-item"
+                    :disabled="!canWrite || pushingCMS"
+                    @click="openRowMenuHash = ''; pushSelectedToCMS(item)"
+                  >
+                    <Share2 :size="13" /> 转存到 CMS
+                  </button>
+                  <button
+                    v-if="wecomApps.length > 0 && itemResourceURL(item)"
+                    type="button"
+                    class="sw-menu-item"
+                    :disabled="!canWrite || pushingWeCom"
+                    @click="openRowMenuHash = ''; pushSelectedToWeCom(item)"
+                  >
+                    <Send :size="13" /> 推企微（{{ wecomApps.find(a => a.id === selectedWeComAppId)?.name || wecomApps[0].name }}）
+                  </button>
+                  <a
+                    v-if="item.kind === 'share115' && item.share_url"
+                    :href="item.share_url"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="sw-menu-item"
+                    @click="openRowMenuHash = ''"
+                  >
+                    <ExternalLink :size="13" /> 新标签打开链接
+                  </a>
+                </div>
+              </div>
             </div>
           </div>
         </div>
+
         <div v-else-if="viewFilter === 'actionable' && liveStats.matched > 0" class="up-to-date-card">
           <div class="utd-icon"><Check :size="22" /></div>
           <div class="utd-body">
@@ -2636,176 +3669,193 @@ onMounted(() => {
                 暂无最新集 · 本地库已追平至 {{ upToDateInfo.curLabel }}（等待 {{ upToDateInfo.nextLabel }}）
               </template>
               <template v-else>
-                暂无待离线新资源（命中规则的 {{ liveStats.matched }} 条均已入库或已记录）
+                暂无待入库新资源（命中的 {{ liveStats.matched }} 条均已入库或已记录）
               </template>
             </strong>
             <p>
               <template v-if="upToDateInfo && upToDateInfo.isMovie">
-                已自动隐藏 {{ liveStats.matched }} 条已入库/同画质磁力；如需追踪更高画质洗版（如 4K / DV / 60fps），可勾选上方「允许高画质洗版」。
+                已隐藏 {{ liveStats.matched }} 条已有资源；可在「筛选规则」中开启高画质洗版。
               </template>
               <template v-else-if="upToDateInfo && !upToDateInfo.isMovie">
                 本地库已收录第 {{ upToDateInfo.seasonNum }} 季共 {{ upToDateInfo.haveCount }} 集；
-                <template v-if="upToDateInfo.latestRSSLabel">当前 RSS 最新为 <code class="mono">{{ upToDateInfo.latestRSSLabel }}</code>，</template>
-                已自动隐藏 {{ liveStats.matched }} 条已入库/历史旧集。
+                <template v-if="upToDateInfo.latestRSSLabel">当前最新为 <code class="mono">{{ upToDateInfo.latestRSSLabel }}</code>，</template>
+                已自动隐藏旧集。
               </template>
               <template v-else>
-                后续 RSS 放出新资源时，定时追更会自动离线并整理入库。
+                保存为追更订阅后，放出新资源会自动入库。
               </template>
             </p>
           </div>
           <div class="utd-actions">
             <button type="button" class="btn btn-primary btn-sm" :disabled="!canWrite" @click="openSaveDrawer">
               <Plus :size="13" />
-              {{
-                upToDateInfo && !upToDateInfo.isMovie
-                  ? `保存追更（出 ${upToDateInfo.nextLabel} 自动离线）`
-                  : '一键保存为定时追更'
-              }}
+              {{ upToDateInfo && !upToDateInfo.isMovie ? `追更（等 ${upToDateInfo.nextLabel}）` : '保存追更订阅' }}
             </button>
             <button type="button" class="btn btn-sm" @click="viewFilter = 'matched'">
-              查看已匹配的 {{ liveStats.matched }} 条
+              查看命中 ({{ liveStats.matched }})
             </button>
           </div>
         </div>
-        <div v-else class="empty-state" style="padding: 24px">
-          <strong>当前过滤条件下暂无命中条目</strong>
-          <span>可以放宽画质/压制组条件，或切换到「全部含过滤」查看被过滤原因。</span>
+
+        <div v-else class="empty-state" style="padding: 28px 16px">
+          <strong>当前筛选条件下暂无条目</strong>
+          <span>可放宽画质/压制组条件，或切到「全部」查看过滤原因。</span>
         </div>
 
-        <!-- Sticky Action Bar -->
-        <div class="action-bar">
+        <!-- Contextual Sticky Selection Bar (ONLY visible when >=1 item is checked) -->
+        <div v-if="selectedHashes.length > 0" class="sw-sel-bar">
           <div class="action-left">
-            <span v-if="selectedHashes.length">
-              已勾选 <strong>{{ selectedHashes.length }}</strong> 条磁力
-              <button type="button" class="link-btn" @click="clearSelection">清空</button>
-            </span>
-            <span v-else class="muted-hint">确认上方过滤规则准确后，可直接一键保存为后台定时追更</span>
+            已勾选 <strong>{{ selectedHashes.length }}</strong> 项
+            <button type="button" class="link-btn" style="margin-left: 6px" @click="clearSelection">清空</button>
           </div>
           <div class="page-actions">
+            <select v-if="wecomApps.length > 1" v-model="selectedWeComAppId" class="select mini-select" aria-label="选择企业微信应用">
+              <option v-for="app in wecomApps" :key="app.id" :value="app.id">{{ app.name }}</option>
+            </select>
             <button
               v-if="wecomApps.length > 0"
               type="button"
-              class="btn"
-              :disabled="!canWrite || !selectedHashes.length || pushingWeCom"
+              class="btn btn-sm"
+              :disabled="!canWrite || pushingWeCom"
               @click="pushSelectedToWeCom()"
             >
-              <Send :size="14" />
-              {{ pushingWeCom ? '推送中…' : `推送所选到企微 (${selectedHashes.length})` }}
+              <Send :size="13" /> {{ pushingWeCom ? '推送中…' : '推企微' }}
             </button>
             <button
               v-if="cmsEnabledSaved"
               type="button"
-              class="btn"
-              :disabled="!canWrite || !selectedHashes.length || pushingCMS"
+              class="btn btn-sm"
+              :disabled="!canWrite || pushingCMS"
               @click="pushSelectedToCMS()"
             >
-              <Share2 :size="14" />
-              {{ pushingCMS ? '提交 CMS 中…' : `转存所选到 CMS (${selectedHashes.length})` }}
+              <Share2 :size="13" /> {{ pushingCMS ? '提交中…' : '转存 CMS' }}
+            </button>
+            <button
+              v-if="qbEnabledSaved"
+              type="button"
+              class="btn btn-sm"
+              :disabled="!canWrite || submittingQB"
+              @click="submitSelectedToQB()"
+            >
+              <Download :size="13" /> {{ submittingQB ? '提交中…' : '交给 qB' }}
             </button>
             <button
               type="button"
-              class="btn"
-              :disabled="!canWrite || !selectedHashes.length || submittingOffline"
+              class="btn btn-primary btn-sm"
+              :disabled="!canWrite || submittingOffline"
               @click="offlineSelected()"
             >
-              <CloudDownload :size="14" />
-              {{ submittingOffline ? '提交入库中…' : `立即入库所选 (${selectedHashes.length})` }}
-            </button>
-            <button
-              type="button"
-              class="btn btn-primary"
-              :disabled="!canWrite"
-              @click="openSaveDrawer"
-            >
-              <Plus :size="14" />
-              {{ editingSubId ? '保存更新订阅规则' : '一键保存为定时追更订阅' }}
+              <CloudDownload :size="13" /> {{ submittingOffline ? '入库中…' : `入库所选 (${selectedHashes.length})` }}
             </button>
           </div>
         </div>
       </div>
 
-      <!-- Inline Save Subscription Drawer -->
-      <div v-if="showSaveDrawer" ref="saveDrawerRef" class="save-drawer">
-        <div class="save-drawer-head">
-          <strong>{{ editingSubId ? '更新聚合追更订阅规则' : '保存当前剧名与过滤规则为定时追更（自动按集号去重，换分享码也能追）' }}</strong>
-          <button type="button" class="btn btn-sm btn-icon" @click="showSaveDrawer = false"><X :size="13" /></button>
-        </div>
+      <!-- Calm Empty State before first search -->
+      <div v-else-if="!searching" class="sw-idle-state">
+        <Search :size="22" />
+        <strong>输入片名开始多源聚合搜索</strong>
+        <span>自动聚合 115 分享、磁力与常驻 RSS，结果支持即时过滤画质、压制组与库内去重，确认后一键保存为定时追更。</span>
+      </div>
 
-        <div class="form-grid">
-          <label class="field">
-            <span class="field-label">订阅名称</span>
-            <input v-model="saveForm.name" class="input" placeholder="例如：小城良方 · 4K" />
-          </label>
-          <label class="field">
-            <span class="field-label">后台巡检周期</span>
-            <select v-model.number="saveForm.interval_minutes" class="select">
-              <option v-for="p in intervalPresets" :key="p.value" :value="p.value">{{ p.label }}</option>
-            </select>
-          </label>
-          <label v-if="cmsEnabledSaved || saveForm.delivery_target === 'cms'" class="field full">
-            <span class="field-label">追更自动入库目标</span>
-            <div class="seed-modes">
-              <label class="seed-opt" :class="{ active: saveForm.delivery_target === '115' }">
-                <input v-model="saveForm.delivery_target" type="radio" value="115" />
-                <span><strong>115-direct 入库</strong><small>自动 115 秒转存 / 磁力离线，刮削重命名并生成 STRM</small></span>
-              </label>
-              <label class="seed-opt" :class="{ active: saveForm.delivery_target === 'cms' }">
-                <input v-model="saveForm.delivery_target" type="radio" value="cms" />
-                <span><strong>Cloud Media Sync (CMS) 自动转存</strong><small>发现新集自动加密推送至 CMS 独立 115 账号（按集号去重，不重复发）</small></span>
-              </label>
+      <!-- Save Subscription Centered Modal (consistent with MediaSubscribeModal) -->
+      <Teleport to="body">
+        <div v-if="showSaveDrawer" class="modal-backdrop" @click.self="showSaveDrawer = false">
+          <div class="modal-panel save-sub-modal" role="dialog" aria-modal="true" :aria-label="editingSubId ? '更新聚合追更订阅规则' : '保存追更订阅'">
+            <div class="modal-header">
+              <div>
+                <h2 class="card-title">{{ editingSubId ? '更新聚合追更订阅规则' : '保存为定时追更订阅' }}</h2>
+                <p class="card-desc">自动按集号去重，换分享码或新压制源也能持续追更。</p>
+              </div>
+              <button type="button" class="btn btn-ghost btn-icon" aria-label="关闭" @click="showSaveDrawer = false">
+                <X :size="16" />
+              </button>
             </div>
-          </label>
-          <label v-if="!editingSubId" class="field full">
-            <span class="field-label">首次添加时对当前搜索结果的处理策略（后续新集会自动追更，且跨分享码按集号去重）</span>
-            <div class="seed-modes">
-              <label class="seed-opt" :class="{ active: saveForm.seed_mode === 'download_all' }">
-                <input v-model="saveForm.seed_mode" type="radio" value="download_all" />
-                <span>
-                  <strong>全自动补齐全部缺失集（含自动补齐早期合集缺口）{{ isEmptyLibraryShow ? ' · 推荐' : '' }}</strong>
-                  <small>无需手动勾选：自动用合集包补齐早期缺集（如 1-18）+ 单集补至最新并按集号去重，今后只追新单集</small>
-                </span>
-              </label>
-              <label class="seed-opt" :class="{ active: saveForm.seed_mode === 'skip_existing' }">
-                <input v-model="saveForm.seed_mode" type="radio" value="skip_existing" />
-                <span>
-                  <strong>仅追今后新集{{ !isEmptyLibraryShow ? ' · 推荐' : '' }}</strong>
-                  <small>把当前列表已有集标记为已处理，仅当今后放出更新集号时触发</small>
-                </span>
-              </label>
-              <label class="seed-opt" :class="{ active: saveForm.seed_mode === 'download_latest' }">
-                <input v-model="saveForm.seed_mode" type="radio" value="download_latest" />
-                <span><strong>仅补齐最新 1 集 + 追新</strong><small>立即提交最新 1 集，其余更早历史集号记为跳过</small></span>
-              </label>
-              <label
-                v-if="selectedHashes.length > 0"
-                class="seed-opt"
-                :class="{ active: saveForm.seed_mode === 'selected' }"
-              >
-                <input v-model="saveForm.seed_mode" type="radio" value="selected" />
-                <span><strong>仅补齐已勾选的 {{ selectedHashes.length }} 项 + 追新</strong><small>立即提交你勾选的合集/单集，未勾选的历史集记为跳过</small></span>
-              </label>
-            </div>
-          </label>
-        </div>
 
-        <div class="toolbar" style="margin-top: 12px">
-          <label v-if="saveForm.delivery_target !== 'cms'" class="check-inline">
-            <input v-model="workbench.auto_organize" type="checkbox" />
-            115 离线完成后自动刮削整理、同步规范重命名 115 云端原文件、生成 STRM 并刷新 Jellyfin
-          </label>
-          <span v-else class="muted-hint" style="font-size: 12px">
-            新集将通过 V2 兼容企微加密转发自动投递到 Cloud Media Sync，后续由 CMS 完成转存与整理。
-          </span>
-          <div class="page-actions">
-            <button type="button" class="btn btn-sm" @click="showSaveDrawer = false">取消</button>
-            <button type="button" class="btn btn-primary" :disabled="!canWrite || savingSub" @click="saveSubscription">
-              <RefreshCw v-if="savingSub" :size="14" class="spin" />
-              <Check v-else :size="14" />
-              {{ savingSub ? '保存中…' : editingSubId ? '确认更新订阅' : '确认保存追更订阅' }}
-            </button>
+            <div class="modal-body">
+              <div class="form-grid">
+                <label class="field">
+                  <span class="field-label">订阅名称</span>
+                  <input v-model="saveForm.name" class="input" placeholder="例如：小城良方 · 4K" />
+                </label>
+                <label class="field">
+                  <span class="field-label">后台巡检周期</span>
+                  <select v-model.number="saveForm.interval_minutes" class="select">
+                    <option v-for="p in intervalPresets" :key="p.value" :value="p.value">{{ p.label }}</option>
+                  </select>
+                </label>
+                <label v-if="cmsEnabledSaved || saveForm.delivery_target !== '115'" class="field full">
+                  <span class="field-label">追更自动入库目标</span>
+                  <div class="seed-modes delivery-modes">
+                    <label class="seed-opt" :class="{ active: saveForm.delivery_target === '115' }">
+                      <input v-model="saveForm.delivery_target" type="radio" value="115" />
+                      <span><strong>仅 115-direct 入库</strong><small>自动 115 秒转存 / 磁力离线，刮削重命名并生成 STRM，不推 CMS</small></span>
+                    </label>
+                    <label class="seed-opt" :class="{ active: saveForm.delivery_target === 'both' }">
+                      <input v-model="saveForm.delivery_target" type="radio" value="both" />
+                      <span><strong>双端同步（115+CMS）</strong><small>先入库 115-direct，再校验 CMS Jellyfin 缺集推送原链或 1 天打包分享</small></span>
+                    </label>
+                    <label class="seed-opt" :class="{ active: saveForm.delivery_target === 'cms' }">
+                      <input v-model="saveForm.delivery_target" type="radio" value="cms" />
+                      <span><strong>仅 CMS 自动转存</strong><small>发现新集直接加密推送至 CMS 独立 115 账号（不入库本机）</small></span>
+                    </label>
+                  </div>
+                </label>
+                <label v-if="!editingSubId" class="field full">
+                  <span class="field-label">首次添加时对当前搜索结果的处理策略</span>
+                  <div class="seed-modes">
+                    <label class="seed-opt" :class="{ active: saveForm.seed_mode === 'download_all' }">
+                      <input v-model="saveForm.seed_mode" type="radio" value="download_all" />
+                      <span>
+                        <strong>全自动补齐全部缺失集{{ isEmptyLibraryShow ? ' · 推荐' : '' }}</strong>
+                        <small>自动用合集包补齐早期缺集（如 1-18）+ 单集补至最新并按集号去重，今后只追新单集</small>
+                      </span>
+                    </label>
+                    <label class="seed-opt" :class="{ active: saveForm.seed_mode === 'skip_existing' }">
+                      <input v-model="saveForm.seed_mode" type="radio" value="skip_existing" />
+                      <span>
+                        <strong>仅追今后新集{{ !isEmptyLibraryShow ? ' · 推荐' : '' }}</strong>
+                        <small>把当前列表已有集标记为已处理，仅当今后放出更新集号时触发</small>
+                      </span>
+                    </label>
+                    <label class="seed-opt" :class="{ active: saveForm.seed_mode === 'download_latest' }">
+                      <input v-model="saveForm.seed_mode" type="radio" value="download_latest" />
+                      <span><strong>仅补齐最新 1 集 + 追新</strong><small>立即提交最新 1 集，其余更早历史集号记为跳过</small></span>
+                    </label>
+                    <label
+                      v-if="selectedHashes.length > 0"
+                      class="seed-opt"
+                      :class="{ active: saveForm.seed_mode === 'selected' }"
+                    >
+                      <input v-model="saveForm.seed_mode" type="radio" value="selected" />
+                      <span><strong>仅补齐已勾选的 {{ selectedHashes.length }} 项 + 追新</strong><small>立即提交你勾选的合集/单集，未勾选的历史集记为跳过</small></span>
+                    </label>
+                  </div>
+                </label>
+              </div>
+
+              <div style="margin-top: 12px">
+                <label v-if="saveForm.delivery_target !== 'cms'" class="check-inline">
+                  <input v-model="workbench.auto_organize" type="checkbox" />
+                  115 离线完成后自动刮削整理、同步规范重命名 115 云端原文件、生成 STRM 并刷新 Jellyfin
+                </label>
+                <span v-else class="muted-hint" style="font-size: 12px">
+                  新集将通过企微加密转发自动投递到 Cloud Media Sync，后续由 CMS 完成转存与整理。
+                </span>
+              </div>
+            </div>
+
+            <div class="modal-footer">
+              <button type="button" class="btn btn-ghost btn-sm" @click="showSaveDrawer = false">取消</button>
+              <button type="button" class="btn btn-primary" :disabled="!canWrite || savingSub" @click="saveSubscription">
+                <RefreshCw v-if="savingSub" :size="14" class="spin" />
+                <Check v-else :size="14" />
+                {{ savingSub ? '保存中…' : editingSubId ? '确认更新订阅' : '确认保存追更订阅' }}
+              </button>
+            </div>
           </div>
         </div>
-      </div>
+      </Teleport>
     </section>
 
     <!-- Saved RSS Subscriptions Dashboard (3 Clean Buckets: Subscribing / Incomplete / Completed) -->
@@ -2829,7 +3879,7 @@ onMounted(() => {
             :class="{ active: subStatusTab === 'incomplete', 'has-alert': incompleteSubs.length > 0 }"
             @click="subStatusTab = 'incomplete'"
           >
-            <span>未完成订阅</span>
+            <span>未完成</span>
             <span class="tab-pill num" :class="{ warn: incompleteSubs.length > 0 }">{{ incompleteSubs.length }}</span>
           </button>
           <button
@@ -2839,12 +3889,42 @@ onMounted(() => {
             :class="{ active: subStatusTab === 'completed' }"
             @click="subStatusTab = 'completed'"
           >
-            <span>已完成订阅</span>
+            <span>已完成</span>
             <span class="tab-pill num done">{{ completedSubs.length }}</span>
           </button>
         </div>
-        <div v-if="subStatusTab === 'completed' && completedSubs.length > 0" class="page-actions">
-          <button type="button" class="btn btn-danger btn-sm" :disabled="!canWrite" @click="clearAllCompleted">
+        <div class="sub-toolbar-right">
+          <div class="sub-inline-search">
+            <Search :size="13" class="sub-inline-sicon" />
+            <input v-model="subSearchQuery" class="input sub-inline-sinput" placeholder="筛选订阅名…" />
+          </div>
+          <div class="view-seg" role="tablist" aria-label="视图切换">
+            <button
+              type="button"
+              class="view-seg-btn"
+              :class="{ active: subViewMode === 'grid' }"
+              title="海报卡片墙"
+              @click="subViewMode = 'grid'"
+            >
+              <LayoutGrid :size="13" /> 海报
+            </button>
+            <button
+              type="button"
+              class="view-seg-btn"
+              :class="{ active: subViewMode === 'list' }"
+              title="紧凑列表"
+              @click="subViewMode = 'list'"
+            >
+              <List :size="13" /> 列表
+            </button>
+          </div>
+          <button
+            v-if="subStatusTab === 'completed' && completedSubs.length > 0"
+            type="button"
+            class="btn btn-danger btn-sm"
+            :disabled="!canWrite"
+            @click="clearAllCompleted"
+          >
             <Trash2 :size="13" /> 清空已完成 ({{ completedSubs.length }})
           </button>
         </div>
@@ -2859,22 +3939,34 @@ onMounted(() => {
           :class="{ paused: !sub.enabled && subLifecycle(sub) !== 'completed', selected: detailSubId === sub.id }"
           @click="openSubDetail(sub)"
         >
-          <div class="poster-thumb-wrap">
-            <img
-              v-if="sub.progress?.poster_url && !brokenPosters[sub.id]"
-              :src="sub.progress.poster_url"
-              :alt="sub.name"
-              class="poster-img"
-              loading="lazy"
-              @error="brokenPosters[sub.id] = true"
-            />
-            <div v-else class="poster-fallback" :style="{ background: posterFallbackBg(sub.id) }">
-              <span>{{ (sub.name || '?').slice(0, 2) }}</span>
+          <div class="poster-cover">
+            <div class="poster-thumb-wrap">
+              <img
+                v-if="sub.progress?.poster_url && !brokenPosters[sub.id]"
+                :src="sub.progress.poster_url"
+                :alt="sub.name"
+                class="poster-img"
+                loading="lazy"
+                @error="brokenPosters[sub.id] = true"
+              />
+              <div v-else class="poster-fallback" :style="{ background: posterFallbackBg(sub.id) }">
+                <span>{{ (sub.name || '?').slice(0, 2) }}</span>
+              </div>
+              <span v-if="sub.min_resolution" class="poster-corner mono">
+                {{ sub.min_resolution >= 2160 ? '4K' : `${sub.min_resolution}P` }}
+              </span>
+              <span v-if="sub.delivery_target === 'both'" class="poster-corner-br dual">115+CMS</span>
+              <span v-else-if="sub.delivery_target === 'cms'" class="poster-corner-br">CMS</span>
             </div>
-            <span v-if="sub.min_resolution" class="poster-corner mono">
-              {{ sub.min_resolution >= 2160 ? '4K' : `${sub.min_resolution}P` }}
-            </span>
-            <span v-if="sub.delivery_target === 'cms'" class="poster-corner-br">CMS</span>
+            <button
+              type="button"
+              class="btn btn-sm source-btn"
+              :title="sourceNames(sub).join('、')"
+              :disabled="sourceEditorDisabled(sub)"
+              @click.stop="sourceSubId = sub.id"
+            >
+              <Rss :size="12" /> 检索源 <span class="num">{{ followsDefaultSources(sub) ? '默认' : sourceNames(sub).length }}</span>
+            </button>
           </div>
 
           <div class="poster-card-body">
@@ -2884,6 +3976,20 @@ onMounted(() => {
             </div>
 
             <div class="poster-card-sub">{{ tmdbMetaLine(sub) }}</div>
+            <div v-if="sub.schedule" class="sched-line" :class="scheduleChipCls(sub)" :title="scheduleLine(sub)">
+              {{ scheduleLine(sub) }}
+            </div>
+            <div v-if="subFilterChipsPreview(sub).length" class="sub-rule-chips">
+              <span
+                v-for="(rc, idx) in subFilterChipsPreview(sub)"
+                :key="idx"
+                class="rule-chip"
+                :class="rc.cls"
+                :title="rc.title"
+              >
+                {{ rc.label }}
+              </span>
+            </div>
 
             <!-- Stacked real-time progress bar against TMDB total episodes -->
             <div v-if="sub.progress && subProgressDenom(sub) > 0" class="poster-prog-wrap">
@@ -2989,14 +4095,27 @@ onMounted(() => {
             <div class="compact-sub-title">
               <strong>{{ sub.name }}</strong>
               <span class="st-pill" :class="subStateChip(sub).cls">{{ subStateChip(sub).label }}</span>
-              <span v-if="sub.delivery_target === 'cms'" class="chip ok-chip">CMS</span>
+              <span v-if="sub.delivery_target === 'both'" class="chip accent">115+CMS</span>
+              <span v-else-if="sub.delivery_target === 'cms'" class="chip ok-chip">CMS</span>
               <span v-if="sub.min_resolution" class="chip mono">{{ sub.min_resolution >= 2160 ? '4K' : `${sub.min_resolution}P` }}</span>
+              <span
+                v-for="(rc, idx) in subFilterChipsPreview(sub, 3)"
+                :key="idx"
+                class="rule-chip"
+                :class="rc.cls"
+                :title="rc.title"
+              >
+                {{ rc.label }}
+              </span>
             </div>
             <div class="compact-sub-meta">
               <span>{{ tmdbMetaLine(sub) }}</span>
               <span v-if="sub.progress?.missing_summary && subLifecycle(sub) === 'incomplete'" class="digest-missing">
                 · 缺：{{ sub.progress.missing_summary }}
               </span>
+            </div>
+            <div v-if="sub.schedule" class="sched-line" :class="scheduleChipCls(sub)" :title="scheduleLine(sub)">
+              {{ scheduleLine(sub) }}
             </div>
           </div>
           <div v-if="sub.progress && subProgressDenom(sub) > 0" class="compact-prog">
@@ -3008,6 +4127,15 @@ onMounted(() => {
             <span class="mono muted-hint" style="font-size: 11px">{{ sub.progress.organized_episodes }}/{{ subProgressDenom(sub) }}</span>
           </div>
           <div class="page-actions" @click.stop>
+            <button
+              type="button"
+              class="btn btn-sm source-btn"
+              :title="sourceNames(sub).join('、')"
+              :disabled="sourceEditorDisabled(sub)"
+              @click="sourceSubId = sub.id"
+            >
+              <Rss :size="12" /> 检索源 <span class="num">{{ followsDefaultSources(sub) ? '默认' : sourceNames(sub).length }}</span>
+            </button>
             <button
               v-if="subLifecycle(sub) === 'incomplete' && (sub.progress?.missing_episodes || 0) > 0"
               type="button"
@@ -3052,262 +4180,372 @@ onMounted(() => {
       <!-- EMPTY STATE PER TAB -->
       <div v-else-if="!loadingSubs" class="empty-state" style="padding: 36px 16px">
         <Rss :size="24" />
-        <strong v-if="subStatusTab === 'subscribing'">当前没有进行中的追更订阅</strong>
-        <strong v-else-if="subStatusTab === 'incomplete'">太棒了，当前没有缺集或异常的未完成订阅</strong>
-        <strong v-else>暂无已完成订阅</strong>
-        <span v-if="subStatusTab === 'completed'">剧集在 TMDB 完结且全集入库后，会自动归档到这里（也可以在详情里手动标记完成）。</span>
-        <span v-else>点击右上角「新增追更」即可搜索片名并一键开启追更。</span>
-        <button v-if="subStatusTab !== 'completed'" type="button" class="btn btn-primary btn-sm" style="margin-top: 8px" @click="panelMode = 'discover'">
-          <Plus :size="13" /> 去发现页新增追更
-        </button>
+        <template v-if="subSearchQuery.trim()">
+          <strong>未找到匹配「{{ subSearchQuery.trim() }}」的订阅</strong>
+          <span>可以尝试更换关键词或清空筛选条件。</span>
+          <button type="button" class="btn btn-sm" style="margin-top: 8px" @click="subSearchQuery = ''">
+            <X :size="13" /> 清空筛选
+          </button>
+        </template>
+        <template v-else>
+          <strong v-if="subStatusTab === 'subscribing'">当前没有进行中的追更订阅</strong>
+          <strong v-else-if="subStatusTab === 'incomplete'">太棒了，当前没有缺集或异常的未完成订阅</strong>
+          <strong v-else>暂无已完成订阅</strong>
+          <span v-if="subStatusTab === 'completed'">剧集在 TMDB 完结且全集入库后，会自动归档到这里（也可以在详情里手动标记完成）。</span>
+          <span v-else>点击右上角「新增追更」即可搜索片名并一键开启追更。</span>
+          <button v-if="subStatusTab !== 'completed'" type="button" class="btn btn-primary btn-sm" style="margin-top: 8px" @click="panelMode = 'discover'">
+            <Plus :size="13" /> 去发现页新增追更
+          </button>
+        </template>
       </div>
     </section>
+    </template>
 
-    <!-- Slide-Over Subscription Detail Drawer (Episode Matrix + Controls + Task Logs) -->
+    <!-- External Sources / Persistent RSS / CMS / Webhook Slide-Over Drawer -->
     <Teleport to="body">
-      <div v-if="detailSub" class="drawer-backdrop" @click.self="closeSubDetail">
-        <aside class="sub-detail-drawer" role="dialog" aria-modal="true" :aria-label="detailSub.name">
+      <div v-if="showExtConfig" class="drawer-backdrop" @click.self="showExtConfig = false">
+        <aside class="sub-detail-drawer ext-drawer" role="dialog" aria-modal="true" aria-label="外部源与接入配置">
           <div class="drawer-head">
-            <div class="drawer-hero">
-              <div class="drawer-poster-wrap">
-                <img
-                  v-if="detailSub.progress?.poster_url && !brokenPosters[detailSub.id]"
-                  :src="detailSub.progress.poster_url"
-                  :alt="detailSub.name"
-                  class="poster-img"
-                  @error="brokenPosters[detailSub.id] = true"
-                />
-                <div v-else class="poster-fallback" :style="{ background: posterFallbackBg(detailSub.id) }">
-                  <span>{{ (detailSub.name || '?').slice(0, 2) }}</span>
-                </div>
-              </div>
-              <div class="drawer-hero-meta">
-                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-                  <strong class="drawer-title">{{ detailSub.name }}</strong>
-                  <span class="st-pill" :class="subStateChip(detailSub).cls">{{ subStateChip(detailSub).label }}</span>
-                </div>
-                <div class="drawer-sub-line">{{ tmdbMetaLine(detailSub) }}</div>
-                <div class="drawer-tags">
-                  <span v-if="detailSub.delivery_target === 'cms'" class="chip ok-chip">自动投递 CMS</span>
-                  <span v-else class="chip subtle-chip">115 秒存/离线入库</span>
-                  <span v-if="detailSub.min_resolution" class="chip mono">≥{{ detailSub.min_resolution >= 2160 ? '4K' : `${detailSub.min_resolution}P` }}</span>
-                  <span v-if="detailSub.tmdb_id" class="chip mono">{{ detailSub.tmdb_kind || 'tv' }}:{{ detailSub.tmdb_id }}</span>
-                  <button
-                    v-if="(detailSub.progress?.failed_link_count || 0) > 0"
-                    type="button"
-                    class="chip dead-chip dead-chip-btn"
-                    title="点击查看失效链接详情"
-                    @click="focusFailedHistory"
-                  >
-                    已排除失效 {{ detailSub.progress?.failed_link_count }} 条（点此查看）
-                  </button>
-                </div>
-              </div>
+            <div>
+              <h2 class="card-title" style="display: flex; align-items: center; gap: 8px">
+                <Settings2 :size="16" /> 外部源与接入配置
+              </h2>
+              <p class="card-desc">管理常驻 RSS、PanSou / TG 通道、CMS 转发目标与外部 Webhook。</p>
             </div>
-            <button type="button" class="btn btn-ghost btn-sm btn-icon" @click="closeSubDetail">
+            <button type="button" class="btn btn-ghost btn-sm btn-icon" aria-label="关闭" @click="showExtConfig = false">
               <X :size="16" />
             </button>
           </div>
 
-          <div class="drawer-body">
-            <!-- Quick Action & Schedule Strip -->
-            <div class="drawer-ops">
-              <button
-                v-if="(detailSub.progress?.missing_episodes || 0) > 0"
-                type="button"
-                class="btn btn-primary btn-sm"
-                :disabled="!canWrite || busyId === detailSub.id"
-                @click="backfillSub(detailSub)"
-              >
-                <CloudDownload :size="13" /> 补齐缺失 ({{ detailSub.progress?.missing_episodes }}集)
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm"
-                :disabled="!canWrite || busyId === detailSub.id"
-                @click="checkOneSub(detailSub)"
-              >
-                <RefreshCw :size="13" :class="{ spin: busyId === detailSub.id }" /> 立即巡检
-              </button>
-              <button
-                v-if="(detailSub.progress?.organized_episodes || detailSub.organized_count || 0) > 0 && detailSub.delivery_target !== 'cms'"
-                type="button"
-                class="btn btn-sm"
-                :disabled="!canWrite || busyId === detailSub.id"
-                @click="openSubShare(detailSub)"
-              >
-                <Share2 :size="13" /> 生成 115 分享
-              </button>
-              <button type="button" class="btn btn-sm" @click="loadSubIntoWorkbench(detailSub)">
-                <SlidersHorizontal :size="13" /> 载入调试
-              </button>
-              <button
-                v-if="subLifecycle(detailSub) !== 'completed'"
-                type="button"
-                class="btn btn-sm"
-                :disabled="!canWrite || busyId === detailSub.id"
-                @click="setSubCompleted(detailSub, true)"
-              >
-                <CheckCircle2 :size="13" /> 标为已完成
-              </button>
-              <button
-                v-else
-                type="button"
-                class="btn btn-sm"
-                :disabled="!canWrite || busyId === detailSub.id"
-                @click="setSubCompleted(detailSub, false)"
-              >
-                <RotateCcw :size="13" /> 移回订阅中
-              </button>
-              <button
-                type="button"
-                class="btn btn-danger btn-sm"
-                :disabled="!canWrite || busyId === detailSub.id"
-                @click="removeSub(detailSub)"
-              >
-                <Trash2 :size="13" /> 删除
-              </button>
-            </div>
+          <div class="ext-drawer-tabs" role="tablist">
+            <button type="button" role="tab" class="ext-drawer-tab" :class="{ active: extDrawerTab === 'rss' }" @click="extDrawerTab = 'rss'">
+              常驻 RSS ({{ extCustomFeeds.length }})
+            </button>
+            <button type="button" role="tab" class="ext-drawer-tab" :class="{ active: extDrawerTab === 'pansou' }" @click="extDrawerTab = 'pansou'">
+              PanSou &amp; TG
+            </button>
+            <button type="button" role="tab" class="ext-drawer-tab" :class="{ active: extDrawerTab === 'cms' }" @click="extDrawerTab = 'cms'">
+              CMS 推送
+            </button>
+            <button type="button" role="tab" class="ext-drawer-tab" :class="{ active: extDrawerTab === 'webhook' }" @click="extDrawerTab = 'webhook'">
+              Webhook
+            </button>
+          </div>
 
-            <!-- Schedule & Rules Meta -->
-            <div class="drawer-schedule-bar">
-              <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
-                <label class="inline-mini">
-                  <span>巡检周期</span>
-                  <select
-                    class="select mini-select"
-                    :value="detailSub.interval_minutes"
-                    :disabled="!canWrite || busyId === detailSub.id"
-                    @change="changeSubInterval(detailSub, Number(($event.target as HTMLSelectElement).value))"
-                  >
-                    <option v-for="p in intervalPresets" :key="p.value" :value="p.value">{{ p.label }}</option>
-                  </select>
+          <div class="drawer-body">
+            <!-- Tab 1: Persistent Custom RSS -->
+            <template v-if="extDrawerTab === 'rss'">
+              <div class="ext-config-head" style="margin-bottom: 4px">
+                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                  <strong>常驻自定义 RSS 源</strong>
+                  <span class="chip ok-chip" title="后端本地解析 .torrent 仅提取纯 infoHash，彻底剥离 passkey 与私有 Tracker，绝不触发 PT 做种/吸血违规">
+                    <ShieldCheck :size="12" /> 纯 Hash 安全离线
+                  </span>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm" :disabled="!canWrite" @click="addCustomFeedRow">
+                  <Plus :size="13" /> 添加常驻 RSS
+                </button>
+              </div>
+
+              <div v-if="!extCustomFeeds.length" class="custom-feeds-empty">
+                暂无常驻自定义 RSS 源。点击右上角「<strong>+ 添加常驻 RSS</strong>」即可长期保存多条链接（如 PTTime 的 4K/剧集 RSS），保存后会自动出现在检索源栏并可被所有搜索与追更订阅复用。
+              </div>
+
+              <div v-else class="custom-feeds-list">
+                <div v-for="feed in extCustomFeeds" :key="feed._key" class="custom-feed-card">
+                  <div class="custom-feed-top">
+                    <input
+                      v-model="feed.name"
+                      class="input custom-feed-name"
+                      placeholder="名称（如：PTTime 4K）"
+                      :disabled="!canWrite"
+                    />
+                    <div class="custom-feed-url-wrap">
+                      <input
+                        v-model="feed.url"
+                        class="input mono"
+                        :placeholder="feed.has_secret_url ? '含 Passkey 已脱敏加密保存，留空或保持 ******** 不修改原链接' : 'https://www.pttime.org/torrentrss.php?...（支持 {query} 搜索占位符）'"
+                        :disabled="!canWrite"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      :disabled="feed.testing"
+                      title="测试抓取并解析 RSS 条目数（不下载 .torrent，不泄露 Passkey）"
+                      @click="testCustomFeedRow(feed)"
+                    >
+                      <RefreshCw v-if="feed.testing" :size="12" class="spin" />
+                      <Rss v-else :size="12" />
+                      {{ feed.testing ? '测试中…' : '测试' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-ghost"
+                      :disabled="!canWrite"
+                      title="删除此常驻 RSS 源"
+                      @click="removeCustomFeedRow(feed._key)"
+                    >
+                      <Trash2 :size="13" />
+                    </button>
+                  </div>
+                  <div class="custom-feed-opts">
+                    <label class="check-inline">
+                      <input v-model="feed.enabled" type="checkbox" :disabled="!canWrite" />
+                      启用
+                    </label>
+                    <label class="check-inline" title="用于新搜索、新订阅和已开启「跟随默认检索源」的订阅。其他订阅可在「我的订阅」中点击「检索源」添加。">
+                      <input v-model="feed.default_enabled" type="checkbox" :disabled="!canWrite || !feed.enabled" />
+                      默认参与搜索与订阅
+                    </label>
+                    <label class="check-inline" title="强制剥离私有 Tracker 与 Passkey，仅用纯 infoHash 磁力提交 115 离线秒传">
+                      <input v-model="feed.strip_trackers" type="checkbox" :disabled="!canWrite" />
+                      剥离 Passkey / Tracker
+                    </label>
+                    <span v-if="feed.has_secret_url" class="chip accent">Passkey 已加密脱敏</span>
+                    <span v-if="feed.health" class="chip" :class="feed.health.ok ? 'ok-chip' : 'warn-chip'">
+                      {{
+                        feed.health.ok
+                          ? `正常 · ${feed.health.count} 条（直出 ${feed.health.direct_hash_count} / 种子按需 ${feed.health.deferred_count} · ${feed.health.elapsed_ms}ms）`
+                          : `失败：${feed.health.error}`
+                      }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <!-- Tab 2: PanSou & TG -->
+            <template v-else-if="extDrawerTab === 'pansou'">
+              <div class="ext-config-head">
+                <strong>PanSou 盘搜 &amp; TG 公开频道</strong>
+                <span v-if="panSouHealth" class="chip" :class="panSouHealth.ok ? 'ok-chip' : 'warn-chip'">
+                  {{ panSouHealth.ok ? `已连通 · ${panSouHealth.channels_count} 频道 + ${panSouHealth.plugin_count} 插件` : `连接异常：${panSouHealth.error}` }}
+                </span>
+              </div>
+              <label class="check-inline">
+                <input v-model="extForm.pansou_enabled" type="checkbox" :disabled="!canWrite" />
+                启用 PanSou 盘搜通道（115 分享秒转存 + 磁力双通道）
+              </label>
+              <label class="field">
+                <span class="field-label">PanSou 服务地址</span>
+                <div class="input-group">
+                  <input v-model="extForm.pansou_url" class="input mono" placeholder="http://192.168.31.142:7124" :disabled="!canWrite" />
+                  <button type="button" class="btn btn-sm" :disabled="panSouChecking" @click="testPanSouConn">
+                    <RefreshCw v-if="panSouChecking" :size="13" class="spin" />
+                    {{ panSouChecking ? '测试中…' : '测试连通' }}
+                  </button>
+                </div>
+              </label>
+              <label class="field">
+                <span class="field-label">
+                  PanSou 鉴权 Token（未开启鉴权可留空）
+                  <span v-if="extSavedTokens.pansou" class="chip accent" style="margin-left: 6px">已保存</span>
+                </span>
+                <input
+                  v-model="extForm.pansou_token"
+                  type="password"
+                  class="input mono"
+                  :placeholder="extSavedTokens.pansou ? '留空保持已保存 Token' : '可选 Bearer Token'"
+                  :disabled="!canWrite"
+                />
+              </label>
+              <label class="field">
+                <span class="field-label">直连公开 TG 频道（逗号分隔，自动跟进 Lsp115 的 telegra.ph）</span>
+                <input v-model="extForm.tg_channels_text" class="input mono" placeholder="QukanMovie, Lsp115" :disabled="!canWrite" />
+              </label>
+              <label class="field">
+                <span class="field-label">额外广告屏蔽词（选填，逗号分隔）</span>
+                <input v-model="extForm.ad_block_text" class="input" placeholder="已内置过滤互推/机场/@kuai/成人推广" :disabled="!canWrite" />
+              </label>
+            </template>
+
+            <!-- Tab 3: CMS Push -->
+            <template v-else-if="extDrawerTab === 'cms'">
+              <div class="ext-config-head">
+                <strong>Cloud Media Sync (CMS) 转存目标</strong>
+                <button type="button" class="btn btn-sm" :disabled="cmsChecking" @click="testCMSConn">
+                  <RefreshCw v-if="cmsChecking" :size="13" class="spin" />
+                  {{ cmsChecking ? '测试中…' : '测试连通' }}
+                </button>
+              </div>
+              <span v-if="cmsHealth" class="chip" :class="cmsHealth.ok ? 'ok-chip' : 'warn-chip'" style="align-self: flex-start">
+                {{ cmsHealth.ok ? cmsHealth.message : `连接异常：${cmsHealth.error}` }}
+              </span>
+              <label class="check-inline">
+                <input v-model="extForm.cms_enabled" type="checkbox" :disabled="!canWrite" />
+                启用「一键转存到 CMS」按钮与订阅自动投递
+              </label>
+              <div class="view-seg" style="align-self: flex-start">
+                <button
+                  type="button"
+                  class="view-seg-btn"
+                  :class="{ active: extForm.cms_mode === 'wecom_forward' }"
+                  @click="extForm.cms_mode = 'wecom_forward'"
+                >
+                  企微加密转发（兼容 V2）
+                </button>
+                <button
+                  type="button"
+                  class="view-seg-btn"
+                  :class="{ active: extForm.cms_mode === 'open_api' }"
+                  @click="extForm.cms_mode = 'open_api'"
+                >
+                  CMS Open API
+                </button>
+              </div>
+
+              <template v-if="extForm.cms_mode === 'wecom_forward'">
+                <label class="field">
+                  <span class="field-label">CMS 企微转发地址（FORWARD_URL）</span>
+                  <input v-model="extForm.cms_forward_url" class="input mono" placeholder="http://qise.vip:9527/api/wx/message?source=wx" :disabled="!canWrite" />
                 </label>
-                <label class="inline-mini">
-                  <span>定时自动巡检</span>
-                  <button
-                    type="button"
-                    class="switch"
-                    :class="{ on: detailSub.enabled }"
-                    role="switch"
-                    :aria-checked="detailSub.enabled"
-                    :disabled="!canWrite || busyId === detailSub.id"
-                    @click="toggleSubEnabled(detailSub)"
+                <label class="field">
+                  <span class="field-label">CMS 企业微信 CorpID（WECOM_CORP_ID）</span>
+                  <input v-model="extForm.cms_wecom_corp_id" class="input mono" placeholder="wwxxxxxxxxxxxxxxxx" :disabled="!canWrite" />
+                </label>
+                <label class="field">
+                  <span class="field-label">
+                    CMS 企微签名 Token（WECOM_TOKEN）
+                    <span v-if="extSavedTokens.cmsWeComToken" class="chip accent" style="margin-left: 6px">已保存</span>
+                  </span>
+                  <input
+                    v-model="extForm.cms_wecom_token"
+                    type="password"
+                    class="input mono"
+                    :placeholder="extSavedTokens.cmsWeComToken ? '留空保持已保存 Token' : 'CMS 企微回调 Token'"
+                    :disabled="!canWrite"
+                  />
+                </label>
+                <label class="field">
+                  <span class="field-label">
+                    CMS 企微 EncodingAESKey（43 位密钥）
+                    <span v-if="extSavedTokens.cmsWeComAESKey" class="chip accent" style="margin-left: 6px">已保存</span>
+                  </span>
+                  <input
+                    v-model="extForm.cms_wecom_aes_key"
+                    type="password"
+                    class="input mono"
+                    :placeholder="extSavedTokens.cmsWeComAESKey ? '留空保持已保存密钥' : '43 位 EncodingAESKey'"
+                    :disabled="!canWrite"
+                  />
+                </label>
+              </template>
+              <template v-else>
+                <label class="field">
+                  <span class="field-label">CMS 服务地址（/api/cloud/add_share_down_by_token）</span>
+                  <input v-model="extForm.cms_url" class="input mono" placeholder="http://192.168.31.xxx:9527" :disabled="!canWrite" />
+                </label>
+                <label class="field">
+                  <span class="field-label">
+                    CMS_API_TOKEN（默认 cloud_media_sync）
+                    <span v-if="extSavedTokens.cms" class="chip accent" style="margin-left: 6px">已保存</span>
+                  </span>
+                  <input
+                    v-model="extForm.cms_token"
+                    type="password"
+                    class="input mono"
+                    :placeholder="extSavedTokens.cms ? '留空保持已保存 Token' : 'cloud_media_sync'"
+                    :disabled="!canWrite"
+                  />
+                </label>
+              </template>
+
+              <div class="cms-push-divider">
+                <div class="ext-config-head" style="margin-bottom: 6px">
+                  <strong>入库后自动同步缺失内容到 CMS（Jellyfin 校验）</strong>
+                  <button type="button" class="btn btn-sm" :disabled="cmsJFChecking" @click="testCMSJellyfinConn">
+                    <RefreshCw v-if="cmsJFChecking" :size="13" class="spin" />
+                    {{ cmsJFChecking ? '测试中…' : '测试 Jellyfin' }}
+                  </button>
+                </div>
+                <span v-if="cmsJFHealth" class="chip" :class="cmsJFHealth.ok ? 'ok-chip' : 'warn-chip'" style="align-self: flex-start; margin-bottom: 8px">
+                  {{ cmsJFHealth.ok ? cmsJFHealth.message : `连接异常：${cmsJFHealth.error}` }}
+                </span>
+                <label class="check-inline" style="margin-bottom: 8px">
+                  <input v-model="extForm.cms_auto_sync_enabled" type="checkbox" :disabled="!canWrite || !extForm.cms_enabled" />
+                  非订阅的手动任务（转存/qB/上传）也自动同步给 CMS（订阅本身可在详情抽屉单独选「双端同步」）
+                </label>
+                <p class="field-help" style="margin-bottom: 10px">
+                  115 分享转存直接转发原分享链接（失效时自动兜底）；qB / 磁力 / PT / GM-Team 等无原链来源会将本次新增缺集<strong>一次打包</strong>生成 <strong>1 天有效</strong>的 115 分享链接推给 CMS（24h 内同集不重复推送）。
+                </p>
+                <label class="field" style="margin-bottom: 10px">
+                  <span class="field-label">CMS 目标 Jellyfin 地址</span>
+                  <input v-model="extForm.cms_jellyfin_url" class="input mono" placeholder="http://192.168.31.xxx:8096" :disabled="!canWrite" />
+                </label>
+                <label class="field">
+                  <span class="field-label">
+                    CMS 目标 Jellyfin API Key
+                    <span v-if="extSavedTokens.cmsJFKey" class="chip accent" style="margin-left: 6px">已保存</span>
+                  </span>
+                  <input
+                    v-model="extForm.cms_jellyfin_api_key"
+                    type="password"
+                    class="input mono"
+                    :placeholder="extSavedTokens.cmsJFKey ? '留空保持已保存 API Key' : '在 CMS 的 Jellyfin 控制台创建 API 密钥'"
+                    :disabled="!canWrite"
                   />
                 </label>
               </div>
-              <div class="muted-hint" style="font-size: 11.5px">
-                上次巡检：{{ detailSub.last_checked_at ? formatDateTime(detailSub.last_checked_at) : '尚未巡检' }}
-                <template v-if="detailSub.last_message"> · {{ detailSub.last_message }}</template>
-              </div>
-            </div>
+            </template>
 
-            <!-- Visual Episode Matrix (with Unaired vs Missing separation) -->
-            <div v-if="detailSub.progress?.seasons?.length" class="ep-matrix-box">
-              <div class="ep-matrix-head">
-                <strong>逐集入库状态总览</strong>
-                <div class="ep-legend">
-                  <span class="leg-item"><i class="leg-dot st-organized" />已入库</span>
-                  <span class="leg-item"><i class="leg-dot st-organizing" />整理中</span>
-                  <span class="leg-item"><i class="leg-dot st-downloading" />离线中</span>
-                  <span class="leg-item"><i class="leg-dot st-failed" />失效</span>
-                  <span class="leg-item"><i class="leg-dot st-missing" />缺集</span>
-                  <span class="leg-item"><i class="leg-dot st-unaired" />未播出</span>
-                </div>
-              </div>
-              <div v-for="sp in detailSub.progress.seasons" :key="sp.season" class="ep-season-block">
-                <div class="ep-season-label">
-                  <span class="mono">第 {{ sp.season }} 季</span>
-                  <span class="muted-hint">
-                    已入库 {{ sp.organized_count }}/{{ sp.tmdb_episode_count || sp.total_known }} 集
-                    <template v-if="sp.downloading_count"> · 离线中 {{ sp.downloading_count }}</template>
-                    <template v-if="sp.organizing_count"> · 整理中 {{ sp.organizing_count }}</template>
-                    <template v-if="sp.missing_count"> · 缺失 {{ sp.missing_count }}（{{ sp.missing_ranges }}）</template>
-                    <template v-if="sp.unaired_count"> · 未播 {{ sp.unaired_count }}</template>
-                  </span>
-                </div>
-                <div class="ep-grid">
-                  <span
-                    v-for="ep in sp.episodes || []"
-                    :key="ep.episode"
-                    class="ep-cell mono"
-                    :class="`st-${ep.status}`"
-                    :title="epCellTitle(sp.season, ep)"
-                  >
-                    E{{ String(ep.episode).padStart(2, '0') }}
-                  </span>
-                </div>
-              </div>
-            </div>
+            <!-- Tab 4: External Webhook Slot -->
+            <template v-else>
+              <slot name="webhook" />
+            </template>
+          </div>
 
-            <!-- Filterable Task Records -->
-            <div ref="drawerHistoryRef" class="history-filter-bar">
-              <span class="history-subhead">抓取与入库明细 ({{ filteredHistoryItems.length }}/{{ historyItems.length }})</span>
-              <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-                <button
-                  v-if="historyItems.some(i => i.status === 'failed')"
-                  type="button"
-                  class="btn btn-sm"
-                  :disabled="!canWrite || clearingFailedItems"
-                  @click="clearDetailFailedItems"
-                >
-                  <Trash2 :size="12" /> {{ clearingFailedItems ? '清理中…' : '清理失效记录' }}
-                </button>
-                <div class="view-seg">
-                  <button type="button" class="view-seg-btn" :class="{ active: historyFilter === 'all' }" @click="historyFilter = 'all'">全部</button>
-                  <button type="button" class="view-seg-btn" :class="{ active: historyFilter === 'active' }" @click="historyFilter = 'active'">进行中</button>
-                  <button type="button" class="view-seg-btn" :class="{ active: historyFilter === 'organized' }" @click="historyFilter = 'organized'">已入库</button>
-                  <button type="button" class="view-seg-btn" :class="{ active: historyFilter === 'failed' }" @click="historyFilter = 'failed'">失败</button>
-                  <button type="button" class="view-seg-btn" :class="{ active: historyFilter === 'skipped' }" @click="historyFilter = 'skipped'">跳过</button>
-                </div>
-              </div>
-            </div>
-
-            <div v-if="historyLoading" class="history-empty">加载记录中…</div>
-            <div v-else-if="filteredHistoryItems.length" class="history-list">
-              <div v-for="it in filteredHistoryItems" :key="it.id" class="history-row">
-                <StatusBadge :status="itemBadge(it.status).status" :label="itemBadge(it.status).label" />
-                <span v-if="formatEpisode(it.season, it.episode, it.episode_end)" class="chip accent mono">
-                  {{ formatEpisode(it.season, it.episode, it.episode_end) }}
-                </span>
-                <span v-if="it.quality_label" class="chip mono">{{ it.quality_label }}</span>
-                <span
-                  v-if="(it.status === 'downloading' || it.status === 'queued') && (it.offline_percent || it.offline_speed)"
-                  class="chip warn-chip mono"
-                  :title="it.offline_status_text || '115 云离线实时进度'"
-                >
-                  {{ (it.offline_percent || 0).toFixed(1) }}%<template v-if="it.offline_speed"> · {{ formatSpeed(it.offline_speed) }}</template>
-                </span>
-                <span class="history-title" :title="it.title">{{ it.title }}</span>
-                <a
-                  v-if="isShare115URL(it.magnet)"
-                  :href="it.magnet"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="history-link"
-                  title="打开 115 分享链接"
-                >
-                  <ExternalLink :size="12" /> 链接
-                </a>
-                <button
-                  v-if="it.magnet"
-                  type="button"
-                  class="btn btn-sm btn-icon"
-                  :title="isShare115URL(it.magnet) ? '复制 115 分享链接' : it.magnet.toLowerCase().startsWith('ed2k://') ? '复制电驴链接' : '复制磁力链接'"
-                  @click="copyResourceLink(`hist-${it.id}`, it.magnet, isShare115URL(it.magnet) ? ' 115 分享链接' : it.magnet.toLowerCase().startsWith('ed2k://') ? '电驴链接' : '磁力链接')"
-                >
-                  <Check v-if="copiedKey === `hist-${it.id}`" :size="12" />
-                  <Copy v-else :size="12" />
-                </button>
-                <span v-if="it.error" class="history-err">{{ it.error }}</span>
-                <span class="history-time">{{ formatDateTime(it.updated_at) }}</span>
-              </div>
-            </div>
-            <div v-else class="history-empty">当前筛选下暂无追踪记录</div>
+          <div v-if="extDrawerTab !== 'webhook'" class="ext-drawer-foot">
+            <button type="button" class="btn btn-sm" @click="showExtConfig = false">关闭</button>
+            <button type="button" class="btn btn-primary btn-sm" :disabled="!canWrite || extSaving" @click="saveExternalConfig">
+              <Check :size="13" /> {{ extSaving ? '保存中…' : '保存全部外部配置' }}
+            </button>
+          </div>
+          <div v-else class="ext-drawer-foot">
+            <button type="button" class="btn btn-sm" @click="showExtConfig = false">关闭</button>
           </div>
         </aside>
       </div>
     </Teleport>
+
+    <!-- Redesigned 3-Tab Subscription Detail & Configuration Drawer -->
+    <Teleport to="body">
+      <RssSubscriptionDrawer
+        v-if="detailSub"
+        :sub="detailSub"
+        :sources="builtinSources"
+        :default-source-ids="defaultSourceIds"
+        :cms-enabled="cmsEnabledSaved"
+        :busy="busyId === detailSub.id"
+        :history-items="historyItems"
+        :history-loading="historyLoading"
+        :clearing-failed-items="clearingFailedItems"
+        @close="closeSubDetail"
+        @updated="onDrawerSubUpdated"
+        @backfill="backfillSub"
+        @check="checkOneSub"
+        @share="openSubShare"
+        @open-sources="s => { sourceSubId = s.id }"
+        @manage-rss="manageCustomSources"
+        @load-workbench="loadSubIntoWorkbench"
+        @set-completed="setSubCompleted"
+        @remove="removeSub"
+        @clear-failed="clearDetailFailedItems"
+        @delivery-change="changeSubDeliveryTarget"
+      />
+    </Teleport>
+
+    <RssSubscriptionSources
+      v-if="sourceSub"
+      :key="sourceSub.id"
+      :sub="sourceSub"
+      :sources="builtinSources"
+      :default-ids="defaultSourceIds"
+      :can-check="sourceSub.enabled && subLifecycle(sourceSub) !== 'completed' && sourceSub.last_status !== 'checking'"
+      @close="sourceSubId = ''"
+      @manage="manageCustomSources"
+      @saved="onSourcesSaved"
+    />
 
     <MediaSubscribeModal
       :target="subscribeModalTarget"
@@ -3324,6 +4562,745 @@ onMounted(() => {
 </template>
 
 <style scoped>
+/* Redesigned Search Workbench */
+.sw-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sw-editing-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.sw-editing-bar.warn {
+  background: var(--status-warn-bg);
+  border-color: rgba(245, 158, 11, 0.36);
+}
+
+.sw-editing-bar span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sw-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sw-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sw-toggle-btn.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sw-submit-btn {
+  height: 40px;
+  padding: 0 18px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sw-count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--status-neutral-bg);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sw-chevron {
+  transition: transform 0.16s ease;
+}
+
+.sw-chevron.open {
+  transform: rotate(180deg);
+}
+
+.sw-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.sw-tray-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.sw-tray-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sw-tray-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.sw-tray-group-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+.sw-tray-divider {
+  border-top: 1px dashed var(--border-subtle);
+  margin: 2px 0;
+}
+
+.sw-browse-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+}
+
+.sw-browse-wide {
+  grid-column: 1 / -1;
+}
+
+.sw-ep-range {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.sw-pill-sm {
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+
+.sw-quality-facets {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.sw-facet-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .sw-browse-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.sw-custom-url {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+  color: var(--text-muted);
+}
+
+.sw-url-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  font-size: 12px;
+}
+
+.sw-tray-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.sw-tray-toggles,
+.sw-map-inputs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.sw-quick-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sw-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--status-neutral-bg);
+  border: 1px solid var(--border-subtle);
+  gap: 2px;
+}
+
+.sw-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+
+.sw-seg-btn:hover:not(.active) {
+  color: var(--text-primary);
+}
+
+.sw-seg-btn.active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+}
+
+.sw-tmdb-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-primary);
+  max-width: 100%;
+}
+
+.sw-tmdb-name {
+  font-weight: 600;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sw-tmdb-lib {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sw-kind-select {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  outline: none;
+}
+
+.sw-mini-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 5px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sw-mini-action:hover:not(:disabled) {
+  background: var(--status-neutral-bg);
+  color: var(--text-primary);
+}
+
+.sw-mini-action.accent {
+  color: var(--accent);
+}
+
+.sw-filter-toggle {
+  margin-left: auto;
+  height: 32px;
+}
+
+.sw-filter-toggle.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sw-active-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sw-active-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sw-active-chip.warn {
+  border-color: rgba(245, 158, 11, 0.36);
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+
+.sw-align-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+}
+
+.sw-align-strip.ok {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+  justify-content: flex-start;
+}
+
+.sw-align-strip.warn {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+
+.sw-align-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sw-results {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  overflow: visible;
+}
+
+.sw-results-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+}
+
+.sw-results-left,
+.sw-results-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sw-src-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sw-sort-select {
+  height: 30px;
+  font-size: 12px;
+  padding: 0 24px 0 9px;
+  width: auto;
+}
+
+.sw-src-summary.warn {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
+.sw-guide-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(59, 130, 246, 0.05);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.sw-result-list {
+  max-height: 580px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.sw-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background 0.12s ease;
+}
+
+.sw-row:last-child {
+  border-bottom: none;
+}
+
+.sw-row:hover {
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.sw-row.selected {
+  background: var(--accent-soft);
+}
+
+.sw-row.dimmed {
+  opacity: 0.56;
+}
+
+.sw-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sw-row-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sw-row-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11px;
+}
+
+.sw-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--status-neutral-bg);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.sw-tag.accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sw-tag.ok {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+}
+
+.sw-tag.warn {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+
+.sw-inline-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.sw-inline-link:hover {
+  text-decoration: underline;
+}
+
+.sw-muted {
+  color: var(--text-muted);
+}
+
+.sw-ok-text {
+  color: var(--status-ok);
+  font-weight: 600;
+}
+
+.sw-row-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.sw-act-btn {
+  min-width: 68px;
+  justify-content: center;
+}
+
+.sw-more-wrap {
+  position: relative;
+}
+
+.sw-row-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 25;
+  min-width: 168px;
+  padding: 5px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sw-row-menu.up {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
+.sw-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.sw-menu-item:hover:not(:disabled) {
+  background: var(--status-neutral-bg);
+}
+
+.sw-menu-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sw-sel-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--accent-border);
+  background: var(--bg-elevated);
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+  box-shadow: 0 -4px 14px rgba(15, 23, 42, 0.08);
+}
+
+.sw-idle-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 40px 16px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-subtle);
+  color: var(--text-muted);
+  text-align: center;
+  font-size: 12.5px;
+}
+
+.sw-idle-state strong {
+  color: var(--text-primary);
+  font-size: 14px;
+}
+
+@media (max-width: 720px) {
+  .sw-search-bar {
+    flex-wrap: wrap;
+  }
+  .sw-toggle-btn,
+  .sw-submit-btn {
+    flex: 1;
+    justify-content: center;
+  }
+  .sw-filter-toggle {
+    margin-left: 0;
+  }
+  .sw-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .sw-row-title {
+    white-space: normal;
+  }
+  .sw-row-right {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}
+
+.sched-line {
+  font-size: 11.5px;
+  line-height: 1.45;
+  margin-top: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-muted);
+}
+.sched-line.sched-active {
+  color: var(--accent, #3b82f6);
+}
+.sched-line.sched-slow {
+  color: var(--warn, #d97706);
+}
+.sched-line.sched-sleep {
+  color: var(--text-muted);
+}
+.drawer-schedule-bar .sched-line {
+  white-space: normal;
+}
+.sub-rule-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+.rule-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  border: 1px solid transparent;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rule-chip-warn {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+  border-color: rgba(245, 158, 11, 0.36);
+}
+.rule-chip-accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent-border);
+}
+.rule-chip-muted {
+  background: var(--status-neutral-bg);
+  color: var(--text-secondary);
+  border-color: var(--border-subtle);
+}
+.drawer-rules-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-subtle);
+}
+.drawer-rules-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
 .rss-stack {
   display: flex;
   flex-direction: column;
@@ -3352,6 +5329,57 @@ onMounted(() => {
   margin-top: 12px;
   padding-top: 12px;
   border-top: 1px dashed var(--border-subtle);
+}
+
+.custom-feeds-empty {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-subtle);
+  background: var(--bg-subtle, rgba(148, 163, 184, 0.06));
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.custom-feeds-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.custom-feed-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle, rgba(148, 163, 184, 0.04));
+}
+
+.custom-feed-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.custom-feed-name {
+  width: 170px;
+  flex-shrink: 0;
+}
+
+.custom-feed-url-wrap {
+  flex: 1;
+  min-width: 240px;
+}
+
+.custom-feed-opts {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
 }
 
 .new-show-guide {
@@ -3943,6 +5971,10 @@ onMounted(() => {
   font-size: 12px;
 }
 
+.save-sub-modal {
+  width: min(740px, calc(100vw - 24px));
+}
+
 .save-drawer {
   margin-top: 14px;
   padding: 14px;
@@ -3964,6 +5996,12 @@ onMounted(() => {
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 8px;
   margin-top: 4px;
+}
+
+@media (min-width: 720px) {
+  .delivery-modes {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 .seed-opt {
@@ -4262,13 +6300,168 @@ onMounted(() => {
   opacity: 0.65;
 }
 
-/* Top Mode Switcher Bar */
+/* Top Mode Switcher Bar (Scheme A: Single Balanced Row) */
 .rss-mode-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px;
+}
+
+.rss-top-seg {
+  flex-shrink: 0;
+}
+
+.rss-top-actions {
+  flex-wrap: wrap;
+}
+
+.seg-cnt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.hdr-menu-wrap {
+  position: relative;
+}
+
+.hdr-dropdown {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 60;
+  width: 256px;
+  padding: 6px;
+  border-radius: 13px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-solid, var(--bg-surface));
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hdr-drop-item {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.hdr-drop-item:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+
+.hdr-drop-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hdr-drop-item span {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.hdr-drop-item strong {
+  font-size: 12.5px;
+}
+
+.hdr-drop-item small {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.sub-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sub-inline-search {
+  position: relative;
+  width: 172px;
+}
+
+.sub-inline-sicon {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.sub-inline-sinput {
+  min-height: 31px;
+  height: 31px;
+  padding-left: 30px;
+  font-size: 12px;
+}
+
+/* External Sources Slide-Over Drawer */
+.ext-drawer {
+  width: min(600px, 100vw);
+}
+
+.ext-drawer-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  overflow-x: auto;
+}
+
+.ext-drawer-tab {
+  height: 30px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ext-drawer-tab:hover {
+  color: var(--text-primary);
+}
+
+.ext-drawer-tab.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ext-drawer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
 }
 
 .mode-seg {
@@ -4479,6 +6672,32 @@ onMounted(() => {
   opacity: 0.78;
 }
 
+.poster-cover {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  width: 82px;
+  flex: none;
+}
+.source-btn {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  gap: 4px;
+  padding: 0 7px;
+}
+.poster-cover .source-btn {
+  padding: 0 2px;
+  gap: 3px;
+}
+.drawer-sources {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 .poster-thumb-wrap {
   position: relative;
   width: 82px;
@@ -4537,6 +6756,10 @@ onMounted(() => {
   color: #fff;
   font-size: 10px;
   font-weight: 700;
+}
+
+.poster-corner-br.dual {
+  background: rgba(37, 99, 235, 0.92);
 }
 
 .poster-card-body {

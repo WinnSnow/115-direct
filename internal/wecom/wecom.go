@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
@@ -24,33 +25,36 @@ import (
 )
 
 type ExtraApp struct {
-	ID                  string   `json:"id"`
-	Name                string   `json:"name"`
-	Mode                string   `json:"mode,omitempty"` // "push_only" | "bidirectional" | "cms_forward"
-	Enabled             bool     `json:"enabled"`
-	CorpID              string   `json:"corp_id"`
-	AgentID             string   `json:"agent_id,omitempty"`
-	Secret              string   `json:"secret,omitempty"`
-	ForwardURL          string   `json:"forward_url,omitempty"`
-	DisableMenuSync     bool     `json:"disable_menu_sync,omitempty"`
-	CallbackEnabled     bool     `json:"callback_enabled,omitempty"`
-	Token               string   `json:"token,omitempty"`
-	EncodingAESKey      string   `json:"encoding_aes_key,omitempty"`
-	CallbackAccessToken string   `json:"callback_access_token,omitempty"`
-	CallbackBaseURL     string   `json:"callback_base_url,omitempty"`
-	ShareEnabled        *bool    `json:"share_enabled,omitempty"`
-	ShareRepeatPolicy   string   `json:"share_repeat_policy,omitempty"`
-	ShareCheckMinutes   *int     `json:"share_check_minutes,omitempty"`
-	MenuEnabled         bool     `json:"menu_enabled,omitempty"`
-	MenuOrganize        bool     `json:"menu_organize,omitempty"`
-	MenuFullSync        bool     `json:"menu_full_sync,omitempty"`
-	MenuIncrementalSync bool     `json:"menu_incremental_sync,omitempty"`
-	AllowUsers          []string `json:"allow_users,omitempty"`
-	AlertUsers          []string `json:"alert_users,omitempty"`
-	AlertPanAuth        *bool    `json:"alert_pan_auth,omitempty"`
-	AlertPlaybackFail   *bool    `json:"alert_playback_fail,omitempty"`
-	AlertOrganizeFail   *bool    `json:"alert_organize_fail,omitempty"`
-	NotifyIngestDone    *bool    `json:"notify_ingest_done,omitempty"`
+	ID                   string   `json:"id"`
+	Name                 string   `json:"name"`
+	Mode                 string   `json:"mode,omitempty"` // "push_only" | "bidirectional" | "cms_forward"
+	Enabled              bool     `json:"enabled"`
+	CorpID               string   `json:"corp_id"`
+	AgentID              string   `json:"agent_id,omitempty"`
+	Secret               string   `json:"secret,omitempty"`
+	ForwardURL           string   `json:"forward_url,omitempty"`
+	DisableMenuSync      bool     `json:"disable_menu_sync,omitempty"`
+	CallbackEnabled      bool     `json:"callback_enabled,omitempty"`
+	Token                string   `json:"token,omitempty"`
+	EncodingAESKey       string   `json:"encoding_aes_key,omitempty"`
+	CallbackAccessToken  string   `json:"callback_access_token,omitempty"`
+	CallbackBaseURL      string   `json:"callback_base_url,omitempty"`
+	ShareEnabled         *bool    `json:"share_enabled,omitempty"`
+	ShareRepeatPolicy    string   `json:"share_repeat_policy,omitempty"`
+	ShareCheckMinutes    *int     `json:"share_check_minutes,omitempty"`
+	MenuEnabled          bool     `json:"menu_enabled,omitempty"`
+	MenuOrganize         bool     `json:"menu_organize,omitempty"`
+	MenuFullSync         bool     `json:"menu_full_sync,omitempty"`
+	MenuIncrementalSync  bool     `json:"menu_incremental_sync,omitempty"`
+	AllowUsers           []string `json:"allow_users,omitempty"`
+	AlertUsers           []string `json:"alert_users,omitempty"`
+	AlertPanAuth         *bool    `json:"alert_pan_auth,omitempty"`
+	AlertPlaybackFail    *bool    `json:"alert_playback_fail,omitempty"`
+	AlertOrganizeFail    *bool    `json:"alert_organize_fail,omitempty"`
+	NotifyIngestDone     *bool    `json:"notify_ingest_done,omitempty"`
+	AlertDownloadFail    *bool    `json:"alert_download_fail,omitempty"`
+	NotifyQBDownloadDone bool     `json:"notify_qb_download_done,omitempty"`
+	NotifyQBUploadDone   bool     `json:"notify_qb_upload_done,omitempty"`
 }
 
 func (e ExtraApp) EffectiveMode() string {
@@ -82,28 +86,31 @@ type AppInfo struct {
 }
 
 type Config struct {
-	Enabled             bool       `json:"enabled"`
-	CorpID              string     `json:"corp_id"`
-	AgentID             string     `json:"agent_id"`
-	Secret              string     `json:"secret"`
-	Token               string     `json:"token"`
-	EncodingAESKey      string     `json:"encoding_aes_key"`
-	CallbackAccessToken string     `json:"callback_access_token"`
-	CallbackBaseURL     string     `json:"callback_base_url"`
-	ShareEnabled        *bool      `json:"share_enabled,omitempty"`
-	ShareRepeatPolicy   string     `json:"share_repeat_policy,omitempty"`
-	ShareCheckMinutes   *int       `json:"share_check_minutes,omitempty"`
-	MenuEnabled         bool       `json:"menu_enabled,omitempty"`
-	MenuOrganize        bool       `json:"menu_organize,omitempty"`
-	MenuFullSync        bool       `json:"menu_full_sync,omitempty"`
-	MenuIncrementalSync bool       `json:"menu_incremental_sync,omitempty"`
-	AllowUsers          []string   `json:"allow_users"`
-	AlertUsers          []string   `json:"alert_users,omitempty"`
-	AlertPanAuth        *bool      `json:"alert_pan_auth,omitempty"`
-	AlertPlaybackFail   *bool      `json:"alert_playback_fail,omitempty"`
-	AlertOrganizeFail   *bool      `json:"alert_organize_fail,omitempty"`
-	NotifyIngestDone    *bool      `json:"notify_ingest_done,omitempty"`
-	ExtraApps           []ExtraApp `json:"extra_apps,omitempty"`
+	Enabled              bool       `json:"enabled"`
+	CorpID               string     `json:"corp_id"`
+	AgentID              string     `json:"agent_id"`
+	Secret               string     `json:"secret"`
+	Token                string     `json:"token"`
+	EncodingAESKey       string     `json:"encoding_aes_key"`
+	CallbackAccessToken  string     `json:"callback_access_token"`
+	CallbackBaseURL      string     `json:"callback_base_url"`
+	ShareEnabled         *bool      `json:"share_enabled,omitempty"`
+	ShareRepeatPolicy    string     `json:"share_repeat_policy,omitempty"`
+	ShareCheckMinutes    *int       `json:"share_check_minutes,omitempty"`
+	MenuEnabled          bool       `json:"menu_enabled,omitempty"`
+	MenuOrganize         bool       `json:"menu_organize,omitempty"`
+	MenuFullSync         bool       `json:"menu_full_sync,omitempty"`
+	MenuIncrementalSync  bool       `json:"menu_incremental_sync,omitempty"`
+	AllowUsers           []string   `json:"allow_users"`
+	AlertUsers           []string   `json:"alert_users,omitempty"`
+	AlertPanAuth         *bool      `json:"alert_pan_auth,omitempty"`
+	AlertPlaybackFail    *bool      `json:"alert_playback_fail,omitempty"`
+	AlertOrganizeFail    *bool      `json:"alert_organize_fail,omitempty"`
+	NotifyIngestDone     *bool      `json:"notify_ingest_done,omitempty"`
+	AlertDownloadFail    *bool      `json:"alert_download_fail,omitempty"`
+	NotifyQBDownloadDone bool       `json:"notify_qb_download_done,omitempty"`
+	NotifyQBUploadDone   bool       `json:"notify_qb_upload_done,omitempty"`
+	ExtraApps            []ExtraApp `json:"extra_apps,omitempty"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -131,28 +138,35 @@ func (e ExtraApp) AsConfig(parentBaseURL string) Config {
 	if ingestDone == nil {
 		ingestDone = boolPtr(false)
 	}
+	downloadFail := e.AlertDownloadFail
+	if downloadFail == nil {
+		downloadFail = boolPtr(false)
+	}
 	return Config{
-		Enabled:             e.Enabled,
-		CorpID:              strings.TrimSpace(e.CorpID),
-		AgentID:             strings.TrimSpace(e.AgentID),
-		Secret:              e.Secret,
-		Token:               e.Token,
-		EncodingAESKey:      e.EncodingAESKey,
-		CallbackAccessToken: e.CallbackAccessToken,
-		CallbackBaseURL:     baseURL,
-		ShareEnabled:        e.ShareEnabled,
-		ShareRepeatPolicy:   e.ShareRepeatPolicy,
-		ShareCheckMinutes:   e.ShareCheckMinutes,
-		MenuEnabled:         e.MenuEnabled && !e.MenuSyncForbidden(),
-		MenuOrganize:        e.MenuOrganize,
-		MenuFullSync:        e.MenuFullSync,
-		MenuIncrementalSync: e.MenuIncrementalSync,
-		AllowUsers:          e.AllowUsers,
-		AlertUsers:          e.AlertUsers,
-		AlertPanAuth:        panAuth,
-		AlertPlaybackFail:   playbackFail,
-		AlertOrganizeFail:   orgFail,
-		NotifyIngestDone:    ingestDone,
+		AlertDownloadFail:    downloadFail,
+		NotifyQBDownloadDone: e.NotifyQBDownloadDone,
+		NotifyQBUploadDone:   e.NotifyQBUploadDone,
+		Enabled:              e.Enabled,
+		CorpID:               strings.TrimSpace(e.CorpID),
+		AgentID:              strings.TrimSpace(e.AgentID),
+		Secret:               e.Secret,
+		Token:                e.Token,
+		EncodingAESKey:       e.EncodingAESKey,
+		CallbackAccessToken:  e.CallbackAccessToken,
+		CallbackBaseURL:      baseURL,
+		ShareEnabled:         e.ShareEnabled,
+		ShareRepeatPolicy:    e.ShareRepeatPolicy,
+		ShareCheckMinutes:    e.ShareCheckMinutes,
+		MenuEnabled:          e.MenuEnabled && !e.MenuSyncForbidden(),
+		MenuOrganize:         e.MenuOrganize,
+		MenuFullSync:         e.MenuFullSync,
+		MenuIncrementalSync:  e.MenuIncrementalSync,
+		AllowUsers:           e.AllowUsers,
+		AlertUsers:           e.AlertUsers,
+		AlertPanAuth:         panAuth,
+		AlertPlaybackFail:    playbackFail,
+		AlertOrganizeFail:    orgFail,
+		NotifyIngestDone:     ingestDone,
 	}
 }
 
@@ -426,10 +440,10 @@ func (h *Handler) handleEvent(sender, event, key string) {
 		}
 		result, err := h.Jobs.ReconcileLibrary(ctx)
 		if err != nil {
-			_ = h.Send(ctx, sender, "网盘整理启动失败："+err.Error())
+			_ = h.Send(ctx, sender, notice.Text("网盘整理失败", "请检查 115 登录状态和整理目录后重试。"))
 			return
 		}
-		_ = h.Send(ctx, sender, fmt.Sprintf("网盘整理已执行：新建目录 %d，移动 %d，跳过 %d。", result.Created, result.Moved, result.Skipped))
+		_ = h.Send(ctx, sender, notice.Text("网盘整理完成", fmt.Sprintf("新建目录 %d 个 · 移动 %d 项 · 跳过 %d 项", result.Created, result.Moved, result.Skipped)))
 	case "115_full_sync", "115_incremental_sync":
 		full := key == "115_full_sync"
 		if full && !cfg.MenuFullSync || !full && !cfg.MenuIncrementalSync {
@@ -441,13 +455,13 @@ func (h *Handler) handleEvent(sender, event, key string) {
 			return
 		}
 		if err := h.Sync.Queue(full); err != nil {
-			_ = h.Send(ctx, sender, "同步未启动："+err.Error())
+			_ = h.Send(ctx, sender, notice.Text("同步未启动", "请到「入库与追更 → 媒体同步」查看运行状态。"))
 			return
 		}
 		if full {
-			_ = h.Send(ctx, sender, "全量同步已排队。正在运行时再次点击会提示任务进行中。")
+			_ = h.Send(ctx, sender, notice.Text("全量同步已排队", "无需重复提交。"))
 		} else {
-			_ = h.Send(ctx, sender, "增量同步已排队。正在运行时再次点击会提示任务进行中。")
+			_ = h.Send(ctx, sender, notice.Text("增量同步已排队", "无需重复提交。"))
 		}
 	}
 }
@@ -577,7 +591,7 @@ func (h *Handler) handleText(sender, content string) {
 	message, err := pan115.ParseShareMessage(content)
 	if err != nil {
 		h.audit(ctx, "企业微信分享消息解析失败："+err.Error())
-		h.reply(ctx, sender, err.Error())
+		h.reply(ctx, sender, notice.Text("未识别分享链接", "请检查 115 分享链接和提取码，或发送 /帮助 查看指令。"))
 		return
 	}
 	if h.Jobs == nil {
@@ -599,10 +613,10 @@ func (h *Handler) handleText(sender, content string) {
 	job, err := h.Jobs.SubmitShareMessage(ctx, sender, message.URL, message.Code, kind, tmdbID, organize.ShareSubmissionOptions{CheckUpdates: cfg.ShareRepeatPolicy != "skip", CheckInterval: time.Duration(minutes) * time.Minute, Force: force})
 	if err != nil {
 		h.audit(context.Background(), "企业微信分享任务创建失败："+err.Error())
-		h.reply(context.Background(), sender, "任务创建失败："+err.Error())
+		h.reply(context.Background(), sender, notice.Text("分享转存未提交", "请检查分享是否有效、提取码是否正确，以及分享中是否包含视频。"))
 		return
 	}
-	h.reply(ctx, sender, job.SubmissionMessage)
+	h.reply(ctx, sender, h.Jobs.ShareReceipt(ctx, job))
 }
 
 func (h *Handler) reply(ctx context.Context, user, content string) {
@@ -666,17 +680,25 @@ func (h *Handler) sendWithConfig(ctx context.Context, cfg Config, user, content 
 	}
 	defer resp.Body.Close()
 	var result struct {
-		ErrCode int    `json:"errcode"`
-		ErrMsg  string `json:"errmsg"`
+		ErrCode        *int   `json:"errcode"`
+		ErrMsg         string `json:"errmsg"`
+		InvalidUser    string `json:"invaliduser"`
+		UnlicensedUser string `json:"unlicenseduser"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
 		return fmt.Errorf("WeCom send HTTP %d: %w", resp.StatusCode, err)
 	}
-	if result.ErrCode != 0 {
-		if result.ErrCode == 40014 || result.ErrCode == 42001 {
+	if result.ErrCode == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("企业微信未确认接收消息（HTTP %d）", resp.StatusCode)
+	}
+	if *result.ErrCode != 0 {
+		if *result.ErrCode == 40014 || *result.ErrCode == 42001 {
 			h.invalidateTokenKey(cfg.CorpID, cfg.Secret)
 		}
-		return fmt.Errorf("WeCom send: %d %s", result.ErrCode, result.ErrMsg)
+		return fmt.Errorf("WeCom send: %d %s", *result.ErrCode, result.ErrMsg)
+	}
+	if result.InvalidUser != "" || result.UnlicensedUser != "" {
+		return fmt.Errorf("部分接收人无效或未获许可，请检查成员和应用可见范围")
 	}
 	return nil
 }

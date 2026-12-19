@@ -1,20 +1,34 @@
 <script setup lang="ts">
-import { Check, Copy, Link2, Plus, RefreshCw, Rss, Sparkles, Trash2, Webhook } from 'lucide-vue-next'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { Check, Copy, Link2, Plus, RefreshCw, Rss, Search, Sparkles, Trash2, Webhook, X } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { settingsApi, subscriptionsApi } from '../../api/endpoints'
 import type { ShareSubscription } from '../../api/types'
 import StatusBadge from '../../components/StatusBadge.vue'
 import { canWrite, isAdmin, pushToast, reportError } from '../../stores/app'
+import { subscriptionsTabMode } from '../../stores/rssSearchState'
 import { copyToClipboard, formatDateTime, generateHexToken } from '../../utils/format'
 import RssSubscriptionsPanel from './RssSubscriptionsPanel.vue'
 
-const mode = ref<'rss' | 'share'>('rss')
+const mode = subscriptionsTabMode
+const rssPanelRef = ref<{ openExtDrawer: (tab?: 'rss' | 'pansou' | 'cms' | 'webhook') => void } | null>(null)
 
 const items = ref<ShareSubscription[]>([])
+const shareFilterQuery = ref('')
+const showAddShareModal = ref(false)
 const loading = ref(false)
 const submitting = ref(false)
 const checkingAll = ref(false)
 const busyId = ref('')
+
+const filteredShareItems = computed(() => {
+  const q = shareFilterQuery.value.trim().toLowerCase()
+  if (!q) return items.value
+  return items.value.filter(sub =>
+    (sub.name || '').toLowerCase().includes(q) ||
+    (sub.share_url || '').toLowerCase().includes(q) ||
+    (sub.last_message || '').toLowerCase().includes(q),
+  )
+})
 
 const form = reactive({
   name: '',
@@ -41,7 +55,6 @@ const webhook = reactive({
 })
 const webhookSaved = ref(false)
 const webhookSaving = ref(false)
-const showWebhookCard = ref(false)
 
 const webhookURL = computed(() => `${window.location.origin}/api/v1/ingest/webhook`)
 
@@ -103,6 +116,8 @@ async function createSub() {
     form.share_code = ''
     form.tmdb_kind = ''
     form.tmdb_id = ''
+    showAddShareModal.value = false
+    mode.value = 'share'
     await loadAll()
   } catch (err) {
     reportError(err, '添加追更订阅失败')
@@ -211,290 +226,335 @@ async function copyExample() {
   pushToast(ok ? '已复制 Webhook 调用示例' : '复制失败', ok ? 'ok' : 'warn')
 }
 
+function openAddShareModal() {
+  showAddShareModal.value = true
+}
+
+function openWebhookDrawer() {
+  rssPanelRef.value?.openExtDrawer('webhook')
+}
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && showAddShareModal.value) {
+    showAddShareModal.value = false
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
   void loadAll()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
 })
 </script>
 
 <template>
   <div class="sub-stack">
-    <!-- Mode Switcher: RSS Magnet Search & Chase vs Fixed 115 Share Chase -->
-    <div class="sub-mode-bar" role="tablist">
-      <button
-        type="button"
-        role="tab"
-        class="sub-mode-btn"
-        :class="{ active: mode === 'rss' }"
-        @click="mode = 'rss'"
-      >
-        <Rss :size="14" />
-        <span>聚合搜索与追更</span>
-        <span class="chip accent" style="font-size: 11px; padding: 1px 6px">115秒存 + 磁力离线</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        class="sub-mode-btn"
-        :class="{ active: mode === 'share' }"
-        @click="mode = 'share'"
-      >
-        <Link2 :size="14" />
-        <span>115 固定分享追更</span>
-        <span v-if="items.length" class="chip num" style="font-size: 11px; padding: 1px 6px">{{ items.length }}</span>
-      </button>
-    </div>
-
-    <RssSubscriptionsPanel v-if="mode === 'rss'" />
-
-    <template v-else>
-    <!-- Add Subscription Card -->
-    <section class="card">
-      <div class="card-header">
-        <div>
-          <span class="page-kicker">SHARE UPDATE SUBSCRIPTIONS</span>
-          <h2 class="card-title">新增 115 分享追更订阅</h2>
-          <p class="card-desc">适用于连载剧集 / 国漫的长期 115 分享文件夹；系统定时对比文件指纹，仅增量转存新增集数并自动刮削、推企微。</p>
-        </div>
-        <button type="button" class="btn btn-sm" @click="showWebhookCard = !showWebhookCard">
-          <Webhook :size="14" /> {{ showWebhookCard ? '收起外部 Webhook 入口' : '外部源 Webhook 接入' }}
-        </button>
-      </div>
-
-      <form class="sub-form" @submit.prevent="createSub">
-        <div class="form-grid">
-          <label class="field full">
-            <span class="field-label">115 分享链接或完整分享口令</span>
-            <input
-              v-model="form.share_url"
-              class="input"
-              placeholder="例如 https://115.com/s/swxxxx?password=abcd（自动识别访问码）"
-              :disabled="!canWrite"
-            />
-          </label>
-          <label class="field">
-            <span class="field-label">订阅名称（选填，留空自动从分享标题读取）</span>
-            <input v-model="form.name" class="input" placeholder="例如 沧元图 持续更新" :disabled="!canWrite" />
-          </label>
-          <label class="field">
-            <span class="field-label">提取码（链接已含时可留空）</span>
-            <input v-model="form.share_code" class="input mono" placeholder="4 位提取码" :disabled="!canWrite" />
-          </label>
-          <label class="field">
-            <span class="field-label">巡检周期</span>
-            <select v-model.number="form.interval_minutes" class="select" :disabled="!canWrite">
-              <option v-for="p in intervalPresets" :key="p.value" :value="p.value">{{ p.label }}</option>
-            </select>
-          </label>
-          <label class="field">
-            <span class="field-label">指定 TMDB 类型 / ID（可选，防重名误识别）</span>
-            <div class="input-group">
-              <select v-model="form.tmdb_kind" class="select" style="max-width: 110px" :disabled="!canWrite">
-                <option value="">自动</option>
-                <option value="tv">剧集</option>
-                <option value="movie">电影</option>
-              </select>
-              <input v-model="form.tmdb_id" class="input mono" placeholder="TMDB ID" :disabled="!canWrite" />
+    <RssSubscriptionsPanel
+      ref="rssPanelRef"
+      :top-mode="mode"
+      :share-count="items.length"
+      :share-checking-all="checkingAll"
+      @update:top-mode="mode = $event"
+      @open-add-share="openAddShareModal"
+      @check-all-shares="checkAllNow"
+    >
+      <template #share>
+        <section class="card card-compact share-card">
+          <div class="share-toolbar">
+            <div class="share-title-group">
+              <Link2 :size="16" style="color: var(--accent)" />
+              <strong>115 固定分享追更</strong>
+              <span class="chip num">共 {{ filteredShareItems.length }} 项</span>
             </div>
-          </label>
-        </div>
-
-        <div class="toolbar" style="margin-top: 12px">
-          <label class="check-inline">
-            <input v-model="form.check_now" type="checkbox" :disabled="!canWrite" />
-            添加后立即检查并转存当前集数
-          </label>
-          <button type="submit" class="btn btn-primary" :disabled="!canWrite || submitting">
-            <RefreshCw v-if="submitting" :size="14" class="spin" />
-            <Plus v-else :size="14" />
-            {{ submitting ? '添加中…' : '加入追更订阅' }}
-          </button>
-        </div>
-      </form>
-    </section>
-
-    <!-- Pluggable External Webhook Ingest Card (Optional) -->
-    <section v-if="showWebhookCard" class="card">
-      <div class="card-header">
-        <div>
-          <span class="page-kicker">EXTERNAL SOURCE BRIDGE</span>
-          <h3 class="card-title">通用外部源 Webhook 投递入口</h3>
-          <p class="card-desc">用于对接你自建的 TG 频道转发、RSS 抓取脚本或盘搜桥接服务；收到 115 分享链接后自动转存并可选加入追更。</p>
-        </div>
-        <button type="button" class="btn btn-sm" @click="copyExample">
-          <Copy :size="13" /> 复制 curl 示例
-        </button>
-      </div>
-
-      <div class="switch-row" style="margin-bottom: 12px">
-        <div class="switch-copy">
-          <strong>启用外部 Webhook 投递接口</strong>
-          <small class="mono">POST {{ webhookURL }}</small>
-        </div>
-        <button
-          type="button"
-          class="switch"
-          :class="{ on: webhook.enabled }"
-          role="switch"
-          :aria-checked="webhook.enabled"
-          :disabled="!isAdmin"
-          @click="webhook.enabled = !webhook.enabled"
-        />
-      </div>
-
-      <div class="field">
-        <span class="field-label">
-          Webhook 鉴权 Token（请求头 <code class="mono">X-Webhook-Token</code>）
-          <span v-if="webhookSaved" class="chip accent" style="margin-left: 6px">已保存</span>
-        </span>
-        <div class="input-group">
-          <input
-            v-model="webhook.token"
-            class="input mono"
-            :placeholder="webhookSaved ? '留空保持已保存 Token，或点击右侧重新生成' : '至少 16 位随机密钥'"
-            :disabled="!isAdmin"
-          />
-          <button type="button" class="btn btn-sm" :disabled="!isAdmin" @click="generateWebhookToken">
-            <Sparkles :size="13" /> 随机生成
-          </button>
-          <button type="button" class="btn btn-primary btn-sm" :disabled="!isAdmin || webhookSaving" @click="saveWebhook">
-            <Check :size="13" /> {{ webhookSaving ? '保存中…' : '保存' }}
-          </button>
-        </div>
-      </div>
-    </section>
-
-    <!-- Active Subscriptions Table -->
-    <section class="card card-compact">
-      <div class="toolbar" style="margin-bottom: 12px">
-        <div style="display: flex; align-items: center; gap: 8px">
-          <Rss :size="16" style="color: var(--accent)" />
-          <strong>追更订阅列表</strong>
-          <span class="chip num">共 {{ items.length }} 项</span>
-        </div>
-        <div class="page-actions">
-          <button type="button" class="btn btn-primary btn-sm" :disabled="!canWrite || checkingAll || !items.length" @click="checkAllNow">
-            <RefreshCw :size="13" :class="{ spin: checkingAll }" />
-            {{ checkingAll ? '巡检全部中…' : '立即巡检全部启用订阅' }}
-          </button>
-          <button type="button" class="btn btn-sm btn-icon" title="刷新列表" :disabled="loading" @click="loadAll">
-            <RefreshCw :size="14" :class="{ spin: loading }" />
-          </button>
-        </div>
-      </div>
-
-      <div v-if="items.length" class="sub-list">
-        <article v-for="sub in items" :key="sub.id" class="sub-row" :class="{ paused: !sub.enabled }">
-          <div class="sub-main">
-            <div class="sub-title-line">
-              <strong>{{ sub.name || '未命名分享订阅' }}</strong>
-              <StatusBadge :status="subBadge(sub.last_status).status" :label="subBadge(sub.last_status).label" />
-              <span v-if="sub.tmdb_id" class="chip mono">{{ sub.tmdb_kind || 'auto' }}:{{ sub.tmdb_id }}</span>
-              <span v-if="sub.last_new_count > 0" class="chip accent">上次新增 {{ sub.last_new_count }} 集</span>
-            </div>
-            <div class="sub-url mono">{{ sub.share_url }}</div>
-            <div class="sub-meta">
-              <span>上次检查：{{ sub.last_checked_at ? formatDateTime(sub.last_checked_at) : '尚未检查' }}</span>
-              <span v-if="sub.last_message">· {{ sub.last_message }}</span>
+            <div class="share-toolbar-right">
+              <div class="share-search">
+                <Search :size="13" class="share-search-icon" />
+                <input v-model="shareFilterQuery" class="input share-search-input" placeholder="筛选名称或链接…" />
+              </div>
+              <button type="button" class="btn btn-sm" @click="openWebhookDrawer">
+                <Webhook :size="13" /> Webhook
+              </button>
+              <button type="button" class="btn btn-sm" :disabled="!canWrite || checkingAll || !items.length" @click="checkAllNow">
+                <RefreshCw :size="13" :class="{ spin: checkingAll }" />
+                {{ checkingAll ? '巡检中…' : '巡检全部' }}
+              </button>
+              <button type="button" class="btn btn-primary btn-sm" :disabled="!canWrite" @click="openAddShareModal">
+                <Plus :size="13" /> 添加分享
+              </button>
+              <button type="button" class="btn btn-sm btn-icon" title="刷新列表" :disabled="loading" @click="loadAll">
+                <RefreshCw :size="14" :class="{ spin: loading }" />
+              </button>
             </div>
           </div>
 
-          <div class="sub-controls">
-            <select
-              class="select"
-              style="width: 112px; height: 32px; font-size: 12px"
-              :value="sub.interval_minutes"
-              :disabled="!canWrite || busyId === sub.id"
-              @change="updateInterval(sub, Number(($event.target as HTMLSelectElement).value))"
-            >
-              <option v-for="p in intervalPresets" :key="p.value" :value="p.value">{{ p.label }}</option>
-            </select>
+          <div v-if="filteredShareItems.length" class="sub-list">
+            <article v-for="sub in filteredShareItems" :key="sub.id" class="sub-row" :class="{ paused: !sub.enabled }">
+              <div class="sub-main">
+                <div class="sub-title-line">
+                  <strong>{{ sub.name || '未命名分享订阅' }}</strong>
+                  <StatusBadge :status="subBadge(sub.last_status).status" :label="subBadge(sub.last_status).label" />
+                  <span v-if="sub.tmdb_id" class="chip mono">{{ sub.tmdb_kind || 'auto' }}:{{ sub.tmdb_id }}</span>
+                  <span v-if="sub.last_new_count > 0" class="chip accent">上次新增 {{ sub.last_new_count }} 集</span>
+                </div>
+                <div class="sub-url mono">{{ sub.share_url }}</div>
+                <div class="sub-meta">
+                  <span>上次检查：{{ sub.last_checked_at ? formatDateTime(sub.last_checked_at) : '尚未检查' }}</span>
+                  <span v-if="sub.last_message">· {{ sub.last_message }}</span>
+                </div>
+              </div>
 
+              <div class="sub-controls">
+                <select
+                  class="select"
+                  style="width: 112px; height: 32px; font-size: 12px"
+                  :value="sub.interval_minutes"
+                  :disabled="!canWrite || busyId === sub.id"
+                  @change="updateInterval(sub, Number(($event.target as HTMLSelectElement).value))"
+                >
+                  <option v-for="p in intervalPresets" :key="p.value" :value="p.value">{{ p.label }}</option>
+                </select>
+
+                <button
+                  type="button"
+                  class="switch"
+                  :class="{ on: sub.enabled }"
+                  role="switch"
+                  :aria-checked="sub.enabled"
+                  :title="sub.enabled ? '暂停追更' : '启用追更'"
+                  :disabled="!canWrite || busyId === sub.id"
+                  @click="toggleEnabled(sub)"
+                />
+
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="!canWrite || busyId === sub.id"
+                  @click="checkOne(sub)"
+                >
+                  <RefreshCw :size="13" :class="{ spin: busyId === sub.id }" /> 立即检查
+                </button>
+
+                <button
+                  type="button"
+                  class="btn btn-danger btn-sm btn-icon"
+                  title="删除订阅"
+                  :disabled="!canWrite || busyId === sub.id"
+                  @click="removeSub(sub)"
+                >
+                  <Trash2 :size="13" />
+                </button>
+              </div>
+            </article>
+          </div>
+
+          <div v-else-if="!loading" class="empty-state" style="padding: 36px 16px">
+            <Rss :size="24" />
+            <template v-if="shareFilterQuery.trim()">
+              <strong>未找到匹配「{{ shareFilterQuery.trim() }}」的分享订阅</strong>
+              <button type="button" class="btn btn-sm" style="margin-top: 8px" @click="shareFilterQuery = ''">
+                <X :size="13" /> 清空筛选
+              </button>
+            </template>
+            <template v-else>
+              <strong>暂无 115 分享追更订阅</strong>
+              <span>适用于连载剧集 / 国漫的长期 115 分享文件夹；系统定时对比文件指纹并仅增量转存新增集数。</span>
+              <button type="button" class="btn btn-primary btn-sm" style="margin-top: 8px" :disabled="!canWrite" @click="openAddShareModal">
+                <Plus :size="13" /> 添加 115 分享
+              </button>
+            </template>
+          </div>
+        </section>
+      </template>
+
+      <template #webhook>
+        <div class="webhook-drawer-panel">
+          <div class="card-header" style="margin-bottom: 10px">
+            <div>
+              <strong style="font-size: 14px">通用外部源 Webhook 投递入口</strong>
+              <p class="card-desc">用于对接自建 TG 频道转发、RSS 脚本或盘搜桥接服务；收到 115 分享链接后自动转存并可选加入追更。</p>
+            </div>
+            <button type="button" class="btn btn-sm" @click="copyExample">
+              <Copy :size="13" /> 复制示例
+            </button>
+          </div>
+
+          <div class="switch-row" style="margin-bottom: 12px">
+            <div class="switch-copy">
+              <strong>启用外部 Webhook 投递接口</strong>
+              <small class="mono">POST {{ webhookURL }}</small>
+            </div>
             <button
               type="button"
               class="switch"
-              :class="{ on: sub.enabled }"
+              :class="{ on: webhook.enabled }"
               role="switch"
-              :aria-checked="sub.enabled"
-              :title="sub.enabled ? '暂停追更' : '启用追更'"
-              :disabled="!canWrite || busyId === sub.id"
-              @click="toggleEnabled(sub)"
+              :aria-checked="webhook.enabled"
+              :disabled="!isAdmin"
+              @click="webhook.enabled = !webhook.enabled"
             />
+          </div>
 
-            <button
-              type="button"
-              class="btn btn-sm"
-              :disabled="!canWrite || busyId === sub.id"
-              @click="checkOne(sub)"
-            >
-              <RefreshCw :size="13" :class="{ spin: busyId === sub.id }" /> 立即检查
-            </button>
+          <div class="field">
+            <span class="field-label">
+              Webhook 鉴权 Token（请求头 <code class="mono">X-Webhook-Token</code>）
+              <span v-if="webhookSaved" class="chip accent" style="margin-left: 6px">已保存</span>
+            </span>
+            <div class="input-group">
+              <input
+                v-model="webhook.token"
+                class="input mono"
+                :placeholder="webhookSaved ? '留空保持已保存 Token，或点击右侧重新生成' : '至少 16 位随机密钥'"
+                :disabled="!isAdmin"
+              />
+              <button type="button" class="btn btn-sm" :disabled="!isAdmin" @click="generateWebhookToken">
+                <Sparkles :size="13" /> 随机生成
+              </button>
+              <button type="button" class="btn btn-primary btn-sm" :disabled="!isAdmin || webhookSaving" @click="saveWebhook">
+                <Check :size="13" /> {{ webhookSaving ? '保存中…' : '保存' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </template>
+    </RssSubscriptionsPanel>
 
-            <button
-              type="button"
-              class="btn btn-danger btn-sm btn-icon"
-              title="删除订阅"
-              :disabled="!canWrite || busyId === sub.id"
-              @click="removeSub(sub)"
-            >
-              <Trash2 :size="13" />
+    <!-- Add 115 Share Subscription Modal -->
+    <Teleport to="body">
+      <div v-if="showAddShareModal" class="modal-backdrop" @click.self="showAddShareModal = false">
+        <div class="modal-panel share-add-modal" role="dialog" aria-modal="true" aria-label="新增 115 分享追更订阅">
+          <div class="modal-header">
+            <div>
+              <h2 class="card-title">新增 115 分享追更订阅</h2>
+              <p class="card-desc">监控长期更新的 115 分享文件夹，仅增量转存新增集数并自动刮削、推企微。</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-icon" aria-label="关闭" @click="showAddShareModal = false">
+              <X :size="16" />
             </button>
           </div>
-        </article>
+          <form class="modal-body" @submit.prevent="createSub">
+            <div class="form-grid">
+              <label class="field full">
+                <span class="field-label">115 分享链接或完整分享口令</span>
+                <input
+                  v-model="form.share_url"
+                  class="input"
+                  placeholder="例如 https://115.com/s/swxxxx?password=abcd（自动识别访问码）"
+                  :disabled="!canWrite"
+                />
+              </label>
+              <label class="field">
+                <span class="field-label">订阅名称（选填）</span>
+                <input v-model="form.name" class="input" placeholder="留空自动从分享标题读取" :disabled="!canWrite" />
+              </label>
+              <label class="field">
+                <span class="field-label">提取码（链接已含时可留空）</span>
+                <input v-model="form.share_code" class="input mono" placeholder="4 位提取码" :disabled="!canWrite" />
+              </label>
+              <label class="field">
+                <span class="field-label">巡检周期</span>
+                <select v-model.number="form.interval_minutes" class="select" :disabled="!canWrite">
+                  <option v-for="p in intervalPresets" :key="p.value" :value="p.value">{{ p.label }}</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">指定 TMDB 类型 / ID（可选）</span>
+                <div class="input-group">
+                  <select v-model="form.tmdb_kind" class="select" style="max-width: 110px" :disabled="!canWrite">
+                    <option value="">自动</option>
+                    <option value="tv">剧集</option>
+                    <option value="movie">电影</option>
+                  </select>
+                  <input v-model="form.tmdb_id" class="input mono" placeholder="TMDB ID" :disabled="!canWrite" />
+                </div>
+              </label>
+            </div>
+            <label class="check-inline" style="margin-top: 12px">
+              <input v-model="form.check_now" type="checkbox" :disabled="!canWrite" />
+              添加后立即检查并转存当前集数
+            </label>
+            <div class="modal-footer" style="padding: 14px 0 0; margin-top: 12px; border-top: 1px solid var(--border-subtle)">
+              <button type="button" class="btn btn-sm" @click="showAddShareModal = false">取消</button>
+              <button type="submit" class="btn btn-primary btn-sm" :disabled="!canWrite || submitting">
+                <RefreshCw v-if="submitting" :size="14" class="spin" />
+                <Plus v-else :size="14" />
+                {{ submitting ? '添加中…' : '加入追更订阅' }}
+              </button>
+            </div>
+          </form>
+        </div>
       </div>
-
-      <div v-else-if="!loading" class="empty-state">
-        <Rss :size="24" />
-        <strong>暂无 115 分享追更订阅</strong>
-        <span>在上方粘贴连载剧集或动漫的 115 分享链接，系统将在后台定时核对新集并自动增量转存。</span>
-      </div>
-    </section>
-    </template>
+    </Teleport>
   </div>
 </template>
 
 <style scoped>
-.sub-mode-bar {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  align-self: flex-start;
-  flex-wrap: wrap;
-}
-
-.sub-mode-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 8px 14px;
-  border-radius: var(--radius-sm);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: all 0.14s ease;
-}
-
-.sub-mode-btn:hover {
-  color: var(--text-primary);
-}
-
-.sub-mode-btn.active {
-  background: var(--bg-surface);
-  border-color: var(--border-subtle);
-  color: var(--text-primary);
-  font-weight: 600;
-  box-shadow: var(--shadow-sm, 0 2px 6px rgba(0, 0, 0, 0.06));
-}
 .sub-stack {
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+.share-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.share-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.share-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.share-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.share-search {
+  position: relative;
+  width: 180px;
+}
+
+.share-search-icon {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.share-search-input {
+  min-height: 31px;
+  height: 31px;
+  padding-left: 30px;
+  font-size: 12px;
+}
+
+.webhook-drawer-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.share-add-modal {
+  width: min(620px, calc(100vw - 24px));
 }
 
 .check-inline {

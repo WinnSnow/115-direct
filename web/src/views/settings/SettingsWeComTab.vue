@@ -42,6 +42,9 @@ const form = reactive<WeComSettings>({
   alert_playback_fail: true,
   alert_organize_fail: true,
   notify_ingest_done: true,
+  alert_download_fail: true,
+  notify_qb_download_done: false,
+  notify_qb_upload_done: false,
 })
 
 const allowUsersText = ref('')
@@ -89,6 +92,9 @@ interface ExtraAppDraft {
   alert_playback_fail: boolean
   alert_organize_fail: boolean
   notify_ingest_done: boolean
+  alert_download_fail: boolean
+  notify_qb_download_done: boolean
+  notify_qb_upload_done: boolean
   savedSecrets: {
     secret: boolean
     token: boolean
@@ -158,6 +164,9 @@ function addExtraApp(mode: 'cms_forward' | 'push_only' = 'cms_forward') {
     alert_playback_fail: false,
     alert_organize_fail: false,
     notify_ingest_done: false,
+    alert_download_fail: false,
+    notify_qb_download_done: false,
+    notify_qb_upload_done: false,
     savedSecrets: {
       secret: false,
       token: false,
@@ -299,6 +308,9 @@ async function load() {
     form.alert_playback_fail = res.alert_playback_fail ?? true
     form.alert_organize_fail = res.alert_organize_fail ?? true
     form.notify_ingest_done = res.notify_ingest_done ?? true
+    form.alert_download_fail = res.alert_download_fail ?? form.alert_organize_fail
+    form.notify_qb_download_done = res.notify_qb_download_done ?? false
+    form.notify_qb_upload_done = res.notify_qb_upload_done ?? false
 
     savedSecrets.secret = Boolean(res.secret)
     savedSecrets.token = Boolean(res.token)
@@ -341,6 +353,9 @@ async function load() {
         alert_playback_fail: Boolean(raw.alert_playback_fail),
         alert_organize_fail: Boolean(raw.alert_organize_fail),
         notify_ingest_done: Boolean(raw.notify_ingest_done),
+        alert_download_fail: Boolean(raw.alert_download_fail),
+        notify_qb_download_done: Boolean(raw.notify_qb_download_done),
+        notify_qb_upload_done: Boolean(raw.notify_qb_upload_done),
         savedSecrets: {
           secret: Boolean(raw.secret),
           token: Boolean(raw.token),
@@ -409,6 +424,9 @@ async function save() {
         alert_playback_fail: app.alert_playback_fail,
         alert_organize_fail: app.alert_organize_fail,
         notify_ingest_done: app.notify_ingest_done,
+        alert_download_fail: app.alert_download_fail,
+        notify_qb_download_done: app.notify_qb_download_done,
+        notify_qb_upload_done: app.notify_qb_upload_done,
       }
     })
     await settingsApi.put('wecom', {
@@ -433,6 +451,9 @@ async function save() {
       alert_playback_fail: form.alert_playback_fail,
       alert_organize_fail: form.alert_organize_fail,
       notify_ingest_done: form.notify_ingest_done,
+      alert_download_fail: form.alert_download_fail,
+      notify_qb_download_done: form.notify_qb_download_done,
+      notify_qb_upload_done: form.notify_qb_upload_done,
       extra_apps: extraPayload,
     })
     pushToast('企业微信配置已保存', 'ok')
@@ -760,7 +781,7 @@ onMounted(() => {
       <div class="card-header">
         <div>
           <h3 class="card-title">主动告警推送与企微互动指令</h3>
-          <p class="card-desc">异常事件自动防刷屏冷却推送到企业微信；手机端可直接发指令查状态或回复编号确认 TMDB 歧义匹配。</p>
+          <p class="card-desc">默认提醒追更提交、转交和入库结果。需要查看 qB 下载与回传进度时，可单独开启完成通知。</p>
         </div>
         <button type="button" class="btn btn-sm" :disabled="!isAdmin || testingAlert" @click="sendTestAlert">
           <BellRing :size="14" /> {{ testingAlert ? '发送中…' : '发送测试告警' }}
@@ -784,7 +805,7 @@ onMounted(() => {
       <div class="alert-checks">
         <label class="check-tile">
           <input v-model="form.alert_pan_auth" type="checkbox" :disabled="!isAdmin" />
-          <span>115 账号凭证失效 / 掉线告警（30 分钟防刷屏冷却）</span>
+          <span>115 登录异常与限流保护（同类告警间隔 30 分钟）</span>
         </label>
         <label class="check-tile">
           <input v-model="form.alert_playback_fail" type="checkbox" :disabled="!isAdmin" />
@@ -792,11 +813,23 @@ onMounted(() => {
         </label>
         <label class="check-tile">
           <input v-model="form.alert_organize_fail" type="checkbox" :disabled="!isAdmin" />
-          <span>媒体整理失败 &amp; TMDB 歧义待确认推送（带 1~5 候选编号）</span>
+          <span>媒体整理失败与 TMDB 匹配待确认</span>
         </label>
         <label class="check-tile">
           <input v-model="form.notify_ingest_done" type="checkbox" :disabled="!isAdmin" />
-          <span>追更新集发现与网页端新片入库完成通知</span>
+          <span>追更提交、转交 qB 和媒体入库完成</span>
+        </label>
+        <label class="check-tile">
+          <input v-model="form.alert_download_fail" type="checkbox" :disabled="!isAdmin" />
+          <span>115 离线、qB 下载及上传失败</span>
+        </label>
+        <label class="check-tile">
+          <input v-model="form.notify_qb_download_done" type="checkbox" :disabled="!isAdmin" />
+          <span>qB 下载完成（默认关闭）</span>
+        </label>
+        <label class="check-tile">
+          <input v-model="form.notify_qb_upload_done" type="checkbox" :disabled="!isAdmin" />
+          <span>qB 已回传 115（默认关闭）</span>
         </label>
       </div>
 
@@ -805,7 +838,7 @@ onMounted(() => {
         <span><code class="mono">magnet:/ed2k://</code> 直接提交 115 离线下载</span>
         <span><code class="mono">/状态</code> 查 115 凭证、媒体库与 302 概览</span>
         <span><code class="mono">/追更</code> 查分享追更订阅状态</span>
-        <span><code class="mono">1</code>~<code class="mono">5</code> 或 <code class="mono">确认 1</code> 直接确认最新待匹配影片的 TMDB 候选</span>
+        <span><code class="mono">1</code>~<code class="mono">5</code> 或 <code class="mono">确认 1</code> 确认候选，有多项待匹配时按消息中的任务编号回复</span>
         <span><code class="mono">/帮助</code> 查看全部指令</span>
       </div>
     </section>
@@ -1041,7 +1074,19 @@ onMounted(() => {
             <div class="alert-checks" style="margin-bottom: 12px">
               <label class="check-tile">
                 <input v-model="app.notify_ingest_done" type="checkbox" :disabled="!isAdmin" />
-                <span>追更新集与新片入库完成通知</span>
+                <span>追更提交、转交 qB 和媒体入库完成</span>
+              </label>
+              <label class="check-tile">
+                <input v-model="app.alert_download_fail" type="checkbox" :disabled="!isAdmin" />
+                <span>115 离线、qB 下载及上传失败</span>
+              </label>
+              <label class="check-tile">
+                <input v-model="app.notify_qb_download_done" type="checkbox" :disabled="!isAdmin" />
+                <span>qB 下载完成（默认关闭）</span>
+              </label>
+              <label class="check-tile">
+                <input v-model="app.notify_qb_upload_done" type="checkbox" :disabled="!isAdmin" />
+                <span>qB 已回传 115（默认关闭）</span>
               </label>
               <label class="check-tile">
                 <input v-model="app.alert_organize_fail" type="checkbox" :disabled="!isAdmin" />
@@ -1049,7 +1094,7 @@ onMounted(() => {
               </label>
               <label class="check-tile">
                 <input v-model="app.alert_pan_auth" type="checkbox" :disabled="!isAdmin" />
-                <span>115 凭证失效告警</span>
+                <span>115 登录异常与限流保护</span>
               </label>
               <label class="check-tile">
                 <input v-model="app.alert_playback_fail" type="checkbox" :disabled="!isAdmin" />

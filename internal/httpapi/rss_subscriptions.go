@@ -13,13 +13,16 @@ import (
 
 func (s *Server) listRSSSources(w http.ResponseWriter, r *http.Request) {
 	var ext rsssub.ExternalSourcesConfig
+	var sources []rsssub.SourceMeta
 	if s.RSS != nil {
 		ext = s.RSS.ExternalConfig(r.Context())
+		sources = s.RSS.AllSources(r.Context())
 	} else {
 		ext = rsssub.DefaultExternalSourcesConfig()
+		sources = rsssub.BuiltinSources()
 	}
 	writeJSON(w, 200, map[string]any{
-		"sources":  rsssub.BuiltinSources(),
+		"sources":  sources,
 		"external": ext.Masked(),
 	})
 }
@@ -63,6 +66,26 @@ func (s *Server) checkPanSou(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.RSS.CheckPanSou(r.Context(), input.URL, input.Token))
 }
 
+func (s *Server) checkCustomRSSFeed(w http.ResponseWriter, r *http.Request) {
+	if s.RSS == nil {
+		writeError(w, 503, "rss_unavailable", "RSS 追更服务未就绪")
+		return
+	}
+	var input struct {
+		ID            string `json:"id"`
+		URL           string `json:"url"`
+		StripTrackers *bool  `json:"strip_trackers"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	strip := true
+	if input.StripTrackers != nil {
+		strip = *input.StripTrackers
+	}
+	writeJSON(w, 200, s.RSS.CheckCustomFeed(r.Context(), input.ID, input.URL, strip))
+}
+
 func (s *Server) checkCMSPush(w http.ResponseWriter, r *http.Request) {
 	if s.RSS == nil {
 		writeError(w, 503, "rss_unavailable", "RSS 追更服务未就绪")
@@ -88,6 +111,19 @@ func (s *Server) checkCMSPush(w http.ResponseWriter, r *http.Request) {
 		CMSWeComAESKey: input.WeComAESKey,
 	}
 	writeJSON(w, 200, s.RSS.CheckCMS(r.Context(), probe))
+}
+
+func (s *Server) checkCMSJellyfin(w http.ResponseWriter, r *http.Request) {
+	if s.RSS == nil {
+		writeError(w, 503, "rss_unavailable", "RSS 追更服务未就绪")
+		return
+	}
+	var input struct {
+		URL    string `json:"url"`
+		APIKey string `json:"api_key"`
+	}
+	_ = decodeJSON(w, r, &input)
+	writeJSON(w, 200, s.RSS.CheckCMSJellyfin(r.Context(), input.URL, input.APIKey))
 }
 
 func (s *Server) pushToCMS(w http.ResponseWriter, r *http.Request) {
@@ -155,6 +191,7 @@ func (s *Server) submitRSSOffline(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "rss_offline_failed", err.Error())
 		return
 	}
+	s.invalidateOfflineCache()
 	s.audit(r, "offline", "RSS 聚合搜索提交 115 离线任务："+strconv.Itoa(len(items))+" 条")
 	writeJSON(w, 200, map[string]any{"ok": true, "submitted": len(items), "items": items})
 }
@@ -234,6 +271,7 @@ func (s *Server) updateRSSSubscription(w http.ResponseWriter, r *http.Request) {
 		TargetCID       *string  `json:"target_cid"`
 		DeliveryTarget  *string  `json:"delivery_target"`
 		IntervalMinutes *int     `json:"interval_minutes"`
+		SmartSchedule   *bool    `json:"smart_schedule"`
 		Enabled         *bool    `json:"enabled"`
 		Completed       *bool    `json:"completed"`
 	}
@@ -320,8 +358,8 @@ func (s *Server) updateRSSSubscription(w http.ResponseWriter, r *http.Request) {
 		if dt == "" {
 			dt = "115"
 		}
-		if dt != "115" && dt != "cms" {
-			writeError(w, 400, "invalid_delivery_target", "入库目标仅支持 115 或 cms")
+		if dt != "115" && dt != "both" && dt != "cms" {
+			writeError(w, 400, "invalid_delivery_target", "入库目标仅支持 115、both 或 cms")
 			return
 		}
 		sub.DeliveryTarget = dt
@@ -333,6 +371,9 @@ func (s *Server) updateRSSSubscription(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sub.IntervalMinutes = m
+	}
+	if input.SmartSchedule != nil {
+		sub.SmartSchedule = *input.SmartSchedule
 	}
 	if input.Enabled != nil {
 		sub.Enabled = *input.Enabled

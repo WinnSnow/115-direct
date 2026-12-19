@@ -21,6 +21,8 @@ import (
 
 const openUploadInitURL = "https://proapi.115.com/open/upload/init"
 
+const OpenSingleUploadLimit = 64 << 20
+
 // OpenCredentials are kept separate from the web Cookie.  A refresh token is
 // intentionally accepted here but never logged or returned by an API handler.
 type OpenCredentials struct {
@@ -242,8 +244,8 @@ func (u *OpenUploader) UploadWithDigest(ctx context.Context, localPath, parentID
 		if body.Data.CallbackVar != "" {
 			opts = append(opts, oss.CallbackVar(body.Data.CallbackVar))
 		}
-		if info.Size() <= 64<<20 {
-			if err := bucket.PutObject(body.Data.Object, f, opts...); err != nil {
+		if info.Size() <= OpenSingleUploadLimit {
+			if err := bucket.PutObject(body.Data.Object, f, append(opts, progressOption(ctx, 0, info.Size(), false))...); err != nil {
 				return nil, err
 			}
 		} else {
@@ -275,7 +277,7 @@ func (u *OpenUploader) UploadWithDigest(ctx context.Context, localPath, parentID
 					err  error
 				)
 				for attempt := 0; attempt < 3; attempt++ {
-					part, err = bucket.UploadPart(imur, io.NewSectionReader(f, offset, n), n, partNum, oss.WithContext(ctx), oss.SetHeader("x-oss-security-token", tokenBody.Data.SecurityToken))
+					part, err = bucket.UploadPart(imur, io.NewSectionReader(f, offset, n), n, partNum, oss.WithContext(ctx), oss.SetHeader("x-oss-security-token", tokenBody.Data.SecurityToken), progressOption(ctx, offset, info.Size(), true))
 					if err == nil || ctx.Err() != nil {
 						break
 					}

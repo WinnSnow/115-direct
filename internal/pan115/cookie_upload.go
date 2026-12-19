@@ -23,8 +23,8 @@ import (
 )
 
 const (
-	cookieUploadVersion    = "36.0.1"
-	uploadVersionCacheTTL  = 6 * time.Hour
+	cookieUploadVersion   = "36.0.1"
+	uploadVersionCacheTTL = 6 * time.Hour
 )
 
 var (
@@ -248,7 +248,7 @@ func uploadCookieMultipart(ctx context.Context, c *driver.Pan115Client, client *
 			err  error
 		)
 		for attempt := 0; attempt < 3; attempt++ {
-			part, err = bucket.UploadPart(init, io.NewSectionReader(f, offset, n), n, partNum, oss.WithContext(ctx))
+			part, err = bucket.UploadPart(init, io.NewSectionReader(f, offset, n), n, partNum, oss.WithContext(ctx), progressOption(ctx, offset, size, true))
 			if err == nil || ctx.Err() != nil {
 				break
 			}

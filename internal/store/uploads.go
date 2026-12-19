@@ -84,6 +84,28 @@ func (s *Store) ListUploadTasks(ctx context.Context, limit int) ([]UploadTask, e
 	return out, rows.Err()
 }
 
+// UploadProgressTasks reads just the fields needed for a page of qB transfers.
+// A single query also covers torrents containing many video files.
+func (s *Store) UploadProgressTasks(ctx context.Context, ids []string) ([]UploadTask, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,size,channel,status,remote_id,rapid,finished_at FROM upload_tasks WHERE id IN (SELECT value FROM json_each(?))`, marshalStringSlice(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UploadTask
+	for rows.Next() {
+		var t UploadTask
+		if err := rows.Scan(&t.ID, &t.Size, &t.Channel, &t.Status, &t.RemoteID, &t.Rapid, &t.FinishedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) QueuedUploadTasks(ctx context.Context) ([]UploadTask, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id,local_path,target_cid,filename,size,sha1,pre_sha1,channel,status,remote_id,pick_code,rapid,attempts,error,created_at,updated_at,finished_at FROM upload_tasks WHERE status IN ('queued','uploading','retry') ORDER BY created_at`)
 	if err != nil {

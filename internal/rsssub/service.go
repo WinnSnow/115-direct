@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -23,25 +24,67 @@ import (
 
 type AlertFunc func(ctx context.Context, kind, dedupKey, title, body string)
 
+type cachedFeedXML struct {
+	Body      []byte
+	FetchedAt time.Time
+}
+
+type cachedTorrentRef struct {
+	URL           string
+	StripTrackers bool
+	SeenAt        time.Time
+}
+
+type CustomFeedHealth struct {
+	OK              bool     `json:"ok"`
+	ID              string   `json:"id,omitempty"`
+	Name            string   `json:"name,omitempty"`
+	URL             string   `json:"url,omitempty"`
+	Count           int      `json:"count"`
+	DirectHashCount int      `json:"direct_hash_count"`
+	DeferredCount   int      `json:"deferred_count"`
+	ElapsedMs       int64    `json:"elapsed_ms"`
+	SampleTitles    []string `json:"sample_titles,omitempty"`
+	Error           string   `json:"error,omitempty"`
+}
+
+type QBSubmitter interface {
+	IsEnabled(ctx context.Context) bool
+	FallbackPolicy(ctx context.Context) (enabled bool, afterMinutes int)
+	SubmitMagnet(ctx context.Context, title, magnet, infoHash, source, subID, targetCID string) (*store.QBTask, error)
+	SubmitTorrentBytes(ctx context.Context, title, filename string, data []byte, infoHash string, sizeBytes int64, source, subID, targetCID string) (*store.QBTask, error)
+}
+
 type Service struct {
 	Store   *store.Store
 	Pan     pan115.Provider
 	Jobs    *organize.Service
 	TMDB    TMDBClient
-	HTTP       *http.Client
-	Alert      AlertFunc
-	Watched    func(ctx context.Context, kind string, tmdbID int64) store.WatchedState
-	tgCache    *telegraphCache
-	shareCache *shareCheckCache
+	HTTP            *http.Client
+	CMSJellyfinHTTP *http.Client
+	shareProbe      func(ctx context.Context, rawURL, code string) (ShareCheckStatus, bool)
+	Alert           AlertFunc
+	Watched         func(ctx context.Context, kind string, tmdbID int64) store.WatchedState
+	QB              QBSubmitter
+	tgCache         *telegraphCache
+	shareCache      *shareCheckCache
 
-	syncMu          sync.Mutex
-	offlineSnapMu   sync.RWMutex
-	offlineSnapAt   time.Time
-	offlineByHash   map[string]pan115.OfflineTask
-	offlineByURL    map[string]pan115.OfflineTask
-	detailMetaMu    sync.RWMutex
-	detailMetaCache map[string]discoverMetaCacheEntry
-	doubanTMDBCache map[string]doubanTMDBMapEntry
+	syncMu              sync.Mutex
+	cmsSyncMu           sync.Mutex
+	offlineSnapMu       sync.RWMutex
+	offlineSnapAt       time.Time
+	offlineByHash       map[string]pan115.OfflineTask
+	offlineByURL        map[string]pan115.OfflineTask
+	detailMetaMu        sync.RWMutex
+	detailMetaCache     map[string]discoverMetaCacheEntry
+	doubanTMDBCache     map[string]doubanTMDBMapEntry
+	torrentCacheMu      sync.RWMutex
+	torrentURLCache     map[string]cachedTorrentRef
+	resolvedTorrentURLs map[string]string
+	resolvedHashes      map[string]string
+	resolvedLoaded      bool
+	feedCacheMu         sync.RWMutex
+	customFeedCache     map[string]cachedFeedXML
 }
 
 func NewService(st *store.Store, pan pan115.Provider, jobs *organize.Service, httpClient *http.Client) *Service {
@@ -68,6 +111,9 @@ func (s *Service) ExternalConfig(ctx context.Context) ExternalSourcesConfig {
 	}
 	if cfg.TGChannels == nil {
 		cfg.TGChannels = []string{}
+	}
+	if cfg.CustomFeeds == nil {
+		cfg.CustomFeeds = []CustomRSSFeed{}
 	}
 	if cfg.AdBlockWords == nil {
 		cfg.AdBlockWords = []string{}
@@ -113,6 +159,16 @@ func (s *Service) SaveExternalConfig(ctx context.Context, cfg ExternalSourcesCon
 			return cfg, fmt.Errorf("CMS 企微转发地址无效，须为 http:// 或 https:// 开头")
 		}
 	}
+	cfg.CMSJellyfinURL = strings.TrimRight(strings.TrimSpace(cfg.CMSJellyfinURL), "/")
+	cfg.CMSJellyfinAPIKey = strings.TrimSpace(cfg.CMSJellyfinAPIKey)
+	if cfg.CMSJellyfinAPIKey == "********" {
+		cfg.CMSJellyfinAPIKey = prev.CMSJellyfinAPIKey
+	}
+	if cfg.CMSJellyfinURL != "" {
+		if _, err := validateCustomRSSURL(cfg.CMSJellyfinURL); err != nil {
+			return cfg, fmt.Errorf("CMS Jellyfin 地址无效，须为 http:// 或 https:// 开头")
+		}
+	}
 	cleanedCh := make([]string, 0, len(cfg.TGChannels))
 	seen := map[string]bool{}
 	for _, raw := range cfg.TGChannels {
@@ -125,6 +181,61 @@ func (s *Service) SaveExternalConfig(ctx context.Context, cfg ExternalSourcesCon
 	}
 	cfg.TGChannels = cleanedCh
 	cfg.AdBlockWords = cleanSlice(cfg.AdBlockWords)
+
+	prevFeedsByID := map[string]CustomRSSFeed{}
+	for _, pf := range prev.CustomFeeds {
+		if pf.ID != "" {
+			prevFeedsByID[strings.ToLower(pf.ID)] = pf
+		}
+	}
+	cleanedFeeds := make([]CustomRSSFeed, 0, len(cfg.CustomFeeds))
+	seenFeedID := map[string]bool{}
+	for idx, rawFeed := range cfg.CustomFeeds {
+		id := strings.ToLower(strings.TrimSpace(rawFeed.ID))
+		id = strings.TrimPrefix(id, "rss:")
+		name := strings.TrimSpace(rawFeed.Name)
+		rawURL := strings.TrimSpace(rawFeed.URL)
+		if name == "" && rawURL == "" {
+			continue
+		}
+		if id != "" {
+			if prevFeed, ok := prevFeedsByID[id]; ok {
+				if rawURL == "" || strings.Contains(rawURL, "********") {
+					rawURL = prevFeed.URL
+				}
+			}
+		}
+		if rawURL == "" {
+			return cfg, fmt.Errorf("第 %d 个自定义 RSS 源缺少链接地址", idx+1)
+		}
+		// Validate URL template (temporarily replace {query}/{imdbid} placeholders if present).
+		testURL := strings.ReplaceAll(rawURL, "{query}", "test")
+		testURL = strings.ReplaceAll(testURL, "{imdbid}", "tt0133093")
+		if _, err := validateCustomRSSURL(testURL); err != nil {
+			return cfg, fmt.Errorf("自定义 RSS 源「%s」地址无效，须为 http:// 或 https:// 开头", nonEmpty(name, fmt.Sprintf("#%d", idx+1)))
+		}
+		if name == "" {
+			if u, uErr := url.Parse(testURL); uErr == nil && u.Host != "" {
+				name = u.Host
+			} else {
+				name = fmt.Sprintf("自定义 RSS #%d", idx+1)
+			}
+		}
+		if id == "" || seenFeedID[id] {
+			id = "feed-" + randomHexID(4)
+		}
+		seenFeedID[id] = true
+		cleanedFeeds = append(cleanedFeeds, CustomRSSFeed{
+			ID:             id,
+			Name:           name,
+			URL:            rawURL,
+			Enabled:        rawFeed.Enabled,
+			DefaultEnabled: rawFeed.DefaultEnabled,
+			StripTrackers:  rawFeed.StripTrackers,
+		})
+	}
+	cfg.CustomFeeds = cleanedFeeds
+
 	if s.Store != nil {
 		if err := s.Store.PutSetting(ctx, "rss_external_sources", cfg); err != nil {
 			return cfg, err
@@ -134,6 +245,406 @@ func (s *Service) SaveExternalConfig(ctx context.Context, cfg ExternalSourcesCon
 		}
 	}
 	return cfg, nil
+}
+
+// AllSources returns builtin sources followed by all enabled persistent custom RSS feeds.
+func (s *Service) AllSources(ctx context.Context) []SourceMeta {
+	out := BuiltinSources()
+	ext := s.ExternalConfig(ctx)
+	for _, f := range ext.CustomFeeds {
+		if !f.Enabled || strings.TrimSpace(f.URL) == "" {
+			continue
+		}
+		supportsSearch := strings.Contains(f.URL, "{query}")
+		desc := "常驻自定义 RSS 源（按需本地算纯 InfoHash，不传 Passkey / Tracker）"
+		if supportsSearch {
+			desc = "常驻自定义 RSS 搜索源（支持 {query}，纯 InfoHash 安全离线）"
+		}
+		out = append(out, SourceMeta{
+			ID:             "rss:" + f.ID,
+			Name:           f.Name,
+			Category:       "custom",
+			Description:    desc,
+			SupportsSearch: supportsSearch,
+			DefaultEnabled: f.DefaultEnabled,
+		})
+	}
+	return out
+}
+
+func defaultSourceIDsFor(ext ExternalSourcesConfig) []string {
+	out := DefaultSourceIDs()
+	for _, f := range ext.CustomFeeds {
+		if f.Enabled && f.DefaultEnabled && strings.TrimSpace(f.URL) != "" {
+			out = append(out, "rss:"+f.ID)
+		}
+	}
+	return out
+}
+
+func hasPersistentRSSSource(sources []string) bool {
+	for _, id := range sources {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(id)), "rss:") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) rememberTorrentURL(key, rawURL string, stripTrackers bool) {
+	if key == "" || rawURL == "" {
+		return
+	}
+	now := time.Now()
+	s.torrentCacheMu.Lock()
+	defer s.torrentCacheMu.Unlock()
+	if s.torrentURLCache == nil {
+		s.torrentURLCache = map[string]cachedTorrentRef{}
+	}
+	if len(s.torrentURLCache) > 2000 {
+		for k, v := range s.torrentURLCache {
+			if now.Sub(v.SeenAt) > 4*time.Hour {
+				delete(s.torrentURLCache, k)
+			}
+		}
+	}
+	s.torrentURLCache[key] = cachedTorrentRef{URL: rawURL, StripTrackers: stripTrackers, SeenAt: now}
+}
+
+func (s *Service) lookupTorrentURL(key string) (cachedTorrentRef, bool) {
+	s.torrentCacheMu.RLock()
+	defer s.torrentCacheMu.RUnlock()
+	if s.torrentURLCache == nil {
+		return cachedTorrentRef{}, false
+	}
+	ref, ok := s.torrentURLCache[key]
+	if !ok || time.Since(ref.SeenAt) > 6*time.Hour {
+		return cachedTorrentRef{}, false
+	}
+	return ref, true
+}
+
+func (s *Service) lookupResolvedTorrentHash(ctx context.Context, deferredKey string) string {
+	k := strings.ToLower(strings.TrimSpace(deferredKey))
+	if !strings.HasPrefix(k, "torrent:") {
+		return ""
+	}
+	s.torrentCacheMu.RLock()
+	if s.resolvedLoaded {
+		h := s.resolvedHashes[k]
+		s.torrentCacheMu.RUnlock()
+		return h
+	}
+	s.torrentCacheMu.RUnlock()
+
+	s.torrentCacheMu.Lock()
+	defer s.torrentCacheMu.Unlock()
+	if !s.resolvedLoaded {
+		s.resolvedHashes = map[string]string{}
+		if s.Store != nil {
+			var saved map[string]string
+			if err := s.Store.GetSetting(ctx, "rss_torrent_hashes", &saved); err == nil && saved != nil {
+				for sk, sv := range saved {
+					if ch := CanonicalInfoHash(sv); ch != "" {
+						s.resolvedHashes[strings.ToLower(sk)] = ch
+					}
+				}
+			}
+		}
+		s.resolvedLoaded = true
+	}
+	return s.resolvedHashes[k]
+}
+
+func (s *Service) saveResolvedTorrentHash(ctx context.Context, deferredKey, infoHash string) {
+	k := strings.ToLower(strings.TrimSpace(deferredKey))
+	h := CanonicalInfoHash(infoHash)
+	if !strings.HasPrefix(k, "torrent:") || h == "" {
+		return
+	}
+	// Ensure existing persisted map is loaded before writing back.
+	_ = s.lookupResolvedTorrentHash(ctx, k)
+	s.torrentCacheMu.Lock()
+	if s.resolvedHashes == nil {
+		s.resolvedHashes = map[string]string{}
+	}
+	if s.resolvedHashes[k] == h {
+		s.torrentCacheMu.Unlock()
+		return
+	}
+	// Cap persisted cache size to keep settings compact.
+	if len(s.resolvedHashes) >= 2000 {
+		for oldK := range s.resolvedHashes {
+			delete(s.resolvedHashes, oldK)
+			if len(s.resolvedHashes) < 1600 {
+				break
+			}
+		}
+	}
+	s.resolvedHashes[k] = h
+	snapshot := make(map[string]string, len(s.resolvedHashes))
+	for mk, mv := range s.resolvedHashes {
+		snapshot[mk] = mv
+	}
+	s.torrentCacheMu.Unlock()
+	if s.Store != nil {
+		_ = s.Store.PutSetting(ctx, "rss_torrent_hashes", snapshot)
+	}
+}
+
+func (s *Service) resolveDeferredTorrent(ctx context.Context, item *SearchItem) error {
+	if item == nil {
+		return fmt.Errorf("条目为空")
+	}
+	deferredKey := strings.ToLower(strings.TrimSpace(item.InfoHash))
+	if cached := s.lookupResolvedTorrentHash(ctx, deferredKey); cached != "" {
+		if targetURL := strings.TrimSpace(item.TorrentURL); targetURL != "" {
+			s.rememberResolvedTorrentURL(ctx, cached, targetURL)
+		} else if ref, ok := s.lookupTorrentURL(deferredKey); ok && strings.TrimSpace(ref.URL) != "" {
+			s.rememberResolvedTorrentURL(ctx, cached, ref.URL)
+		}
+		item.InfoHash = cached
+		item.Magnet = buildMagnet(cached, item.Title)
+		item.DeferredTorrent = false
+		return nil
+	}
+	targetURL := strings.TrimSpace(item.TorrentURL)
+	if targetURL == "" {
+		if ref, ok := s.lookupTorrentURL(deferredKey); ok {
+			targetURL = ref.URL
+		}
+	}
+	if targetURL == "" {
+		return fmt.Errorf("种子临时缓存已过期，请重新搜索后再提交")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	client := s.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	raw, err := fetchTorrentBytes(reqCtx, client, targetURL)
+	if err != nil {
+		return err
+	}
+	hash, totalSize, _, err := ParseTorrentInfoHash(raw)
+	if err != nil {
+		return fmt.Errorf("解析 PT 种子 InfoHash 失败: %w", err)
+	}
+	s.saveResolvedTorrentHash(ctx, deferredKey, hash)
+	s.rememberResolvedTorrentURL(ctx, hash, targetURL)
+	// Always construct a clean, trackerless, passkey-free magnet URI.
+	item.InfoHash = hash
+	item.Magnet = buildMagnet(hash, item.Title)
+	item.DeferredTorrent = false
+	if item.SizeBytes == 0 && totalSize > 0 {
+		item.SizeBytes = totalSize
+	}
+	return nil
+}
+
+func (s *Service) rememberResolvedTorrentURL(ctx context.Context, infoHash, rawURL string) {
+	infoHash = strings.ToLower(strings.TrimSpace(infoHash))
+	rawURL = strings.TrimSpace(rawURL)
+	if infoHash == "" || rawURL == "" {
+		return
+	}
+	s.ensureResolvedTorrentURLsLoaded(ctx)
+	s.torrentCacheMu.Lock()
+	if s.resolvedTorrentURLs == nil {
+		s.resolvedTorrentURLs = map[string]string{}
+	}
+	if s.resolvedTorrentURLs[infoHash] == rawURL {
+		s.torrentCacheMu.Unlock()
+		return
+	}
+	if len(s.resolvedTorrentURLs) > 400 {
+		// Trim to keep encrypted setting compact.
+		trimmed := make(map[string]string, 200)
+		n := 0
+		for k, v := range s.resolvedTorrentURLs {
+			trimmed[k] = v
+			n++
+			if n >= 200 {
+				break
+			}
+		}
+		s.resolvedTorrentURLs = trimmed
+	}
+	s.resolvedTorrentURLs[infoHash] = rawURL
+	snapshot := make(map[string]string, len(s.resolvedTorrentURLs))
+	for k, v := range s.resolvedTorrentURLs {
+		snapshot[k] = v
+	}
+	s.torrentCacheMu.Unlock()
+	if s.Store != nil {
+		_ = s.Store.PutSetting(ctx, "rss_qb_torrent_urls", snapshot)
+	}
+}
+
+func (s *Service) ensureResolvedTorrentURLsLoaded(ctx context.Context) {
+	s.torrentCacheMu.RLock()
+	loaded := s.resolvedTorrentURLs != nil
+	s.torrentCacheMu.RUnlock()
+	if loaded {
+		return
+	}
+	loadedMap := map[string]string{}
+	if s.Store != nil {
+		_ = s.Store.GetSetting(ctx, "rss_qb_torrent_urls", &loadedMap)
+	}
+	s.torrentCacheMu.Lock()
+	if s.resolvedTorrentURLs == nil {
+		s.resolvedTorrentURLs = loadedMap
+	}
+	s.torrentCacheMu.Unlock()
+}
+
+func (s *Service) lookupResolvedTorrentURL(ctx context.Context, infoHash string) string {
+	infoHash = strings.ToLower(strings.TrimSpace(infoHash))
+	if infoHash == "" {
+		return ""
+	}
+	s.ensureResolvedTorrentURLsLoaded(ctx)
+	s.torrentCacheMu.RLock()
+	defer s.torrentCacheMu.RUnlock()
+	if s.resolvedTorrentURLs == nil {
+		return ""
+	}
+	return s.resolvedTorrentURLs[infoHash]
+}
+
+func safeTorrentFilename(title, hash string) string {
+	name := strings.TrimSpace(title)
+	if name == "" {
+		name = hash
+	}
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+		if b.Len() >= 80 {
+			break
+		}
+	}
+	cleaned := strings.Trim(b.String(), "_.")
+	if cleaned == "" {
+		cleaned = "task"
+	}
+	return cleaned + ".torrent"
+}
+
+const (
+	customFeedCacheFreshTTL = 3 * time.Minute
+	customFeedCacheStaleTTL = 30 * time.Minute
+)
+
+// fetchCustomFeedXMLCached fetches a custom/PT RSS feed with a 3-minute fresh in-memory cache
+// (avoiding PT HTTP 429 rate limits on repeated searches/tests) and serves stale XML up to 30 minutes
+// if the upstream site returns HTTP 429.
+func (s *Service) fetchCustomFeedXMLCached(ctx context.Context, client *http.Client, rawURL string) ([]byte, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	s.feedCacheMu.RLock()
+	cached, hasCached := s.customFeedCache[rawURL]
+	s.feedCacheMu.RUnlock()
+	if hasCached && time.Since(cached.FetchedAt) < customFeedCacheFreshTTL {
+		return cached.Body, nil
+	}
+	body, err := fetchFeedURL(ctx, client, rawURL)
+	if err != nil {
+		if hasCached && isFeedRateLimited(err) && time.Since(cached.FetchedAt) < customFeedCacheStaleTTL {
+			return cached.Body, nil
+		}
+		return nil, err
+	}
+	s.feedCacheMu.Lock()
+	if s.customFeedCache == nil {
+		s.customFeedCache = map[string]cachedFeedXML{}
+	}
+	if len(s.customFeedCache) > 100 {
+		for k, v := range s.customFeedCache {
+			if time.Since(v.FetchedAt) > customFeedCacheStaleTTL {
+				delete(s.customFeedCache, k)
+			}
+		}
+	}
+	s.customFeedCache[rawURL] = cachedFeedXML{Body: body, FetchedAt: time.Now()}
+	s.feedCacheMu.Unlock()
+	return body, nil
+}
+
+// CheckCustomFeed tests fetching and parsing a persistent custom RSS URL (or a saved feed by ID)
+// without leaking any passkey or downloading any .torrent files.
+func (s *Service) CheckCustomFeed(ctx context.Context, feedID, rawURL string, stripTrackers bool) CustomFeedHealth {
+	started := time.Now()
+	ext := s.ExternalConfig(ctx)
+	cleanID := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(feedID), "rss:"))
+	targetURL := strings.TrimSpace(rawURL)
+	name := ""
+	if cleanID != "" {
+		for _, f := range ext.CustomFeeds {
+			if strings.ToLower(f.ID) == cleanID {
+				name = f.Name
+				if targetURL == "" || strings.Contains(targetURL, "********") {
+					targetURL = f.URL
+				}
+				break
+			}
+		}
+	}
+	if targetURL == "" {
+		return CustomFeedHealth{OK: false, ID: cleanID, Name: name, Error: "请先填写自定义 RSS 链接"}
+	}
+	fetchTarget := strings.ReplaceAll(targetURL, "{query}", "")
+	fetchTarget = strings.ReplaceAll(fetchTarget, "{imdbid}", "")
+	if _, err := validateCustomRSSURL(fetchTarget); err != nil {
+		return CustomFeedHealth{OK: false, ID: cleanID, Name: name, Error: err.Error()}
+	}
+	maskedURL, _ := MaskRSSURL(targetURL)
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	client := s.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	body, err := s.fetchCustomFeedXMLCached(reqCtx, client, fetchTarget)
+	elapsed := time.Since(started).Milliseconds()
+	if err != nil {
+		return CustomFeedHealth{OK: false, ID: cleanID, Name: name, URL: maskedURL, ElapsedMs: elapsed, Error: err.Error()}
+	}
+	items, err := parseFeedXMLWithOptions("rss:"+nonEmpty(cleanID, "probe"), nonEmpty(name, "自定义 RSS"), body, stripTrackers)
+	if err != nil {
+		return CustomFeedHealth{OK: false, ID: cleanID, Name: name, URL: maskedURL, ElapsedMs: elapsed, Error: err.Error()}
+	}
+	directCnt, deferredCnt := 0, 0
+	samples := make([]string, 0, 3)
+	for _, it := range items {
+		if it.TorrentURL != "" && it.Magnet == "" {
+			deferredCnt++
+		} else {
+			directCnt++
+		}
+		if len(samples) < 3 {
+			samples = append(samples, it.Title)
+		}
+	}
+	return CustomFeedHealth{
+		OK:              true,
+		ID:              cleanID,
+		Name:            name,
+		URL:             maskedURL,
+		Count:           len(items),
+		DirectHashCount: directCnt,
+		DeferredCount:   deferredCnt,
+		ElapsedMs:       elapsed,
+		SampleTitles:    samples,
+	}
 }
 
 func (s *Service) syncCMSAppToWeComSettings(ctx context.Context, cfg ExternalSourcesConfig) {
@@ -353,8 +864,9 @@ type CreateSubscriptionRequest struct {
 	SkipWatchedUpgrade *bool    `json:"skip_watched_upgrade"`
 	AutoOrganize       *bool    `json:"auto_organize"`
 	TargetCID       string   `json:"target_cid"`
-	DeliveryTarget  string   `json:"delivery_target"` // "115" (default) | "cms"
+	DeliveryTarget  string   `json:"delivery_target"` // "115" (default) | "both" | "cms"
 	IntervalMinutes int      `json:"interval_minutes"`
+	SmartSchedule   *bool    `json:"smart_schedule"`
 	Enabled         *bool    `json:"enabled"`
 	// SeedMode controls initial historical items when creating a subscription:
 	//   skip_existing   (default) - mark current matching items as skipped so only future drops trigger offline
@@ -447,8 +959,9 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		seenSrc[id] = true
 		sources = append(sources, id)
 	}
+	extCfg := s.ExternalConfig(ctx)
 	if len(sources) == 0 && customURL == "" {
-		sources = DefaultSourceIDs()
+		sources = defaultSourceIDsFor(extCfg)
 	}
 
 	skipWatched := true
@@ -477,15 +990,54 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		return nil, err
 	}
 
-	extCfg := s.ExternalConfig(ctx)
+	customFeedByID := map[string]CustomRSSFeed{}
+	for _, f := range extCfg.CustomFeeds {
+		if f.ID != "" {
+			customFeedByID[strings.ToLower(f.ID)] = f
+		}
+	}
+
+	// Enrich custom/Torznab search with TMDB bilingual titles (e.g. "塔尔萨之王" + "Tulsa King")
+	// and IMDb ID when bound to TMDB so English-only PT releases match Chinese searches cleanly.
+	matchTerms := []string{}
+	addMatchTerm := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		norm := normalizeLocalMatchText(s)
+		if norm == "" {
+			return
+		}
+		for _, prev := range matchTerms {
+			if normalizeLocalMatchText(prev) == norm {
+				return
+			}
+		}
+		matchTerms = append(matchTerms, s)
+	}
+	addMatchTerm(query)
+	var tmdbOrigTitle, tmdbIMDbID string
+	if hasPersistentRSSSource(sources) && spec.TMDBID > 0 && (spec.TMDBKind == "tv" || spec.TMDBKind == "movie") && s.TMDB != nil {
+		dCtx, dCancel := context.WithTimeout(ctx, 4*time.Second)
+		if det, dErr := s.TMDB.Details(dCtx, spec.TMDBKind, spec.TMDBID); dErr == nil && det != nil {
+			addMatchTerm(det.Title)
+			addMatchTerm(det.OriginalTitle)
+			tmdbOrigTitle = strings.TrimSpace(det.OriginalTitle)
+			tmdbIMDbID = strings.TrimSpace(det.IMDbID)
+		}
+		dCancel()
+	}
 
 	type fetchJob struct {
-		kind       string // rss | pansou | tg
-		id         string
-		label      string
-		urls       []string
-		tgChannel  string
-		localQuery bool
+		kind          string // rss | pansou | tg
+		id            string
+		label         string
+		urls          []string
+		tgChannel     string
+		localQuery    bool
+		stripTrackers bool
+		mergeAllURLs  bool
 	}
 	jobs := make([]fetchJob, 0, len(sources)+4)
 	for _, id := range sources {
@@ -510,6 +1062,55 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			}
 			continue
 		}
+		if strings.HasPrefix(id, "rss:") {
+			feedID := strings.TrimPrefix(id, "rss:")
+			feed, ok := customFeedByID[feedID]
+			if !ok || !feed.Enabled || strings.TrimSpace(feed.URL) == "" {
+				continue
+			}
+			feedURL := feed.URL
+			localQ := query != ""
+			var feedURLs []string
+			mergeAll := false
+			if strings.Contains(feedURL, "{imdbid}") && tmdbIMDbID != "" {
+				u := strings.ReplaceAll(feedURL, "{imdbid}", url.QueryEscape(tmdbIMDbID))
+				u = strings.ReplaceAll(u, "{query}", url.QueryEscape(nonEmpty(tmdbOrigTitle, query)))
+				feedURLs = append(feedURLs, u)
+				localQ = false
+			} else if strings.Contains(feedURL, "{query}") {
+				seenU := map[string]bool{}
+				for _, term := range matchTerms {
+					u := strings.ReplaceAll(feedURL, "{query}", url.QueryEscape(term))
+					u = strings.ReplaceAll(u, "{imdbid}", url.QueryEscape(tmdbIMDbID))
+					if !seenU[u] {
+						seenU[u] = true
+						feedURLs = append(feedURLs, u)
+					}
+					if len(feedURLs) >= 2 {
+						break
+					}
+				}
+				if len(feedURLs) == 0 {
+					u := strings.ReplaceAll(feedURL, "{query}", "")
+					u = strings.ReplaceAll(u, "{imdbid}", "")
+					feedURLs = append(feedURLs, u)
+				}
+				localQ = false
+				mergeAll = len(feedURLs) > 1
+			} else {
+				feedURLs = []string{feedURL}
+			}
+			jobs = append(jobs, fetchJob{
+				kind:          "rss",
+				id:            "rss:" + feed.ID,
+				label:         feed.Name,
+				urls:          feedURLs,
+				localQuery:    localQ,
+				stripTrackers: feed.StripTrackers,
+				mergeAllURLs:  mergeAll,
+			})
+			continue
+		}
 		urls, localQ := buildSourceURLs(id, query)
 		if len(urls) == 0 {
 			continue
@@ -517,7 +1118,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		jobs = append(jobs, fetchJob{kind: "rss", id: id, label: sourceName(id), urls: urls, localQuery: localQ})
 	}
 	if customURL != "" {
-		jobs = append(jobs, fetchJob{kind: "rss", id: "custom", label: "自定义 RSS", urls: []string{customURL}, localQuery: query != ""})
+		jobs = append(jobs, fetchJob{kind: "rss", id: "custom", label: "自定义 RSS", urls: []string{customURL}, localQuery: query != "", stripTrackers: true})
 	}
 	if len(jobs) == 0 {
 		return nil, fmt.Errorf("请至少选择一个检索源（或配置 PanSou / TG 频道 / 自定义 RSS）")
@@ -559,38 +1160,55 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 				return
 			}
 
-			var body []byte
+			var parsed []RawFeedItem
 			var lastErr error
+			useCustomCache := strings.HasPrefix(fj.id, "rss:") || fj.id == "custom"
+			fetchTimeout := 12 * time.Second
+			if useCustomCache {
+				fetchTimeout = 25 * time.Second
+			}
+			succeeded := 0
 			for _, u := range fj.urls {
-				reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-				data, err := fetchFeedURL(reqCtx, s.HTTP, u)
+				reqCtx, cancel := context.WithTimeout(ctx, fetchTimeout)
+				var data []byte
+				var err error
+				if useCustomCache {
+					data, err = s.fetchCustomFeedXMLCached(reqCtx, s.HTTP, u)
+				} else {
+					data, err = fetchFeedURL(reqCtx, s.HTTP, u)
+				}
 				cancel()
-				if err == nil {
-					body = data
+				if err != nil {
+					lastErr = err
+					continue
+				}
+				batch, pErr := parseFeedXMLWithOptions(fj.id, fj.label, data, fj.stripTrackers)
+				if pErr != nil {
+					lastErr = pErr
+					continue
+				}
+				succeeded++
+				parsed = append(parsed, batch...)
+				if !fj.mergeAllURLs {
 					lastErr = nil
 					break
 				}
-				lastErr = err
 			}
 			elapsed := time.Since(started).Milliseconds()
-			if lastErr != nil {
+			if succeeded == 0 && lastErr != nil {
 				results[idx] = fetchOut{
 					status: SourceStatus{ID: fj.id, Name: fj.label, OK: false, ElapsedMs: elapsed, Error: lastErr.Error()},
 				}
 				return
 			}
-			parsed, err := parseFeedXML(fj.id, fj.label, body)
-			if err != nil {
-				results[idx] = fetchOut{
-					status: SourceStatus{ID: fj.id, Name: fj.label, OK: false, ElapsedMs: elapsed, Error: err.Error()},
-				}
-				return
-			}
-			if fj.localQuery && query != "" {
-				qLower := strings.ToLower(query)
+			if fj.localQuery && len(matchTerms) > 0 {
 				filtered := parsed[:0]
 				for _, it := range parsed {
-					if strings.Contains(strings.ToLower(it.Title), qLower) {
+					hay := it.Title
+					if it.SearchText != "" {
+						hay += " " + it.SearchText
+					}
+					if matchesAnyLocalTerm(hay, matchTerms) {
 						filtered = append(filtered, it)
 					}
 				}
@@ -604,6 +1222,29 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 					}
 				}
 				parsed = clean
+			}
+			for i := range parsed {
+				if parsed[i].TorrentURL != "" && parsed[i].InfoHash != "" {
+					rawTorrentURL := parsed[i].TorrentURL
+					if strings.HasPrefix(strings.ToLower(parsed[i].InfoHash), "torrent:") {
+						if cachedHash := s.lookupResolvedTorrentHash(ctx, parsed[i].InfoHash); cachedHash != "" {
+							// Keep the real .torrent URL mapped to cachedHash so qBittorrent gets the
+							// full PT .torrent (with private tracker) instead of a trackerless magnet!
+							s.rememberResolvedTorrentURL(ctx, cachedHash, rawTorrentURL)
+							parsed[i].InfoHash = cachedHash
+							parsed[i].Magnet = buildMagnet(cachedHash, parsed[i].Title)
+							parsed[i].TorrentURL = ""
+							continue
+						}
+						s.rememberTorrentURL(parsed[i].InfoHash, rawTorrentURL, fj.stripTrackers)
+					} else {
+						// NexusPHP / Torznab item with explicit 40-hex hash + .torrent download URL:
+						// remember the real .torrent URL for qBittorrent, and clear TorrentURL so 115
+						// offline continues to use the pure trackerless magnet without downloading .torrent.
+						s.rememberResolvedTorrentURL(ctx, parsed[i].InfoHash, rawTorrentURL)
+						parsed[i].TorrentURL = ""
+					}
+				}
 			}
 			results[idx] = fetchOut{
 				status: SourceStatus{ID: fj.id, Name: fj.label, OK: true, Count: len(parsed), ElapsedMs: elapsed},
@@ -644,20 +1285,22 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			existing, ok := byHash[raw.InfoHash]
 			if !ok {
 				it := &SearchItem{
-					Kind:         kind,
-					InfoHash:     raw.InfoHash,
-					Title:        raw.Title,
-					Magnet:       raw.Magnet,
-					ShareURL:     raw.ShareURL,
-					ShareCode:    raw.ShareCode,
-					Link:         raw.Link,
-					Sources:      []string{raw.SourceID},
-					SourceNames:  []string{raw.SourceName},
-					PubDate:      raw.PubDate,
-					SizeBytes:    raw.SizeBytes,
-					TMDBHintKind: raw.TMDBHintKind,
-					TMDBHintID:   raw.TMDBHintID,
-					Parsed:       ParseRelease(raw.Title, req.Season, req.EpisodeOffset),
+					Kind:            kind,
+					InfoHash:        raw.InfoHash,
+					Title:           raw.Title,
+					Magnet:          raw.Magnet,
+					TorrentURL:      raw.TorrentURL,
+					DeferredTorrent: raw.TorrentURL != "" && raw.Magnet == "",
+					ShareURL:        raw.ShareURL,
+					ShareCode:       raw.ShareCode,
+					Link:            raw.Link,
+					Sources:         []string{raw.SourceID},
+					SourceNames:     []string{raw.SourceName},
+					PubDate:         raw.PubDate,
+					SizeBytes:       raw.SizeBytes,
+					TMDBHintKind:    raw.TMDBHintKind,
+					TMDBHintID:      raw.TMDBHintID,
+					Parsed:          ParseRelease(raw.Title, req.Season, req.EpisodeOffset),
 				}
 				byHash[raw.InfoHash] = it
 				order = append(order, raw.InfoHash)
@@ -775,6 +1418,34 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	if seenHashes == nil {
 		seenHashes = map[string]string{}
 	}
+	// Self-heal interactive search: if a hash is still marked queued/downloading in rss_items
+	// but was already removed from 115 offline (e.g. deleted in 115 app/web or before sync),
+	// release it immediately so the user can see and re-download it (e.g. via qBittorrent).
+	if strings.TrimSpace(req.SubscriptionID) == "" && len(seenHashes) > 0 {
+		hasPending := false
+		for _, st := range seenHashes {
+			if st == "downloading" || st == "queued" {
+				hasPending = true
+				break
+			}
+		}
+		if hasPending {
+			if liveHashes, ok := s.liveOfflineHashes(ctx); ok {
+				stale := make([]string, 0)
+				for h, st := range seenHashes {
+					if (st == "downloading" || st == "queued") && !strings.HasPrefix(h, "115:") {
+						if _, active := liveHashes[h]; !active {
+							delete(seenHashes, h)
+							stale = append(stale, h)
+						}
+					}
+				}
+				if len(stale) > 0 && s.Store != nil {
+					_, _ = s.Store.DeletePendingRSSItemsByHashes(ctx, stale)
+				}
+			}
+		}
+	}
 
 	items := make([]SearchItem, 0, len(order))
 	groupFreq := map[string]int{}
@@ -867,12 +1538,13 @@ func (s *Service) CreateSubscription(ctx context.Context, req CreateSubscription
 		}
 		customURL = v
 	}
+	extCfg := s.ExternalConfig(ctx)
 	sources := cleanSlice(req.Sources)
 	if len(sources) == 0 && customURL == "" {
-		sources = DefaultSourceIDs()
+		sources = defaultSourceIDsFor(extCfg)
 	}
-	if query == "" && customURL == "" {
-		return nil, nil, fmt.Errorf("请输入追更关键字或自定义 RSS 链接")
+	if query == "" && customURL == "" && !hasPersistentRSSSource(sources) {
+		return nil, nil, fmt.Errorf("请输入追更关键字、选择常驻自定义 RSS 源或填写自定义 RSS 链接")
 	}
 	if req.TMDBKind != "" && req.TMDBKind != "tv" && req.TMDBKind != "movie" {
 		return nil, nil, fmt.Errorf("媒体类型仅支持 tv 或 movie")
@@ -904,6 +1576,10 @@ func (s *Service) CreateSubscription(ctx context.Context, req CreateSubscription
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
+	smartSchedule := true
+	if req.SmartSchedule != nil {
+		smartSchedule = *req.SmartSchedule
+	}
 	// Validate regexes upfront before saving.
 	if _, err := compileFilter(FilterSpec{
 		IncludeKeywords: req.IncludeKeywords,
@@ -922,15 +1598,31 @@ func (s *Service) CreateSubscription(ctx context.Context, req CreateSubscription
 		name = query
 	}
 	if name == "" {
-		name = "自定义 RSS 追更"
+		var feedNames []string
+		for _, id := range sources {
+			if strings.HasPrefix(strings.ToLower(id), "rss:") {
+				fid := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(id), "rss:"))
+				for _, f := range extCfg.CustomFeeds {
+					if strings.ToLower(f.ID) == fid && strings.TrimSpace(f.Name) != "" {
+						feedNames = append(feedNames, f.Name)
+						break
+					}
+				}
+			}
+		}
+		if len(feedNames) > 0 {
+			name = strings.Join(feedNames, " + ")
+		} else {
+			name = "自定义 RSS 追更"
+		}
 	}
 
 	deliveryTarget := strings.ToLower(strings.TrimSpace(req.DeliveryTarget))
 	if deliveryTarget == "" {
 		deliveryTarget = "115"
 	}
-	if deliveryTarget != "115" && deliveryTarget != "cms" {
-		return nil, nil, fmt.Errorf("入库目标仅支持 115 或 cms")
+	if deliveryTarget != "115" && deliveryTarget != "both" && deliveryTarget != "cms" {
+		return nil, nil, fmt.Errorf("入库目标仅支持 115、both 或 cms")
 	}
 
 	sub := &store.RSSSubscription{
@@ -959,6 +1651,7 @@ func (s *Service) CreateSubscription(ctx context.Context, req CreateSubscription
 		TargetCID:       strings.TrimSpace(req.TargetCID),
 		DeliveryTarget:  deliveryTarget,
 		IntervalMinutes: interval,
+		SmartSchedule:   smartSchedule,
 		Enabled:         enabled,
 		LastStatus:      "idle",
 	}
@@ -975,7 +1668,7 @@ func (s *Service) CreateSubscription(ctx context.Context, req CreateSubscription
 	if req.AsyncSeed {
 		sub.LastStatus = "checking"
 		sub.LastMessage = "订阅已创建，正在后台首轮搜源并匹配入库…"
-		_ = s.Store.PutRSSSubscription(ctx, sub)
+		_ = s.Store.UpdateRSSCheckResult(ctx, sub)
 		subCopy := *sub
 		latest := req.LatestCount
 		selected := append([]string(nil), req.SelectedHashes...)
@@ -1007,14 +1700,14 @@ func (s *Service) seedInitialSubscription(ctx context.Context, sub *store.RSSSub
 	if err != nil {
 		sub.LastStatus = "error"
 		sub.LastMessage = "初始抓取失败：" + err.Error()
-		_ = s.Store.PutRSSSubscription(ctx, sub)
+		_ = s.Store.UpdateRSSCheckResult(ctx, sub)
 		return &CheckSummary{Subscription: sub, Error: err.Error()}, err
 	}
 
 	selectedSet := map[string]bool{}
 	for _, h := range selectedHashes {
 		hTrim := strings.ToLower(strings.TrimSpace(h))
-		if strings.HasPrefix(hTrim, "115:") || strings.HasPrefix(hTrim, "ed2k:") {
+		if strings.HasPrefix(hTrim, "115:") || strings.HasPrefix(hTrim, "ed2k:") || strings.HasPrefix(hTrim, "torrent:") {
 			selectedSet[hTrim] = true
 		} else if ch := CanonicalInfoHash(hTrim); ch != "" {
 			selectedSet[ch] = true
@@ -1317,12 +2010,9 @@ func (s *Service) seedInitialSubscription(ctx context.Context, sub *store.RSSSub
 		sum.SkippedSeen++
 	}
 
-	targetLabel := "115 入库"
-	if sub.DeliveryTarget == "cms" {
-		targetLabel = "CMS 转存"
-	}
 	sub.LastNewCount = sum.Submitted
 	if sum.Submitted > 0 {
+		targetLabel := submissionTarget(sub, sum.Items)
 		sub.LastStatus = "updated"
 		if sum.Failed > 0 {
 			sub.LastMessage = fmt.Sprintf("初始化完成：提交 %d 项 %s（已自动排除 %d 条失效链接并兜底，跳过 %d 项）", sum.Submitted, targetLabel, sum.Failed, sum.SkippedSeen)
@@ -1340,10 +2030,7 @@ func (s *Service) seedInitialSubscription(ctx context.Context, sub *store.RSSSub
 			sub.LastMessage = "首轮搜源完成：暂未发现可用资源，将按计划自动巡检追新"
 		}
 	}
-	// Do not resurrect if user deleted the subscription while async initial search was running.
-	if _, err := s.Store.GetRSSSubscription(ctx, sub.ID); err == nil {
-		_ = s.Store.PutRSSSubscription(ctx, sub)
-	}
+	_ = s.Store.UpdateRSSCheckResult(ctx, sub)
 	return sum, nil
 }
 
@@ -1365,7 +2052,7 @@ func (s *Service) checkSubscriptionWithLimit(ctx context.Context, id string, max
 		sub.LastStatus = "error"
 		sub.LastMessage = err.Error()
 		sub.LastNewCount = 0
-		_ = s.Store.PutRSSSubscription(ctx, sub)
+		_ = s.Store.UpdateRSSCheckResult(ctx, sub)
 		s.Store.Log(ctx, "subscription", "warning", fmt.Sprintf("RSS 追更巡检失败：%s · %s", sub.Name, err.Error()))
 		return &CheckSummary{Subscription: sub, Error: err.Error()}, err
 	}
@@ -1501,13 +2188,10 @@ func (s *Service) checkSubscriptionWithLimit(ctx context.Context, id string, max
 		sum.Items = append(sum.Items, *rec)
 	}
 
-	targetLabel := "115 入库"
-	if sub.DeliveryTarget == "cms" {
-		targetLabel = "CMS 转存"
-	}
 	sub.LastNewCount = sum.Submitted
 	switch {
 	case sum.Submitted > 0:
+		targetLabel := submissionTarget(sub, sum.Items)
 		sub.LastStatus = "updated"
 		if sum.Failed > 0 {
 			sub.LastMessage = fmt.Sprintf("发现 %d 个新资源已提交 %s（已自动排除 %d 条失效链接并兜底，跳过库中已有 %d · 已追过 %d）", sum.Submitted, targetLabel, sum.Failed, sum.SkippedLib, sum.SkippedSeen)
@@ -1515,18 +2199,7 @@ func (s *Service) checkSubscriptionWithLimit(ctx context.Context, id string, max
 			sub.LastMessage = fmt.Sprintf("发现 %d 个新资源已提交 %s（跳过库中已有 %d · 已追过 %d）", sum.Submitted, targetLabel, sum.SkippedLib, sum.SkippedSeen)
 		}
 		s.Store.Audit(ctx, "subscription", fmt.Sprintf("追更命中：%s · 提交 %d 条至 %s", sub.Name, sum.Submitted, targetLabel))
-		if s.Alert != nil {
-			lines := make([]string, 0, len(sum.Items))
-			for _, it := range sum.Items {
-				label := it.Title
-				if it.Season > 0 && it.Episode > 0 {
-					label = fmt.Sprintf("S%02dE%02d · %s", it.Season, it.Episode, it.Title)
-				}
-				lines = append(lines, "• "+label)
-			}
-			s.Alert(ctx, "ingest_done", "rss:"+sub.ID+":"+sum.Items[0].InfoHash, "追更发现新集并已提交"+targetLabel,
-				fmt.Sprintf("订阅：%s\n本次提交 %d 条至 %s：\n%s", sub.Name, sum.Submitted, targetLabel, strings.Join(lines, "\n")))
-		}
+		s.notifyRSSItems(ctx, sub, sum.Items, "追更已提交 "+targetLabel, "rss:")
 	case sum.Failed > 0:
 		sub.LastStatus = "error"
 		sub.LastMessage = fmt.Sprintf("本次命中 %d 条链接已失效或提交失败（已自动排除，等待新可用资源）", sum.Failed)
@@ -1536,7 +2209,7 @@ func (s *Service) checkSubscriptionWithLimit(ctx context.Context, id string, max
 		}
 		sub.LastMessage = fmt.Sprintf("暂无新集（拉取 %d 条 · 命中规则 %d 条 · 跳过已有 %d 条）", sum.Fetched, sum.Matched, sum.SkippedLib+sum.SkippedSeen)
 	}
-	_ = s.Store.PutRSSSubscription(ctx, sub)
+	_ = s.Store.UpdateRSSCheckResult(ctx, sub)
 	return sum, nil
 }
 
@@ -1547,6 +2220,8 @@ func (s *Service) CheckDueSubscriptions(ctx context.Context, forceAll bool) (Bat
 	}
 	var out BatchCheckSummary
 	now := time.Now()
+	var links []store.MediaLink
+	linksLoaded := false
 	for _, sub := range subs {
 		if ctx.Err() != nil {
 			return out, ctx.Err()
@@ -1555,14 +2230,27 @@ func (s *Service) CheckDueSubscriptions(ctx context.Context, forceAll bool) (Bat
 			out.Skipped++
 			continue
 		}
-		if !forceAll && sub.LastCheckedAt != nil {
-			interval := time.Duration(sub.IntervalMinutes) * time.Minute
-			if interval < 10*time.Minute {
-				interval = 10 * time.Minute
-			}
-			if now.Sub(*sub.LastCheckedAt) < interval {
-				out.Skipped++
-				continue
+		if !forceAll {
+			if sub.SmartSchedule && sub.TMDBID > 0 {
+				if !linksLoaded {
+					links, _ = s.Store.ListLinks(ctx)
+					linksLoaded = true
+				}
+				items, _ := s.Store.ListRSSItemsBySubscription(ctx, sub.ID, 500)
+				subCopy := sub
+				if st := s.ScheduleFor(ctx, &subCopy, items, links, nil, now); st != nil && !st.Due {
+					out.Skipped++
+					continue
+				}
+			} else if sub.LastCheckedAt != nil {
+				interval := time.Duration(sub.IntervalMinutes) * time.Minute
+				if interval < 10*time.Minute {
+					interval = 10 * time.Minute
+				}
+				if now.Sub(*sub.LastCheckedAt) < interval {
+					out.Skipped++
+					continue
+				}
 			}
 		}
 		out.Checked++
@@ -1638,9 +2326,13 @@ func (s *Service) SubmitDirectOffline(ctx context.Context, req DirectOfflineRequ
 
 		magnet := strings.TrimSpace(raw.Magnet)
 		hash := ""
+		deferredTorrent := false
 		if fullED2K, edKey, _, _ := NormalizeED2K(magnet); edKey != "" {
 			hash = edKey
 			magnet = fullED2K
+		} else if strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw.InfoHash)), "torrent:") {
+			hash = strings.ToLower(strings.TrimSpace(raw.InfoHash))
+			deferredTorrent = true
 		} else {
 			hash = CanonicalInfoHash(raw.InfoHash)
 			if hash == "" && magnet != "" {
@@ -1670,18 +2362,122 @@ func (s *Service) SubmitDirectOffline(ctx context.Context, req DirectOfflineRequ
 			parsed.QualityLabel = raw.QualityLabel
 		}
 		si := SearchItem{
-			InfoHash: hash,
-			Title:    strings.TrimSpace(raw.Title),
-			Magnet:   magnet,
-			Sources:  []string{nonEmpty(raw.Source, "manual")},
-			PubDate:  raw.PubDate,
-			Parsed:   parsed,
+			InfoHash:        hash,
+			Title:           strings.TrimSpace(raw.Title),
+			Magnet:          magnet,
+			DeferredTorrent: deferredTorrent,
+			Sources:         []string{nonEmpty(raw.Source, "manual")},
+			PubDate:         raw.PubDate,
+			Parsed:          parsed,
 		}
 		rec, err := s.submitSearchItemOffline(ctx, "manual", si, req.TargetCID, req.TMDBKind, req.TMDBID, autoOrg, "115")
 		if err != nil {
 			return out, err
 		}
 		out = append(out, *rec)
+	}
+	return out, nil
+}
+
+// SubmitDirectQB sends selected search items (PT .torrent bytes with private tracker intact,
+// or magnet links) directly to qBittorrent tagged with the configured 115-direct tag.
+func (s *Service) SubmitDirectQB(ctx context.Context, req DirectOfflineRequest) ([]store.QBTask, error) {
+	if s.QB == nil || !s.QB.IsEnabled(ctx) {
+		return nil, fmt.Errorf("qBittorrent 协作下载尚未启用，请先在「入库与追更 → qB 下载」完成配置")
+	}
+	if len(req.Items) == 0 {
+		return nil, fmt.Errorf("请至少选择一条资源")
+	}
+	if len(req.Items) > 20 {
+		return nil, fmt.Errorf("单次最多提交 20 条 qB 下载任务")
+	}
+	client := s.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	out := make([]store.QBTask, 0, len(req.Items))
+	for _, raw := range req.Items {
+		kind := strings.ToLower(strings.TrimSpace(raw.Kind))
+		if kind == "share115" || strings.TrimSpace(raw.ShareURL) != "" {
+			return out, fmt.Errorf("115 分享链接请直接点击「秒转存」，无需走 qBittorrent")
+		}
+		magnet := strings.TrimSpace(raw.Magnet)
+		if _, edKey, _, _ := NormalizeED2K(magnet); edKey != "" {
+			return out, fmt.Errorf("ED2K 链接不支持 qBittorrent，请点击「离线」走 115 离线下载")
+		}
+		source := nonEmpty(raw.Source, "manual")
+		rawHash := strings.ToLower(strings.TrimSpace(raw.InfoHash))
+		if strings.HasPrefix(rawHash, "torrent:") {
+			ref, ok := s.lookupTorrentURL(rawHash)
+			if !ok || strings.TrimSpace(ref.URL) == "" {
+				return out, fmt.Errorf("种子临时缓存已过期，请重新搜索后再提交给 qBittorrent")
+			}
+			reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			rawBytes, err := fetchTorrentBytes(reqCtx, client, ref.URL)
+			cancel()
+			if err != nil {
+				return out, fmt.Errorf("拉取 PT 种子失败：%w", err)
+			}
+			hash, totalSize, _, err := ParseTorrentInfoHash(rawBytes)
+			if err != nil {
+				return out, fmt.Errorf("解析 PT 种子 InfoHash 失败：%w", err)
+			}
+			s.saveResolvedTorrentHash(ctx, rawHash, hash)
+			s.rememberResolvedTorrentURL(ctx, hash, ref.URL)
+			qt, err := s.QB.SubmitTorrentBytes(ctx, raw.Title, safeTorrentFilename(raw.Title, hash), rawBytes, hash, totalSize, source, "manual", req.TargetCID)
+			if err != nil {
+				return out, err
+			}
+			out = append(out, *qt)
+			continue
+		}
+
+		// Also check if we remember the original PT .torrent URL for an already-resolved hash.
+		hash := CanonicalInfoHash(rawHash)
+		if hash == "" && magnet != "" {
+			magnet, hash = ExtractMagnetAndHash(raw.Title, "", magnet)
+		}
+		if hash != "" {
+			if origURL := s.lookupResolvedTorrentURL(ctx, hash); origURL != "" {
+				reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				rawBytes, err := fetchTorrentBytes(reqCtx, client, origURL)
+				cancel()
+				if err != nil {
+					return out, fmt.Errorf("拉取 PT 种子文件失败（请重新点击「搜索」刷新链接后重试）：%w", err)
+				}
+				if len(rawBytes) > 0 {
+					parsedHash, totalSize, _, pErr := ParseTorrentInfoHash(rawBytes)
+					if pErr == nil && parsedHash != "" {
+						hash = parsedHash
+					}
+					qt, err := s.QB.SubmitTorrentBytes(ctx, raw.Title, safeTorrentFilename(raw.Title, hash), rawBytes, hash, totalSize, source, "manual", req.TargetCID)
+					if err != nil {
+						return out, err
+					}
+					out = append(out, *qt)
+					continue
+				}
+			}
+		}
+		// Never submit a trackerless magnet for a custom/PT RSS item (private PT torrents
+		// with DHT disabled will hang forever on "Downloading metadata / metaDL").
+		if strings.HasPrefix(strings.ToLower(source), "rss:") && !strings.Contains(strings.ToLower(magnet), "&tr=") {
+			return out, fmt.Errorf("该 PT 种子下载链接尚未缓存或已过期，请先重新点一次「搜索」再点击「qB 下载」")
+		}
+		if magnet == "" && hash != "" {
+			magnet = buildMagnet(hash, raw.Title)
+		}
+		if magnet == "" {
+			continue
+		}
+		qt, err := s.QB.SubmitMagnet(ctx, raw.Title, magnet, hash, source, "manual", req.TargetCID)
+		if err != nil {
+			return out, err
+		}
+		out = append(out, *qt)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("未找到可提交至 qBittorrent 的有效磁力或种子条目")
 	}
 	return out, nil
 }
@@ -1779,6 +2575,20 @@ func (s *Service) submitSearchItemOffline(ctx context.Context, subID string, ite
 					}
 					return nil, fmt.Errorf("%s", msg)
 				}
+			} else if sub.MinResolution > 0 && item.Parsed.Quality.Resolution == 0 {
+				msg := fmt.Sprintf("115 分享未识别出清晰度，无法确认满足订阅要求 ≥ %dP，已自动跳过", sub.MinResolution)
+				s.recordFailedRSSItem(ctx, subID, item, msg)
+				if s.Store != nil {
+					s.Store.Log(ctx, "subscription", "info", fmt.Sprintf("%s：%s", item.Title, msg))
+				}
+				return nil, fmt.Errorf("%s", msg)
+			}
+			if !st.ProbedEpisodesComplete && item.Parsed.IsSeasonPack && sub.SkipInLibrary && sub.TMDBKind == "tv" && sub.TMDBID > 0 && s.Store != nil {
+				if libIdx, lErr := BuildLibraryIndex(ctx, s.Store, "tv", sub.TMDBID); lErr == nil && libIdx.hasAnyEpisode() {
+					msg := "本地库已收录该剧，该合集包目录过深未能核实集数，已自动跳过以免误转存老资源"
+					s.recordSkippedRSSItem(ctx, subID, item, msg)
+					return nil, fmt.Errorf("%w: %s", errShareAlreadyCovered, msg)
+				}
 			}
 			if st.ProbedEpisodesComplete && len(st.ProbedEpisodes) > 0 && s.Store != nil {
 				// Enrich Season/Episode/EpisodeEnd when all leaf files belong to one season.
@@ -1868,6 +2678,45 @@ func (s *Service) submitSearchItemOffline(ctx context.Context, subID string, ite
 				}
 				return nil, fmt.Errorf("%s", mismatch)
 			}
+		}
+	}
+
+	// TMDB season existence & episode upper-bound sanity guard for ALL candidates (share115 & offline magnet/PT):
+	// prevents transferring multi-season dumps into non-existent seasons (e.g. merged TMDB S01 anime
+	// receiving S02 -> TMDB 404) and catches wildly misaligned auto-align numbers (e.g. S03E94 -> S01E163).
+	if subID != "" && subID != "manual" && tmdbKind == "tv" && tmdbID > 0 && s.TMDB != nil {
+		if det, dErr := s.TMDB.Details(ctx, "tv", tmdbID); dErr == nil && det != nil && len(det.Seasons) > 0 {
+			if msg := validateTMDBSeasonAndEpisode(det, item.Parsed); msg != "" {
+				s.recordFailedRSSItem(ctx, subID, item, msg)
+				if s.Store != nil {
+					s.Store.Log(ctx, "subscription", "warning", fmt.Sprintf("%s：%s", item.Title, msg))
+				}
+				return nil, fmt.Errorf("%s", msg)
+			}
+		}
+	}
+
+	// Resolve deferred PT/custom .torrent items on-demand (ONLY for chosen candidates about to be submitted):
+	// downloads the .torrent metadata, computes canonical SHA-1 infoHash locally, and builds a pure
+	// trackerless/passkey-free magnet URI so 115 offline NEVER receives private PT trackers or passkeys.
+	if item.Kind != "share115" && (strings.HasPrefix(strings.ToLower(item.InfoHash), "torrent:") || (item.Magnet == "" && item.TorrentURL != "")) {
+		if err := s.resolveDeferredTorrent(ctx, &item); err != nil {
+			s.recordFailedRSSItem(ctx, subID, item, err.Error())
+			return nil, err
+		}
+		if subID != "" && subID != "manual" && s.Store != nil {
+			if seen, sErr := s.Store.RSSSeenHashes(ctx, subID); sErr == nil {
+				if prevSt := seen[item.InfoHash]; prevSt != "" && prevSt != "failed" {
+					return nil, fmt.Errorf("%w: 种子解析后的 InfoHash (%s) 已在追更记录中", errShareAlreadyCovered, item.InfoHash[:10])
+				}
+			}
+		}
+	}
+
+	// Safety guard: never forward trackers/passkeys for custom/PT feeds, and never submit raw HTTP .torrent URLs to 115.
+	if item.Kind != "share115" && item.Magnet != "" {
+		if hasPersistentRSSSource(item.Sources) {
+			item.Magnet = stripMagnetTrackers(item.Magnet, item.Title)
 		}
 	}
 
@@ -1981,6 +2830,10 @@ func (s *Service) submitSearchItemOffline(ctx context.Context, subID string, ite
 	}
 
 	// Channel 2: Magnet 115 Cloud Offline Download
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(item.Magnet)), "magnet:") &&
+		!strings.HasPrefix(strings.ToLower(strings.TrimSpace(item.Magnet)), "ed2k://") {
+		return nil, fmt.Errorf("拒绝提交非磁力/电驴链接至 115 离线（保护 PT Passkey 安全）")
+	}
 	offlineProvider, ok := s.Pan.(pan115.OfflineProvider)
 	if !ok {
 		return nil, fmt.Errorf("当前 115 接口不支持离线下载")
@@ -2043,22 +2896,77 @@ func (s *Service) submitSearchItemOffline(ctx context.Context, subID string, ite
 	return rec, nil
 }
 
+func (s *Service) InvalidateOfflineSnap() {
+	s.offlineSnapMu.Lock()
+	s.offlineSnapAt = time.Time{}
+	s.offlineByHash = nil
+	s.offlineByURL = nil
+	s.offlineSnapMu.Unlock()
+}
+
+func (s *Service) liveOfflineHashes(ctx context.Context) (map[string]pan115.OfflineTask, bool) {
+	offlineProvider, ok := s.Pan.(pan115.OfflineProvider)
+	if !ok {
+		return nil, false
+	}
+	s.offlineSnapMu.RLock()
+	if s.offlineByHash != nil && time.Since(s.offlineSnapAt) < 15*time.Second {
+		cached := s.offlineByHash
+		s.offlineSnapMu.RUnlock()
+		return cached, true
+	}
+	s.offlineSnapMu.RUnlock()
+
+	byHash := map[string]pan115.OfflineTask{}
+	byURL := map[string]pan115.OfflineTask{}
+	for page := int64(1); page <= 2; page++ {
+		res, err := offlineProvider.ListOfflineTasks(ctx, page)
+		if err != nil {
+			return nil, false
+		}
+		for _, t := range res.Tasks {
+			h := strings.ToLower(strings.TrimSpace(t.InfoHash))
+			if h != "" {
+				byHash[h] = t
+			}
+			if u := strings.TrimSpace(t.URL); u != "" {
+				byURL[u] = t
+			}
+		}
+		if page >= res.PageCount || len(res.Tasks) == 0 {
+			break
+		}
+	}
+	s.offlineSnapMu.Lock()
+	s.offlineSnapAt = time.Now()
+	s.offlineByHash = byHash
+	s.offlineByURL = byURL
+	s.offlineSnapMu.Unlock()
+	return byHash, true
+}
+
 // SyncOfflineTasks checks active RSS offline items against 115 offline task status,
 // triggers automatic organization once download completes, and automatically runs a
 // fallback check for any subscription whose primary 115 share or offline task failed.
 func (s *Service) SyncOfflineTasks(ctx context.Context) (OfflineSyncSummary, error) {
-	sum, failedSubs, err := s.syncOfflineTasksLocked(ctx)
+	// Delay network notifications until the sync lock has been released.
+	events := offlineNotices{handedOff: make(map[*store.RSSSubscription][]store.RSSItem), failed: make(map[string][]store.RSSItem)}
+	sum, failedSubs, err := s.syncOfflineTasksLocked(ctx, events)
+	for sub, items := range events.handedOff {
+		s.notifyRSSItems(ctx, sub, items, "追更已转交 qB 下载", "rss:qb:")
+	}
 	for _, subID := range failedSubs {
 		if ctx.Err() != nil {
 			break
 		}
 		s.Store.Log(ctx, "subscription", "info", fmt.Sprintf("检测到主链路失败，自动为订阅 %s 触发兜底巡检", subID))
-		_, _ = s.CheckSubscription(ctx, subID)
+		replacement, _ := s.CheckSubscription(ctx, subID)
+		s.notifyOfflineFailures(ctx, subID, events.failed[subID], replacement)
 	}
 	return sum, err
 }
 
-func (s *Service) syncOfflineTasksLocked(ctx context.Context) (OfflineSyncSummary, []string, error) {
+func (s *Service) syncOfflineTasksLocked(ctx context.Context, events offlineNotices) (OfflineSyncSummary, []string, error) {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 
@@ -2182,13 +3090,51 @@ func (s *Service) syncOfflineTasksLocked(ctx context.Context) (OfflineSyncSummar
 		}
 
 		if found && (task.Status == 0 || task.Status == 1) {
+			// If a pure-hash private PT offline task has stayed at 0% / 0 B past the configured
+			// fallback threshold, 115 has no cloud cache -> hand off the real .torrent to qBittorrent!
+			if s.QB != nil && task.Percent <= 0.01 && task.Size == 0 && task.RateDownload <= 0 {
+				if fbEnabled, fbMin := s.QB.FallbackPolicy(ctx); fbEnabled && time.Since(it.CreatedAt) >= time.Duration(fbMin)*time.Minute {
+					if origURL := s.lookupResolvedTorrentURL(ctx, it.InfoHash); origURL != "" {
+						httpClient := s.HTTP
+						if httpClient == nil {
+							httpClient = &http.Client{Timeout: 20 * time.Second}
+						}
+						reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+						rawBytes, fErr := fetchTorrentBytes(reqCtx, httpClient, origURL)
+						cancel()
+						if fErr == nil && len(rawBytes) > 0 {
+							parsedHash, totalSize, _, pErr := ParseTorrentInfoHash(rawBytes)
+							qbHash := it.InfoHash
+							if pErr == nil && parsedHash != "" {
+								qbHash = parsedHash
+							}
+							if _, qErr := s.QB.SubmitTorrentBytes(ctx, it.Title, safeTorrentFilename(it.Title, qbHash), rawBytes, qbHash, totalSize, it.Source, it.SubscriptionID, ""); qErr == nil {
+								_ = offlineProvider.DeleteOfflineTasks(ctx, []string{task.InfoHash}, false)
+								it.Status = "qb_handed_off"
+								it.Error = ""
+								if err := s.Store.PutRSSItem(ctx, it); err != nil {
+									return sum, failedSubs, err
+								}
+								if sub := loadSub(it.SubscriptionID); sub != nil {
+									events.handedOff[sub] = append(events.handedOff[sub], *it)
+								}
+								s.Store.Audit(ctx, "qbittorrent", fmt.Sprintf("115 离线超过 %d 分钟无缓存（0%%），已自动取消并转交 qBittorrent 下载：%s", fbMin, it.Title))
+								continue
+							}
+						}
+					}
+				}
+			}
 			// Still downloading in 115 cloud.
 			continue
 		}
 		if found && task.Status == -1 {
 			it.Status = "failed"
 			it.Error = "115 离线下载失败"
-			_ = s.Store.PutRSSItem(ctx, it)
+			if err := s.Store.PutRSSItem(ctx, it); err != nil {
+				return sum, failedSubs, err
+			}
+			events.failed[it.SubscriptionID] = append(events.failed[it.SubscriptionID], *it)
 			addFailedSub(it.SubscriptionID)
 			sum.Failed++
 			continue
@@ -2213,12 +3159,21 @@ func (s *Service) syncOfflineTasksLocked(ctx context.Context) (OfflineSyncSummar
 			continue
 		}
 		if len(entries) == 0 {
-			if !found && time.Since(it.CreatedAt) > 24*time.Hour {
-				it.Status = "failed"
-				it.Error = "离线任务已消失且暂存目录为空"
-				_ = s.Store.PutRSSItem(ctx, it)
-				addFailedSub(it.SubscriptionID)
-				sum.Failed++
+			if !found && time.Since(it.CreatedAt) > 5*time.Minute {
+				_ = s.Pan.Delete(ctx, it.StageCID)
+				if it.SubscriptionID == "manual" {
+					_ = s.Store.DeleteRSSItem(ctx, it.ID)
+				} else {
+					it.Status = "failed"
+					it.StageCID = ""
+					it.Error = "离线任务已从 115 移除且暂存目录为空"
+					if err := s.Store.PutRSSItem(ctx, it); err != nil {
+						return sum, failedSubs, err
+					}
+					events.failed[it.SubscriptionID] = append(events.failed[it.SubscriptionID], *it)
+					addFailedSub(it.SubscriptionID)
+					sum.Failed++
+				}
 			}
 			continue
 		}
@@ -2371,6 +3326,66 @@ func truncateRunes(s string, max int) string {
 		return s
 	}
 	return string(r[:max])
+}
+
+func normalizeLocalMatchText(s string) string {
+	r := strings.NewReplacer(".", " ", "_", " ", "-", " ", "·", " ", "：", " ", ":", " ", "/", " ")
+	return strings.ToLower(strings.TrimSpace(strings.Join(strings.Fields(r.Replace(s)), " ")))
+}
+
+func matchesAnyLocalTerm(haystack string, terms []string) bool {
+	if len(terms) == 0 {
+		return true
+	}
+	lowHay := strings.ToLower(haystack)
+	normHay := normalizeLocalMatchText(haystack)
+	for _, term := range terms {
+		tLow := strings.ToLower(strings.TrimSpace(term))
+		if tLow != "" && strings.Contains(lowHay, tLow) {
+			return true
+		}
+		tNorm := normalizeLocalMatchText(term)
+		if tNorm != "" && strings.Contains(normHay, tNorm) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateTMDBSeasonAndEpisode(det *tmdb.Details, parsed ParsedRelease) string {
+	if det == nil || len(det.Seasons) == 0 || det.Kind != "tv" {
+		return ""
+	}
+	season := parsed.Season
+	if season <= 0 {
+		return ""
+	}
+	var matched *tmdb.SeasonSummary
+	for i := range det.Seasons {
+		if det.Seasons[i].Number == season {
+			matched = &det.Seasons[i]
+			break
+		}
+	}
+	if season > 1 && matched == nil {
+		return fmt.Sprintf("TMDB 无第 %d 季（如为分季发布请先配置季映射/集数偏移），已跳过以免触发 404", season)
+	}
+	if parsed.HasEpisode && parsed.Episode > 0 {
+		maxKnown := 0
+		if matched != nil && matched.EpisodeCount > maxKnown {
+			maxKnown = matched.EpisodeCount
+		}
+		if det.LastEpisode != nil && det.LastEpisode.Season == season && det.LastEpisode.Episode > maxKnown {
+			maxKnown = det.LastEpisode.Episode
+		}
+		if det.NextEpisode != nil && det.NextEpisode.Season == season && det.NextEpisode.Episode > maxKnown {
+			maxKnown = det.NextEpisode.Episode
+		}
+		if maxKnown > 0 && parsed.Episode > maxKnown+10 {
+			return fmt.Sprintf("解析集号 S%02dE%02d 超出 TMDB 已知总集数（%d 集），疑似季集对齐偏差，已拦截", season, parsed.Episode, maxKnown)
+		}
+	}
+	return ""
 }
 
 func IsNotFound(err error) bool {

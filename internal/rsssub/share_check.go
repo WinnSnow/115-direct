@@ -277,7 +277,10 @@ func CheckPublic115Share(ctx context.Context, client *http.Client, rawURL, fallb
 		if reason == "" {
 			reason = fmt.Sprintf("分享已失效 (errno=%d)", doc.Errno)
 		}
-		return ShareCheckStatus{InfoHash: key, Alive: false, Reason: reason, CheckedAt: now}, false
+		// Newly created shares temporarily return "正在生成文件快照": treat as not-ready AND transient
+		// so callers do NOT push prematurely to CMS and shareCache does NOT blacklist the link as dead.
+		isSnapshotPending := strings.Contains(reason, "快照")
+		return ShareCheckStatus{InfoHash: key, Alive: false, Reason: reason, CheckedAt: now}, isSnapshotPending
 	}
 	if s := int64(doc.Data.ShareInfo.ShareState); s != 0 && s != 1 {
 		reason := "链接已过期或已取消"

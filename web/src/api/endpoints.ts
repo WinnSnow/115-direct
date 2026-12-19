@@ -3,6 +3,7 @@ import type {
   AuditLog,
   BackupSnapshot,
   ClassificationConfig,
+  CMSJellyfinHealth,
   CMSPushHealth,
   CMSPushSummary,
   CMSRecord,
@@ -27,6 +28,7 @@ import type {
   LoggingSettings,
   ManagedUser,
   OfflineListResponse,
+  OfflineStatusFilter,
   OpenDeviceCodeResponse,
   OpenOAuthStatus,
   OrganizationOptions,
@@ -43,9 +45,15 @@ import type {
   PlaybackSettings,
   PlaybackStatsReport,
   ProxySettings,
+  QBConfig,
+  QBHealthResult,
+  QBTask,
+  QBTaskListResponse,
+  QBTaskStatusFilter,
   RecognitionCacheEntry,
   RecognitionSettings,
   RSSCheckSummary,
+  RSSCustomFeedHealth,
   RSSExternalSourcesConfig,
   RSSItemRecord,
   RSSOfflineSyncSummary,
@@ -425,7 +433,10 @@ export const schedulerApi = {
 }
 
 export const offlineApi = {
-  list: (page = 1) => apiRequest<OfflineListResponse>(`/api/v1/offline/tasks${qs({ page })}`),
+  list: (page = 1, status: OfflineStatusFilter = 'all', refresh = false) =>
+    apiRequest<OfflineListResponse>(
+      `/api/v1/offline/tasks${qs({ page, status, refresh: refresh ? 1 : undefined })}`,
+    ),
   add: (payload: { text?: string; urls?: string[]; target_cid?: string }) =>
     apiRequest<{ ok: boolean; submitted: number; hashes: string[]; target_cid: string }>('/api/v1/offline/tasks', {
       method: 'POST',
@@ -441,6 +452,51 @@ export const offlineApi = {
       method: 'POST',
       body: JSON.stringify({ scope }),
     }),
+}
+
+export const qbApi = {
+  getConfig: () => apiRequest<QBConfig>('/api/v1/qb/config'),
+  saveConfig: (payload: QBConfig) =>
+    apiRequest<QBConfig>('/api/v1/qb/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  testConnection: (draft?: Partial<QBConfig>) =>
+    apiRequest<QBHealthResult>('/api/v1/qb/test', {
+      method: 'POST',
+      body: JSON.stringify(draft || {}),
+    }),
+  listTasks: (status: QBTaskStatusFilter = 'all', sync = false) =>
+    apiRequest<QBTaskListResponse>(`/api/v1/qb/tasks${qs({ status, sync: sync ? 1 : undefined })}`),
+  addMagnets: (payload: { text?: string; urls?: string[]; target_cid?: string }) =>
+    apiRequest<{ ok: boolean; submitted: number; tasks: QBTask[] }>('/api/v1/qb/tasks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  uploadTorrent: (file: File, targetCID = '') => {
+    const fd = new FormData()
+    fd.append('file', file)
+    if (targetCID.trim()) fd.append('target_cid', targetCID.trim())
+    return apiRequest<{ ok: boolean; submitted: number; tasks: QBTask[] }>('/api/v1/qb/tasks', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  sync: () =>
+    apiRequest<{ ok: boolean; summary: { checked: number; adopted: number; enqueued: number; uploaded: number; cleaned: number; failed: number } }>(
+      '/api/v1/qb/sync',
+      { method: 'POST', body: '{}' },
+    ),
+  retryUpload: (hash: string) =>
+    apiRequest<{ ok: boolean; task: QBTask }>(`/api/v1/qb/tasks/${encodeURIComponent(hash)}/retry-upload`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  deleteTask: (hash: string, deleteFiles = true, removeRecord = false) =>
+    apiRequest<{ ok: boolean }>(
+      `/api/v1/qb/tasks/${encodeURIComponent(hash)}${qs({ delete_files: deleteFiles ? 1 : 0, remove_record: removeRecord ? 1 : 0 })}`,
+      { method: 'DELETE', body: '{}' },
+    ),
 }
 
 export const healthApi = {
@@ -541,6 +597,11 @@ export const rssApi = {
       method: 'POST',
       body: JSON.stringify({ url: url || '', token: token || '' }),
     }),
+  checkCustomFeed: (payload: { id?: string; url?: string; strip_trackers?: boolean }) =>
+    apiRequest<RSSCustomFeedHealth>('/api/v1/rss/custom-feed/check', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   checkCMS: (payload: {
     mode?: string
     url?: string
@@ -551,6 +612,11 @@ export const rssApi = {
     wecom_aes_key?: string
   }) =>
     apiRequest<CMSPushHealth>('/api/v1/rss/cms/check', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  checkCMSJellyfin: (payload: { url?: string; api_key?: string }) =>
+    apiRequest<CMSJellyfinHealth>('/api/v1/rss/cms/jellyfin/check', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -615,6 +681,31 @@ export const rssApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  submitQB: (payload: {
+    items: Array<{
+      kind?: 'magnet' | 'share115'
+      info_hash: string
+      title: string
+      magnet?: string
+      share_url?: string
+      share_code?: string
+      source?: string
+      season?: number
+      episode?: number
+      episode_end?: number
+      quality_label?: string
+      pub_date?: string
+    }>
+    tmdb_kind?: string
+    tmdb_id?: number
+    season?: number
+    auto_organize?: boolean
+    target_cid?: string
+  }) =>
+    apiRequest<{ ok: boolean; submitted: number; tasks: QBTask[] }>('/api/v1/rss/qb', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   listSubscriptions: () => apiRequest<{ items: RSSSubscription[] }>('/api/v1/rss/subscriptions'),
   createSubscription: (payload: {
     name?: string
@@ -639,7 +730,7 @@ export const rssApi = {
     skip_watched_upgrade?: boolean
     auto_organize?: boolean
     target_cid?: string
-    delivery_target?: '115' | 'cms'
+    delivery_target?: '115' | 'both' | 'cms'
     interval_minutes: number
     enabled?: boolean
     seed_mode?: 'skip_existing' | 'download_latest' | 'selected' | 'download_all'

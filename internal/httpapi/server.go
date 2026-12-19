@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -25,6 +26,7 @@ import (
 	"github.com/local/115-direct/internal/netproxy"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/pan115"
+	"github.com/local/115-direct/internal/qbit"
 	"github.com/local/115-direct/internal/rsssub"
 	"github.com/local/115-direct/internal/scheduler"
 	"github.com/local/115-direct/internal/store"
@@ -51,6 +53,7 @@ type Server struct {
 	Sync              *syncer.Service
 	Upload            *uploader.Service
 	RSS               *rsssub.Service
+	QB                *qbit.Service
 	Scheduler         *scheduler.Scheduler
 	Backup            *backup.Manager
 	CMS               *jellyfin.CMSRuntime
@@ -59,6 +62,9 @@ type Server struct {
 	MigrationReadOnly bool
 	STRMRoot          string
 	DataDir           string
+
+	offlineCacheMu sync.Mutex
+	offlineCache   *offlineListSnapshot
 }
 
 func (s *Server) audit(r *http.Request, category, message string) {
@@ -184,13 +190,22 @@ func (s *Server) Handler() http.Handler {
 		api.Get("/api/v1/rss/config", s.getRSSConfig)
 		api.Put("/api/v1/rss/config", s.saveRSSConfig)
 		api.Post("/api/v1/rss/pansou/check", s.checkPanSou)
+		api.Post("/api/v1/rss/custom-feed/check", s.checkCustomRSSFeed)
 		api.Post("/api/v1/rss/cms/check", s.checkCMSPush)
+		api.Post("/api/v1/rss/cms/jellyfin/check", s.checkCMSJellyfin)
 		api.Post("/api/v1/rss/cms/push", s.pushToCMS)
 		api.Get("/api/v1/wecom/apps", s.listWecomApps)
 		api.Post("/api/v1/wecom/push", s.pushWecomMessage)
 		api.Post("/api/v1/rss/search", s.searchRSS)
 		api.Post("/api/v1/rss/check-shares", s.checkRSSShares)
 		api.Post("/api/v1/rss/offline", s.submitRSSOffline)
+		api.Post("/api/v1/rss/qb", s.submitRSSQB)
+		api.Get("/api/v1/qb/config", s.getQBConfig)
+		api.Get("/api/v1/qb/tasks", s.listQBTasks)
+		api.Post("/api/v1/qb/tasks", s.addQBTasks)
+		api.Post("/api/v1/qb/sync", s.syncQBTasks)
+		api.Post("/api/v1/qb/tasks/{hash}/retry-upload", s.retryQBUpload)
+		api.Delete("/api/v1/qb/tasks/{hash}", s.deleteQBTask)
 		api.Get("/api/v1/rss/subscriptions", s.listRSSSubscriptions)
 		api.Post("/api/v1/rss/subscriptions", s.createRSSSubscription)
 		api.Put("/api/v1/rss/subscriptions/{id}", s.updateRSSSubscription)
@@ -229,6 +244,8 @@ func (s *Server) Handler() http.Handler {
 			admin.Get("/api/v1/115/qr/{id}", s.pollQR)
 			admin.Get("/api/v1/115/open/oauth", s.openOAuthStatus)
 			admin.Put("/api/v1/115/open/oauth", s.saveOpenOAuth)
+			admin.Put("/api/v1/qb/config", s.saveQBConfig)
+			admin.Post("/api/v1/qb/test", s.testQBConnection)
 			admin.Delete("/api/v1/115/open/oauth", s.deleteOpenOAuth)
 			admin.Post("/api/v1/115/open/oauth/device", s.startOpenOAuthDevice)
 			admin.Post("/api/v1/115/open/oauth/device/token", s.exchangeOpenOAuthDevice)

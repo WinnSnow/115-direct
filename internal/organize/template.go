@@ -94,10 +94,10 @@ func (o Options) Validate() error {
 	if !validPolicy(o.DeletePolicy) || !validPolicy(o.RetirePolicy) {
 		return fmt.Errorf("删除策略无效")
 	}
-	if o.ReceiveCleanupMode != "disabled" && o.ReceiveCleanupMode != "after_days" {
+	if o.ReceiveCleanupMode != "disabled" && o.ReceiveCleanupMode != "after_days" && o.ReceiveCleanupMode != "immediate" {
 		return fmt.Errorf("接收目录清理策略无效")
 	}
-	if o.ReceiveCleanupDays < 1 || o.ReceiveCleanupDays > 3650 {
+	if o.ReceiveCleanupMode == "after_days" && (o.ReceiveCleanupDays < 1 || o.ReceiveCleanupDays > 3650) {
 		return fmt.Errorf("接收目录清理天数须为1至3650天")
 	}
 	r, err := regexp.Compile(o.EpisodeRegex)

@@ -72,6 +72,7 @@ type SubscriptionProgress struct {
 type SubscriptionWithProgress struct {
 	store.RSSSubscription
 	Progress *SubscriptionProgress `json:"progress,omitempty"`
+	Schedule *ScheduleState        `json:"schedule,omitempty"`
 }
 
 type RSSItemWithProgress struct {
@@ -271,7 +272,7 @@ func (s *Service) fetchTMDBDetailsMap(ctx context.Context, subs []store.RSSSubsc
 			defer func() { <-sem }()
 			tCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
-			if det, err := s.TMDB.Details(tCtx, rk.kind, rk.id); err == nil && det != nil {
+			if det, err := s.tmdbDetailsFresh(tCtx, rk.kind, rk.id, tmdbScheduleCacheMaxAge); err == nil && det != nil {
 				mu.Lock()
 				out[rk.key] = det
 				mu.Unlock()
@@ -339,12 +340,13 @@ func (s *Service) ListSubscriptionsWithProgress(ctx context.Context) ([]Subscrip
 				sub.Enabled = false
 				sub.LastStatus = "completed"
 				sub.LastMessage = "已全部完结入库，自动归入已完成订阅"
-				_ = s.Store.PutRSSSubscription(ctx, &sub)
+				_ = s.Store.ArchiveRSSSubscription(ctx, sub.ID, sub.LastMessage)
 			}
 		}
 		out = append(out, SubscriptionWithProgress{
 			RSSSubscription: sub,
 			Progress:        prog,
+			Schedule:        s.ScheduleFor(ctx, &sub, subItems[i], links, det, time.Now()),
 		})
 	}
 	return out, nil
@@ -683,6 +685,20 @@ func buildSubscriptionProgressFull(sub *store.RSSSubscription, items []store.RSS
 	for _, s := range seasons {
 		airedMax := maxEpBySeason[s]
 		tmdbPlanned := tmdbTotalBySeason[s]
+		// Prevent a single misaligned RSS item (e.g. S01E163) from inflating airedMax
+		// and fabricating dozens of phantom missing episodes when TMDB knows the season bound.
+		if airedCap := max(tmdbPlanned, tmdbAiredBySeason[s]); airedCap > 0 && airedMax > airedCap+10 {
+			hasOrganizedAbove := false
+			for epNum, cell := range bySeason[s] {
+				if epNum > airedCap+10 && cell != nil && cell.status == "organized" {
+					hasOrganizedAbove = true
+					break
+				}
+			}
+			if !hasOrganizedAbove {
+				airedMax = airedCap
+			}
+		}
 		if tmdbPlanned < airedMax {
 			tmdbPlanned = airedMax
 		}
@@ -836,6 +852,17 @@ func buildSubscriptionProgressFull(sub *store.RSSSubscription, items []store.RSS
 	}
 	prog.ActiveSummary = strings.Join(activeParts, " · ")
 	prog.Lifecycle = classifyLifecycle(sub, prog)
+	// Keep actively chasing ongoing shows in "subscribing" if the only missing episode
+	// is the brand-new episode that aired within the last 48 hours.
+	if prog.Lifecycle == "incomplete" && prog.FailedEpisodes == 0 && sub.LastStatus != "error" && sub.Enabled && !prog.TMDBEnded && prog.MissingEpisodes == 1 && det != nil && det.LastEpisode != nil && det.LastEpisode.Season > 0 && det.LastEpisode.Episode > 0 {
+		if airStr := strings.TrimSpace(det.LastEpisode.AirDate); airStr != "" {
+			if airTime, pErr := time.Parse("2006-01-02", airStr); pErr == nil && time.Since(airTime) >= 0 && time.Since(airTime) <= 48*time.Hour {
+				if cell := bySeason[det.LastEpisode.Season][det.LastEpisode.Episode]; cell == nil || cell.status == "missing" {
+					prog.Lifecycle = "subscribing"
+				}
+			}
+		}
+	}
 	return prog
 }
 

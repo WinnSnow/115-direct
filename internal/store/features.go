@@ -227,18 +227,27 @@ type CacheEntry struct {
 }
 
 func (s *Store) Cached(ctx context.Context, key string) ([]byte, bool, error) {
+	return s.CachedMaxAge(ctx, key, 0)
+}
+
+func (s *Store) CachedMaxAge(ctx context.Context, key string, maxAge time.Duration) ([]byte, bool, error) {
 	if !s.CacheOptions(ctx).Enabled {
 		return nil, false, nil
 	}
 	var raw []byte
-	err := s.db.QueryRowContext(ctx, `SELECT body FROM recognition_cache WHERE key=? AND expires_at>?`, key, time.Now().UTC()).Scan(&raw)
+	var createdAt time.Time
+	now := time.Now().UTC()
+	err := s.db.QueryRowContext(ctx, `SELECT body, created_at FROM recognition_cache WHERE key=? AND expires_at>?`, key, now).Scan(&raw, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE recognition_cache SET hits=hits+1,last_used_at=? WHERE key=?`, time.Now().UTC(), key)
+	if maxAge > 0 && !createdAt.IsZero() && now.Sub(createdAt) > maxAge {
+		return nil, false, nil
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE recognition_cache SET hits=hits+1,last_used_at=? WHERE key=?`, now, key)
 	return raw, true, err
 }
 func (s *Store) PutCached(ctx context.Context, key, kind, label string, raw []byte) error {

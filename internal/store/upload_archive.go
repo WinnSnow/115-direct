@@ -9,8 +9,10 @@ import (
 	"time"
 )
 
+// Local registration can dispatch an organizer just before the uploader marks
+// the task complete. At that point the durable remote receipt is available.
 func (s *Store) UploadedSource(ctx context.Context, remoteID string) (*UploadTask, error) {
-	return scanUploadTask(s.db.QueryRowContext(ctx, `SELECT id,local_path,target_cid,filename,size,sha1,pre_sha1,channel,status,remote_id,pick_code,rapid,attempts,error,created_at,updated_at,finished_at FROM upload_tasks WHERE remote_id=? AND status='completed' ORDER BY created_at DESC LIMIT 1`, remoteID))
+	return scanUploadTask(s.db.QueryRowContext(ctx, `SELECT id,local_path,target_cid,filename,size,sha1,pre_sha1,channel,status,remote_id,pick_code,rapid,attempts,error,created_at,updated_at,finished_at FROM upload_tasks WHERE remote_id=? AND (status='completed' OR (status='uploading' AND finished_at IS NOT NULL)) ORDER BY created_at DESC LIMIT 1`, remoteID))
 }
 
 // Transfer the unpublished playback identity to its verified classification

@@ -32,8 +32,9 @@ type RSSSubscription struct {
 	SkipWatchedUpgrade bool       `json:"skip_watched_upgrade"`
 	AutoOrganize       bool       `json:"auto_organize"`
 	TargetCID       string     `json:"target_cid,omitempty"`
-	DeliveryTarget  string     `json:"delivery_target,omitempty"` // "115" (default) | "cms"
+	DeliveryTarget  string     `json:"delivery_target,omitempty"` // "115" (default) | "both" | "cms"
 	IntervalMinutes int        `json:"interval_minutes"`
+	SmartSchedule   bool       `json:"smart_schedule"`
 	Enabled         bool       `json:"enabled"`
 	LastCheckedAt   *time.Time `json:"last_checked_at,omitempty"`
 	LastNewCount    int        `json:"last_new_count"`
@@ -102,7 +103,7 @@ const rssSubColumns = `id, name, query, sources, custom_url,
 	exclude_batch, include_regex, exclude_regex, tmdb_kind,
 	tmdb_id, tmdb_title, source_season, season, episode_offset,
 	skip_in_library, allow_upgrade, skip_watched_upgrade, auto_organize, target_cid,
-	delivery_target, interval_minutes, enabled, last_checked_at, last_new_count,
+	delivery_target, interval_minutes, smart_schedule, enabled, last_checked_at, last_new_count,
 	last_status, last_message, created_at, updated_at`
 
 func (s *Store) migrateRSSColumns() error {
@@ -114,6 +115,7 @@ func (s *Store) migrateRSSColumns() error {
 	hasSourceSeason := false
 	hasDeliveryTarget := false
 	hasSkipWatchedUpgrade := false
+	hasSmartSchedule := false
 	for rows.Next() {
 		var cid int
 		var name, ctype string
@@ -130,6 +132,8 @@ func (s *Store) migrateRSSColumns() error {
 			hasDeliveryTarget = true
 		case "skip_watched_upgrade":
 			hasSkipWatchedUpgrade = true
+		case "smart_schedule":
+			hasSmartSchedule = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -147,6 +151,11 @@ func (s *Store) migrateRSSColumns() error {
 	}
 	if !hasSkipWatchedUpgrade {
 		if _, err := s.db.Exec(`ALTER TABLE rss_subscriptions ADD COLUMN skip_watched_upgrade BOOLEAN NOT NULL DEFAULT 1`); err != nil {
+			return err
+		}
+	}
+	if !hasSmartSchedule {
+		if _, err := s.db.Exec(`ALTER TABLE rss_subscriptions ADD COLUMN smart_schedule BOOLEAN NOT NULL DEFAULT 1`); err != nil {
 			return err
 		}
 	}
@@ -169,7 +178,7 @@ func (s *Store) PutRSSSubscription(ctx context.Context, sub *RSSSubscription) er
 		sub.DeliveryTarget = "115"
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO rss_subscriptions(`+rssSubColumns+`)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 			name=excluded.name,
 			query=excluded.query,
@@ -195,6 +204,7 @@ func (s *Store) PutRSSSubscription(ctx context.Context, sub *RSSSubscription) er
 			target_cid=excluded.target_cid,
 			delivery_target=excluded.delivery_target,
 			interval_minutes=excluded.interval_minutes,
+			smart_schedule=excluded.smart_schedule,
 			enabled=excluded.enabled,
 			last_checked_at=excluded.last_checked_at,
 			last_new_count=excluded.last_new_count,
@@ -206,9 +216,29 @@ func (s *Store) PutRSSSubscription(ctx context.Context, sub *RSSSubscription) er
 		sub.ExcludeBatch, sub.IncludeRegex, sub.ExcludeRegex, sub.TMDBKind,
 		sub.TMDBID, sub.TMDBTitle, sub.SourceSeason, sub.Season, sub.EpisodeOffset,
 		sub.SkipInLibrary, sub.AllowUpgrade, sub.SkipWatchedUpgrade, sub.AutoOrganize, sub.TargetCID,
-		sub.DeliveryTarget, sub.IntervalMinutes, sub.Enabled, sub.LastCheckedAt, sub.LastNewCount,
+		sub.DeliveryTarget, sub.IntervalMinutes, sub.SmartSchedule, sub.Enabled, sub.LastCheckedAt, sub.LastNewCount,
 		sub.LastStatus, sub.LastMessage, sub.CreatedAt, sub.UpdatedAt,
 	)
+	return err
+}
+
+// UpdateRSSCheckResult keeps a slow search from restoring the source list and
+// other rules it read before the user edited (or deleted) the subscription.
+func (s *Store) UpdateRSSCheckResult(ctx context.Context, sub *RSSSubscription) error {
+	sub.UpdatedAt = time.Now().UTC()
+	_, err := s.db.ExecContext(ctx, `UPDATE rss_subscriptions SET
+		last_checked_at=?, last_new_count=?, last_status=?, last_message=?, updated_at=?
+		WHERE id=? AND last_status != 'completed'`,
+		sub.LastCheckedAt, sub.LastNewCount, sub.LastStatus, sub.LastMessage, sub.UpdatedAt, sub.ID)
+	return err
+}
+
+// Progress is computed from a snapshot and may finish after a source edit.
+func (s *Store) ArchiveRSSSubscription(ctx context.Context, id, message string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE rss_subscriptions SET
+		enabled=0, last_status='completed', last_message=?, updated_at=?
+		WHERE id=? AND enabled=1 AND last_status NOT IN ('completed', 'reopened')`,
+		message, time.Now().UTC(), id)
 	return err
 }
 
@@ -297,7 +327,7 @@ func scanRSSSubscription(sc subscriptionScanner) (*RSSSubscription, error) {
 		&sub.ExcludeBatch, &sub.IncludeRegex, &sub.ExcludeRegex, &sub.TMDBKind,
 		&sub.TMDBID, &sub.TMDBTitle, &sub.SourceSeason, &sub.Season, &sub.EpisodeOffset,
 		&sub.SkipInLibrary, &sub.AllowUpgrade, &sub.SkipWatchedUpgrade, &sub.AutoOrganize, &sub.TargetCID,
-		&sub.DeliveryTarget, &sub.IntervalMinutes, &sub.Enabled, &checked, &sub.LastNewCount,
+		&sub.DeliveryTarget, &sub.IntervalMinutes, &sub.SmartSchedule, &sub.Enabled, &checked, &sub.LastNewCount,
 		&sub.LastStatus, &sub.LastMessage, &sub.CreatedAt, &sub.UpdatedAt,
 	); err != nil {
 		return nil, err
@@ -517,11 +547,63 @@ func (s *Store) DeleteRSSItem(ctx context.Context, id string) error {
 	return err
 }
 
+// ListPendingRSSItemsByHashes returns queued/downloading rss_items rows matching the
+// given info hashes so callers can inspect or clean up their staging directories.
+func (s *Store) ListPendingRSSItemsByHashes(ctx context.Context, hashes []string) ([]RSSItem, error) {
+	out := []RSSItem{}
+	for _, h := range hashes {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" {
+			continue
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT `+rssItemColumns+` FROM rss_items WHERE lower(info_hash)=? AND status IN ('queued','downloading')`, h)
+		if err != nil {
+			return out, err
+		}
+		items, scanErr := scanRSSItems(rows)
+		_ = rows.Close()
+		if scanErr != nil {
+			return out, scanErr
+		}
+		out = append(out, items...)
+	}
+	return out, nil
+}
+
+// DeletePendingRSSItemsByHashes removes queued/downloading rss_items rows matching the
+// given info hashes (e.g. when the user deletes stalled 115 offline tasks), so those
+// releases immediately become actionable again in resource search.
+func (s *Store) DeletePendingRSSItemsByHashes(ctx context.Context, hashes []string) (int64, error) {
+	var total int64
+	for _, h := range hashes {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" {
+			continue
+		}
+		res, err := s.db.ExecContext(ctx, `DELETE FROM rss_items WHERE lower(info_hash)=? AND status IN ('queued','downloading')`, h)
+		if err != nil {
+			return total, err
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			total += n
+		}
+	}
+	return total, nil
+}
+
+func (s *Store) GetRSSItemByHash(ctx context.Context, subID, hash string) (*RSSItem, error) {
+	return s.getRSSItem(ctx, "subscription_id=? AND info_hash=?", subID, strings.ToLower(strings.TrimSpace(hash)))
+}
+
 func (s *Store) GetRSSItemByJobID(ctx context.Context, jobID string) (*RSSItem, error) {
 	if strings.TrimSpace(jobID) == "" {
 		return nil, sql.ErrNoRows
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, subscription_id, info_hash, title, magnet, source, season, episode, episode_end, quality_label, status, stage_cid, job_id, error, pub_date, created_at, updated_at FROM rss_items WHERE job_id=? ORDER BY updated_at DESC LIMIT 1`, jobID)
+	return s.getRSSItem(ctx, "job_id=?", jobID)
+}
+
+func (s *Store) getRSSItem(ctx context.Context, condition string, args ...any) (*RSSItem, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+rssItemColumns+` FROM rss_items WHERE `+condition+` ORDER BY updated_at DESC LIMIT 1`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -555,4 +637,17 @@ func scanRSSItems(rows *sql.Rows) ([]RSSItem, error) {
 		items = append(items, it)
 	}
 	return items, rows.Err()
+}
+
+// RSSSubscriptionIDByJobID returns the subscription ID owning the given organize job_id, if any.
+func (s *Store) RSSSubscriptionIDByJobID(ctx context.Context, jobID string) (string, error) {
+	if strings.TrimSpace(jobID) == "" {
+		return "", nil
+	}
+	var subID string
+	err := s.db.QueryRowContext(ctx, `SELECT subscription_id FROM rss_items WHERE job_id=? LIMIT 1`, jobID).Scan(&subID)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return subID, err
 }

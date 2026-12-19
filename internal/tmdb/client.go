@@ -271,6 +271,10 @@ func (c *Client) DiscoverList(ctx context.Context, category string, page int) ([
 }
 
 func (c *Client) Details(ctx context.Context, kind string, id int64) (*Details, error) {
+	return c.DetailsFresh(ctx, kind, id, 0)
+}
+
+func (c *Client) DetailsFresh(ctx context.Context, kind string, id int64, maxAge time.Duration) (*Details, error) {
 	if (kind != "movie" && kind != "tv") || id <= 0 {
 		return nil, fmt.Errorf("invalid TMDB kind")
 	}
@@ -321,7 +325,7 @@ func (c *Client) Details(ctx context.Context, kind string, id int64) (*Details, 
 			Name string `json:"name"`
 		} `json:"genres"`
 	}
-	if err := c.get(ctx, "/"+kind+"/"+strconv.FormatInt(id, 10), url.Values{"language": {"zh-CN"}}, &response); err != nil {
+	if err := c.getWithMaxAge(ctx, "/"+kind+"/"+strconv.FormatInt(id, 10), url.Values{"language": {"zh-CN"}}, maxAge, &response); err != nil {
 		return nil, err
 	}
 	title, original, date := response.Title, response.OriginalTitle, response.ReleaseDate
@@ -677,11 +681,15 @@ type SeasonDetails struct {
 }
 
 func (c *Client) Season(ctx context.Context, id int64, number int) (*SeasonDetails, error) {
+	return c.SeasonFresh(ctx, id, number, 0)
+}
+
+func (c *Client) SeasonFresh(ctx context.Context, id int64, number int, maxAge time.Duration) (*SeasonDetails, error) {
 	if id <= 0 || number < 0 || number > 99 {
 		return nil, fmt.Errorf("invalid TMDB season")
 	}
 	var result SeasonDetails
-	err := c.get(ctx, fmt.Sprintf("/tv/%d/season/%d", id, number), url.Values{"language": {"zh-CN"}}, &result)
+	err := c.getWithMaxAge(ctx, fmt.Sprintf("/tv/%d/season/%d", id, number), url.Values{"language": {"zh-CN"}}, maxAge, &result)
 	if err == nil && result.Number != number {
 		return nil, fmt.Errorf("invalid TMDB season response")
 	}
@@ -782,13 +790,17 @@ func (c *Client) getUncached(ctx context.Context, path string, params url.Values
 }
 
 func (c *Client) get(ctx context.Context, path string, params url.Values, out any) error {
+	return c.getWithMaxAge(ctx, path, params, 0, out)
+}
+
+func (c *Client) getWithMaxAge(ctx context.Context, path string, params url.Values, maxAge time.Duration, out any) error {
 	token, err := c.Token(ctx)
 	if err != nil || strings.TrimSpace(token) == "" {
 		return fmt.Errorf("TMDB token is not configured")
 	}
 	key := c.cacheKey(path, params)
 	if c.Cache != nil {
-		if raw, hit, err := c.Cache.Cached(ctx, key); err == nil && hit {
+		if raw, hit, err := c.Cache.CachedMaxAge(ctx, key, maxAge); err == nil && hit {
 			if err := json.Unmarshal(raw, out); err == nil {
 				c.Cache.Log(ctx, "recognition", "debug", "TMDB缓存命中 "+path+" · "+params.Get("query"))
 				return nil

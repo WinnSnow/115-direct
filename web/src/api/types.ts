@@ -347,6 +347,16 @@ export interface UploadSession {
   expires_at?: string
 }
 
+export interface UploadProgress {
+  stage: 'queued' | 'checking' | 'transferring' | 'confirming' | 'registering' | 'completed' | 'failed' | 'registration_failed'
+  method?: 'rapid' | 'multipart' | 'direct' | 'mixed'
+  channel?: string
+  uploaded_bytes: number
+  total_bytes: number
+  bytes_per_second: number
+  completed_files: number
+}
+
 export interface UploadTask {
   id: string
   local_path?: string
@@ -359,6 +369,7 @@ export interface UploadTask {
   remote_id?: string
   pick_code?: string
   rapid?: boolean
+  upload_progress?: UploadProgress
   attempts?: number
   error?: string
   created_at: string
@@ -461,7 +472,7 @@ export interface OrganizationOptions {
   tv_version_policy: string
   delete_policy: 'output' | 'local' | 'chain'
   retire_policy: 'output' | 'local' | 'chain'
-  receive_cleanup_mode: 'disabled' | 'after_days'
+  receive_cleanup_mode: 'disabled' | 'immediate' | 'after_days'
   receive_cleanup_days: number
   movie_template: string
   tv_template: string
@@ -531,6 +542,9 @@ export interface WeComExtraApp {
   alert_playback_fail?: boolean
   alert_organize_fail?: boolean
   notify_ingest_done?: boolean
+  alert_download_fail?: boolean
+  notify_qb_download_done?: boolean
+  notify_qb_upload_done?: boolean
 }
 
 export interface WeComAppInfo {
@@ -565,6 +579,9 @@ export interface WeComSettings {
   alert_playback_fail?: boolean
   alert_organize_fail?: boolean
   notify_ingest_done?: boolean
+  alert_download_fail?: boolean
+  notify_qb_download_done?: boolean
+  notify_qb_upload_done?: boolean
   extra_apps?: WeComExtraApp[]
 }
 
@@ -625,14 +642,104 @@ export interface OfflineTask {
   updated_at?: string
 }
 
+export type OfflineStatusFilter = 'active' | 'completed' | 'failed' | 'all'
+
+export interface OfflineTaskCounts {
+  all: number
+  active: number
+  completed: number
+  failed: number
+}
+
 export interface OfflineListResponse {
   tasks: OfflineTask[]
   total: number
+  filtered_total?: number
   count: number
   page: number
   page_count: number
   quota: number
   default_cid?: string
+  status?: OfflineStatusFilter
+  counts?: OfflineTaskCounts
+  truncated?: boolean
+}
+
+export type QBTaskStatusFilter = 'downloading' | 'uploading' | 'uploaded' | 'cleaned' | 'failed' | 'all'
+
+export interface QBConfig {
+  enabled: boolean
+  url: string
+  username: string
+  password?: string
+  has_password?: boolean
+  tag: string
+  category: string
+  remote_download_dir: string
+  local_download_dir: string
+  auto_upload: boolean
+  cleanup_after_hours: number
+  fallback_from_115: boolean
+  fallback_after_minutes: number
+}
+
+export interface QBHealthResult {
+  ok: boolean
+  version?: string
+  tag?: string
+  category?: string
+  local_dir?: string
+  local_dir_ok: boolean
+  local_dir_message?: string
+  active_torrents: number
+  error?: string
+}
+
+export interface QBTask {
+  hash: string
+  title: string
+  source?: string
+  subscription_id?: string
+  tag: string
+  category?: string
+  remote_path?: string
+  local_path?: string
+  target_cid?: string
+  size_bytes: number
+  progress: number
+  qb_state?: string
+  dlspeed: number
+  upspeed: number
+  ratio: number
+  status: 'downloading' | 'uploading' | 'uploaded' | 'cleaned' | 'failed'
+  upload_task_ids?: string[]
+  upload_progress?: UploadProgress
+  uploaded_files: number
+  total_files: number
+  error?: string
+  completed_at?: string
+  uploaded_at?: string
+  cleanup_at?: string
+  cleaned_at?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface QBTaskCounts {
+  all: number
+  downloading: number
+  uploading: number
+  uploaded: number
+  cleaned: number
+  failed: number
+}
+
+export interface QBTaskListResponse {
+  tasks: QBTask[]
+  counts: QBTaskCounts
+  status?: QBTaskStatusFilter
+  config?: QBConfig
+  sync_error?: string
 }
 
 export interface MissingEpisodeGroup {
@@ -845,11 +952,35 @@ export interface RSSParsedRelease {
   quality_label?: string
 }
 
+export interface RSSCustomFeed {
+  id: string
+  name: string
+  url: string
+  enabled: boolean
+  default_enabled: boolean
+  strip_trackers: boolean
+  has_secret_url?: boolean
+}
+
+export interface RSSCustomFeedHealth {
+  ok: boolean
+  id?: string
+  name?: string
+  url?: string
+  count: number
+  direct_hash_count: number
+  deferred_count: number
+  elapsed_ms: number
+  sample_titles?: string[]
+  error?: string
+}
+
 export interface RSSExternalSourcesConfig {
   pansou_enabled: boolean
   pansou_url: string
   pansou_token?: string
   tg_channels: string[]
+  custom_feeds?: RSSCustomFeed[]
   ad_block_words: string[]
   cms_enabled?: boolean
   cms_mode?: 'wecom_forward' | 'open_api'
@@ -859,6 +990,22 @@ export interface RSSExternalSourcesConfig {
   cms_wecom_corp_id?: string
   cms_wecom_token?: string
   cms_wecom_aes_key?: string
+  cms_auto_sync_enabled?: boolean
+  cms_jellyfin_url?: string
+  cms_jellyfin_api_key?: string
+}
+
+export interface CMSJellyfinHealth {
+  ok: boolean
+  url: string
+  server_name?: string
+  version?: string
+  movie_count?: number
+  series_count?: number
+  episode_count?: number
+  latency_ms?: number
+  message?: string
+  error?: string
 }
 
 export interface PanSouHealth {
@@ -902,8 +1049,12 @@ export interface RSSShareCheckStatus {
   alive: boolean
   reason?: string
   title?: string
+  top_names?: string[]
+  child_names?: string[]
   detected_resolution?: number
   children_probed?: boolean
+  probed_episodes?: Array<{ season: number; episode: number }>
+  probed_episodes_complete?: boolean
   checked_at: string
 }
 
@@ -912,6 +1063,7 @@ export interface RSSSearchItem {
   info_hash: string
   title: string
   magnet?: string
+  deferred_torrent?: boolean
   share_url?: string
   share_code?: string
   link?: string
@@ -1063,8 +1215,9 @@ export interface RSSSubscription {
   skip_watched_upgrade?: boolean
   auto_organize: boolean
   target_cid?: string
-  delivery_target?: '115' | 'cms'
+  delivery_target?: '115' | 'both' | 'cms'
   interval_minutes: number
+  smart_schedule?: boolean
   enabled: boolean
   last_checked_at?: string
   last_new_count: number
@@ -1076,6 +1229,16 @@ export interface RSSSubscription {
   organized_count?: number
   tracked_count?: number
   progress?: RSSSubscriptionProgress
+  schedule?: RSSSubscriptionSchedule
+}
+
+export interface RSSSubscriptionSchedule {
+  mode: 'smart_waiting' | 'smart_window' | 'smart_backoff' | 'smart_upgrade' | 'smart_tba' | 'completed' | 'fixed' | 'paused'
+  due: boolean
+  next_check_at?: string
+  next_air_date?: string
+  next_air_label?: string
+  reason?: string
 }
 
 export interface RSSItemRecord {

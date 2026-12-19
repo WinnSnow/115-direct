@@ -108,3 +108,144 @@ func TestWeComCommandsAndAlertCooldown(t *testing.T) {
 		t.Fatalf("expected fresh alert cooldown timestamp, got %v", ts)
 	}
 }
+
+func TestTransferAlertPreferences(t *testing.T) {
+	cfg := Config{Enabled: true}
+	extra := ExtraApp{Enabled: true}
+	for _, cat := range []string{"qb_download_done", "qb_upload_done", "download_fail"} {
+		if AlertEnabled(cfg, cat) != (cat == "download_fail") || AlertEnabled(extra.AsConfig(""), cat) {
+			t.Fatalf("unexpected default for %s", cat)
+		}
+	}
+	cfg.AlertOrganizeFail = boolPtr(false)
+	if AlertEnabled(cfg, "download_fail") {
+		t.Fatal("ignored previous failure opt-out")
+	}
+	cfg.NotifyQBDownloadDone = true
+	extra.NotifyQBUploadDone = true
+	extra.AlertDownloadFail = boolPtr(true)
+	cfg.ExtraApps = []ExtraApp{extra}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored Config
+	if err := json.Unmarshal(raw, &restored); err != nil {
+		t.Fatal(err)
+	}
+	child := restored.ExtraApps[0].AsConfig("")
+	if !AlertEnabled(restored, "qb_download_done") || AlertEnabled(restored, "qb_upload_done") || !AlertEnabled(child, "qb_upload_done") || AlertEnabled(child, "qb_download_done") || !AlertEnabled(child, "download_fail") {
+		t.Fatal("independent preferences lost")
+	}
+}
+
+func TestNoticeRoutingAndAmbiguousReply(t *testing.T) {
+	ctx := t.Context()
+	st := callbackStore(t)
+	cfg := Config{Enabled: true, CorpID: "primary", AgentID: "100", Secret: "stub", NotifyQBDownloadDone: true, ExtraApps: []ExtraApp{{ID: "backup", Name: "推送", Enabled: true, CorpID: "backup", AgentID: "101", Secret: "stub", NotifyQBUploadDone: true}}}
+	h := NewHandler(st, organize.NewService(st, nil, nil, nil, organize.DirectoryConfig{}), func(context.Context) (Config, error) { return cfg, nil })
+	var messages []string
+	h.HTTP = &http.Client{Transport: messageTransport(func(r *http.Request) (*http.Response, error) {
+		body := `{"access_token":"stub","expires_in":7200}`
+		if r.URL.Path == "/cgi-bin/message/send" {
+			var payload struct {
+				AgentID string `json:"agentid"`
+				Text    struct{ Content string }
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatal(err)
+			}
+			messages = append(messages, payload.AgentID+" "+payload.Text.Content)
+			body = `{"errcode":0}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	h.NotifyAlert(ctx, "qb_download_done", "download", "qB 下载完成", "《塔尔萨之王》")
+	h.NotifyAlert(ctx, "qb_upload_done", "upload", "已上传至 115", "《塔尔萨之王》")
+	if len(messages) != 2 || messages[0] != "100 【115 Direct · qB 下载完成】\n《塔尔萨之王》" || messages[1] != "101 【115 Direct · 已上传至 115】\n《塔尔萨之王》" {
+		t.Fatal(messages)
+	}
+	for _, id := range []string{"job111", "job222", "job333"} {
+		job := &store.TransferJob{ID: id, Title: "沙丘", Source: "wecom", Sender: "alice", Status: "waiting_match", Candidates: json.RawMessage(`[{"id":841,"kind":"movie","title":"沙丘"}]`)}
+		if id == "job333" {
+			job.Sender = "bob"
+		}
+		if err := st.CreateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpdateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.handleCommand(ctx, "alice", "1")
+	h.handleCommand(ctx, "alice", "确认 job333 1")
+	if len(messages) != 4 || !strings.Contains(messages[2], "确认 job111 1") || !strings.Contains(messages[2], "确认 job222 1") || strings.Contains(messages[2], "job333") || !strings.Contains(messages[3], "未找到匹配任务") {
+		t.Fatal(messages)
+	}
+	if err := h.SendTestAlert(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(messages[4], "【115 Direct · 推送测试成功】\n主应用 · 全部成员") {
+		t.Fatal(messages[4])
+	}
+}
+
+func TestNamedSubscriptionsAndStatus(t *testing.T) {
+	ctx := t.Context()
+	st := callbackStore(t)
+	checked := time.Date(2026, 12, 18, 17, 40, 0, 0, time.Local)
+	sub := &store.ShareSubscription{ID: "s1", Name: "塔尔萨之王 · 4K", ShareURL: "https://example.invalid/secret", LastCheckedAt: &checked, LastStatus: "updated", IntervalMinutes: 60, Enabled: true}
+	if err := st.PutSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handler{Store: st}
+	list := h.subscriptionsSnapshot(ctx)
+	if !strings.Contains(list, "《塔尔萨之王》 · 4K · 已启用") || !strings.Contains(list, "17:40 · 有更新") || strings.Contains(list, "secret") {
+		t.Fatal(list)
+	}
+	status := h.SystemStatus(ctx, "115 正常", 36)
+	if !strings.Contains(status, "分享追更已启用 1/1 项") || !strings.Contains(status, "近期直链跳转 36 次") {
+		t.Fatal(status)
+	}
+}
+
+func TestUploadNoticeAudit(t *testing.T) {
+	ctx := t.Context()
+	st := callbackStore(t)
+	cfg := Config{Enabled: true, AgentID: "100", Secret: "fixture-secret", AlertUsers: []string{"private-user"}}
+	h := NewHandler(st, nil, func(context.Context) (Config, error) { return cfg, nil })
+	sends := 0
+	reply := ""
+	h.HTTP = &http.Client{Transport: messageTransport(func(r *http.Request) (*http.Response, error) {
+		body := `{"access_token":"fixture-token","expires_in":7200}`
+		if r.URL.Path == "/cgi-bin/message/send" {
+			sends++
+			body = reply
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	for _, tc := range []struct {
+		response, expected string
+	}{
+		{"", "已跳过推送"},
+		{`{"errcode":0}`, "接口已接受推送"},
+		{`{"errcode":60020,"errmsg":"restricted"}`, "推送失败"},
+		{`{"errcode":0,"invaliduser":"private-user"}`, "接收人无效"},
+		{`{}`, "未确认接收消息"},
+	} {
+		reply = tc.response
+		cfg.NotifyQBUploadDone = reply != ""
+		h.NotifyAlert(ctx, "qb_upload_done", "upload:abcd", "已上传至 115", "《测试剧》第 1 季第 3 集 · 4K\nprivate-detail")
+		entries, err := st.ListAudit(ctx, "wecom", 1)
+		if err != nil || len(entries) != 1 {
+			t.Fatal(entries, err)
+		}
+		got := entries[0].Message
+		if !strings.Contains(got, tc.expected) || !strings.Contains(got, "测试剧") || strings.Contains(got, "private-") || strings.Contains(got, "fixture-") {
+			t.Fatalf("audit=%q, expected %q", got, tc.expected)
+		}
+	}
+	if sends != 4 {
+		t.Fatalf("unexpected sends: %d", sends)
+	}
+}

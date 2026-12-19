@@ -93,7 +93,7 @@ func TestShareUpdatesFirstDuplicateNewEpisodeAndPreservedFiles(t *testing.T) {
 	options := ShareSubmissionOptions{CheckUpdates: true}
 	notifications := 0
 	s.Notify = func(_ context.Context, user, text string) {
-		if user != "user1" || !strings.Contains(text, "整理好了") {
+		if user != "user1" || !strings.HasPrefix(text, "【115 Direct · 剧集已入库】") {
 			t.Fatal("incorrect completion notification")
 		}
 		if !strings.Contains(text, fmt.Sprintf("第 1 季第 %d 集", notifications+1)) {
