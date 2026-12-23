@@ -9,6 +9,7 @@ import (
 
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/rsssub"
+	"github.com/local/115-direct/internal/store"
 )
 
 func (s *Server) listRSSSources(w http.ResponseWriter, r *http.Request) {
@@ -145,6 +146,23 @@ func (s *Server) pushToCMS(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, res)
 }
 
+func (s *Server) searchMedia(w http.ResponseWriter, r *http.Request) {
+	if s.RSS == nil {
+		writeError(w, 503, "rss_unavailable", "RSS 追更服务未就绪")
+		return
+	}
+	params := r.URL.Query()
+	page, _ := strconv.Atoi(strings.TrimSpace(params.Get("page")))
+	res, err := s.RSS.SearchMedia(r.Context(), rsssub.DiscoverRequest{
+		Query: params.Get("q"), Kind: params.Get("kind"), Page: max(page, 1),
+	})
+	if err != nil {
+		writeError(w, 502, "media_search_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) searchRSS(w http.ResponseWriter, r *http.Request) {
 	if s.RSS == nil {
 		writeError(w, 503, "rss_unavailable", "RSS 追更服务未就绪")
@@ -177,6 +195,25 @@ func (s *Server) checkRSSShares(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"results": results})
 }
 
+func (s *Server) inspectRSSResource(w http.ResponseWriter, r *http.Request) {
+	if s.RSS == nil {
+		writeError(w, http.StatusServiceUnavailable, "rss_unavailable", "RSS 追更服务未就绪")
+		return
+	}
+	var req rsssub.InspectRequest
+	// Do not echo unknown fields: a client may have pasted a signed URL.
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "文件预览请求格式不正确")
+		return
+	}
+	res, err := s.RSS.InspectResource(r.Context(), req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "rss_inspect_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) submitRSSOffline(w http.ResponseWriter, r *http.Request) {
 	if s.RSS == nil {
 		writeError(w, 503, "rss_unavailable", "RSS 追更服务未就绪")
@@ -196,12 +233,35 @@ func (s *Server) submitRSSOffline(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "submitted": len(items), "items": items})
 }
 
+// A subscription's dedicated feed can contain the same credentials as a
+// persistent source. Mask response copies, never the URL used for polling.
+func publicRSSSubscription(sub *store.RSSSubscription) *store.RSSSubscription {
+	if sub == nil {
+		return nil
+	}
+	out := *sub
+	out.CustomURL, _ = rsssub.MaskRSSURL(sub.CustomURL)
+	return &out
+}
+
+func publicRSSCheck(summary *rsssub.CheckSummary) *rsssub.CheckSummary {
+	if summary == nil {
+		return nil
+	}
+	out := *summary
+	out.Subscription = publicRSSSubscription(summary.Subscription)
+	return &out
+}
+
 func (s *Server) listRSSSubscriptions(w http.ResponseWriter, r *http.Request) {
 	if s.RSS != nil {
 		items, err := s.RSS.ListSubscriptionsWithProgress(r.Context())
 		if err != nil {
 			writeInternal(w, err)
 			return
+		}
+		for i := range items {
+			items[i].CustomURL, _ = rsssub.MaskRSSURL(items[i].CustomURL)
 		}
 		writeJSON(w, 200, map[string]any{"items": items})
 		return
@@ -210,6 +270,9 @@ func (s *Server) listRSSSubscriptions(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeInternal(w, err)
 		return
+	}
+	for i := range items {
+		items[i].CustomURL, _ = rsssub.MaskRSSURL(items[i].CustomURL)
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
 }
@@ -228,7 +291,7 @@ func (s *Server) createRSSSubscription(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_rss_subscription", err.Error())
 		return
 	}
-	writeJSON(w, 201, map[string]any{"item": sub, "summary": summary})
+	writeJSON(w, 201, map[string]any{"item": publicRSSSubscription(sub), "summary": publicRSSCheck(summary)})
 }
 
 func (s *Server) updateRSSSubscription(w http.ResponseWriter, r *http.Request) {
@@ -288,7 +351,15 @@ func (s *Server) updateRSSSubscription(w http.ResponseWriter, r *http.Request) {
 		sub.Sources = input.Sources
 	}
 	if input.CustomURL != nil {
-		sub.CustomURL = strings.TrimSpace(*input.CustomURL)
+		raw := strings.TrimSpace(*input.CustomURL)
+		masked, _ := rsssub.MaskRSSURL(sub.CustomURL)
+		if raw != masked {
+			if strings.Contains(raw, "********") {
+				writeError(w, 400, "invalid_custom_url", "修改专用 RSS 地址时请重新填写完整链接")
+				return
+			}
+			sub.CustomURL = raw
+		}
 	}
 	if input.IncludeSet || input.IncludeKeywords != nil {
 		sub.IncludeKeywords = input.IncludeKeywords
@@ -393,7 +464,7 @@ func (s *Server) updateRSSSubscription(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"item": sub})
+	writeJSON(w, 200, map[string]any{"item": publicRSSSubscription(sub)})
 }
 
 func (s *Server) deleteRSSSubscription(w http.ResponseWriter, r *http.Request) {
@@ -417,15 +488,11 @@ func (s *Server) checkRSSSubscription(w http.ResponseWriter, r *http.Request) {
 	}
 	id := urlParam(r, "id")
 	res, err := s.RSS.CheckSubscription(r.Context(), id)
-	if err != nil {
-		if rsssub.IsNotFound(err) {
-			writeError(w, 404, "not_found", "RSS 追更订阅不存在")
-			return
-		}
-		writeJSON(w, 200, res)
+	if rsssub.IsNotFound(err) {
+		writeError(w, 404, "not_found", "RSS 追更订阅不存在")
 		return
 	}
-	writeJSON(w, 200, res)
+	writeJSON(w, 200, publicRSSCheck(res))
 }
 
 func (s *Server) backfillRSSSubscription(w http.ResponseWriter, r *http.Request) {
@@ -435,15 +502,11 @@ func (s *Server) backfillRSSSubscription(w http.ResponseWriter, r *http.Request)
 	}
 	id := urlParam(r, "id")
 	res, err := s.RSS.BackfillMissingEpisodes(r.Context(), id)
-	if err != nil {
-		if rsssub.IsNotFound(err) {
-			writeError(w, 404, "not_found", "RSS 追更订阅不存在")
-			return
-		}
-		writeJSON(w, 200, res)
+	if rsssub.IsNotFound(err) {
+		writeError(w, 404, "not_found", "RSS 追更订阅不存在")
 		return
 	}
-	writeJSON(w, 200, res)
+	writeJSON(w, 200, publicRSSCheck(res))
 }
 
 func (s *Server) checkAllRSSSubscriptions(w http.ResponseWriter, r *http.Request) {

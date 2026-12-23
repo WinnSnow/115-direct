@@ -6,15 +6,18 @@ import (
 	"encoding/base32"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"html"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type SourceMeta struct {
@@ -190,21 +193,33 @@ func buildSourceURLs(sourceID, query string) ([]string, bool) {
 }
 
 type RawFeedItem struct {
-	Kind         string // magnet | share115
-	SourceID     string
-	SourceName   string
-	Title        string
-	SearchText   string // optional plain-text description/subtitle used for local keyword matching
-	Link         string
-	Magnet       string
-	TorrentURL   string // server-side only (may contain PT passkey); resolved on-demand to pure infoHash magnet
-	ShareURL     string
-	ShareCode    string
-	InfoHash     string // 40-hex for magnet, "115:<shareid>" for share115, "torrent:<key>" for deferred .torrent
-	PubDate      *time.Time
-	SizeBytes    int64
-	TMDBHintKind string
-	TMDBHintID   int64
+	Kind                 string // magnet | share115
+	SourceID             string
+	SourceName           string
+	Title                string
+	Subtitle             string   `json:"subtitle,omitempty"`
+	Indexer              string   `json:"indexer,omitempty"`
+	DetailURL            string   `json:"detail_url,omitempty"`
+	CanInspectFiles      bool     `json:"can_inspect_files,omitempty"`
+	Seeders              *int     `json:"seeders,omitempty"`
+	Peers                *int     `json:"peers,omitempty"`
+	Leechers             *int     `json:"leechers,omitempty"`
+	leechersInferred     bool     // Recompute from the merged swarm unless a site explicitly reported it.
+	Grabs                *int     `json:"grabs,omitempty"`
+	DownloadVolumeFactor *float64 `json:"download_volume_factor,omitempty"`
+	UploadVolumeFactor   *float64 `json:"upload_volume_factor,omitempty"`
+	SearchText           string   `json:"-"` // optional plain-text description/subtitle used for local keyword matching
+	Link                 string
+	Magnet               string
+	TorrentURL           string `json:"-"` // server-side only (may contain PT passkey); resolved on-demand to pure infoHash magnet
+	ShareURL             string
+	ShareCode            string
+	InfoHash             string // 40-hex for magnet, "115:<shareid>" for share115, "torrent:<key>" for deferred .torrent
+	PubDate              *time.Time
+	SizeBytes            int64
+	IsPrivateTorrent     bool
+	TMDBHintKind         string
+	TMDBHintID           int64
 }
 
 type xmlRSS struct {
@@ -216,7 +231,7 @@ type xmlRSS struct {
 
 type xmlEnclosure struct {
 	URL    string `xml:"url,attr"`
-	Length int64  `xml:"length,attr"`
+	Length string `xml:"length,attr"`
 	Type   string `xml:"type,attr"`
 }
 
@@ -225,45 +240,122 @@ type xmlTorznabAttr struct {
 	Value string `xml:"value,attr"`
 }
 
-type xmlRSSItem struct {
-	Title        string           `xml:"title"`
-	Link         string           `xml:"link"`
-	GUID         string           `xml:"guid"`
-	Description  string           `xml:"description"`
-	PubDate      string           `xml:"pubDate"`
-	Size         int64            `xml:"size"`
-	Enclosure    []xmlEnclosure   `xml:"enclosure"`
+type xmlIndexer struct {
+	ID   string `xml:"id,attr"`
+	Name string `xml:",chardata"`
+}
+
+func (x *xmlIndexer) label() string {
+	if x == nil {
+		return ""
+	}
+	return nonEmpty(strings.TrimSpace(x.Name), strings.TrimSpace(x.ID))
+}
+
+// Feeds use CDATA, escaped HTML, or literal child elements interchangeably.
+// Decoding directly into a string would silently lose text inside child tags.
+type xmlFeedText string
+
+func (s *xmlFeedText) UnmarshalXML(dec *xml.Decoder, _ xml.StartElement) error {
+	var b strings.Builder
+	for depth := 1; depth > 0; {
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch t := token.(type) {
+		case xml.StartElement:
+			depth++
+			b.WriteByte(' ')
+		case xml.EndElement:
+			depth--
+			b.WriteByte(' ')
+		case xml.CharData:
+			b.Write(t)
+		}
+	}
+	*s = xmlFeedText(strings.TrimSpace(b.String()))
+	return nil
+}
+
+// Element local names are the same for Torznab and Newznab namespaces.
+type xmlFeedMetadata struct {
 	TorznabAttrs []xmlTorznabAttr `xml:"attr"`
+	Description  xmlFeedText      `xml:"description"`
+	Comments     string           `xml:"comments"`
+	Grabs        string           `xml:"grabs"`
+	Jackett      *xmlIndexer      `xml:"jackettindexer"`
+	Prowlarr     *xmlIndexer      `xml:"prowlarrindexer"`
+	Size         string           `xml:"size"`
 	InfoHash     string           `xml:"infoHash"`
 	MagnetURI    string           `xml:"magnetURI"`
-	Torrent      struct {
+}
+
+type xmlRSSItem struct {
+	xmlFeedMetadata
+	Title     string         `xml:"title"`
+	Link      string         `xml:"link"`
+	GUID      string         `xml:"guid"`
+	PubDate   string         `xml:"pubDate"`
+	Enclosure []xmlEnclosure `xml:"enclosure"`
+	Torrent   struct {
 		InfoHash      string `xml:"infoHash"`
 		MagnetURI     string `xml:"magnetURI"`
-		ContentLength int64  `xml:"contentLength"`
+		ContentLength string `xml:"contentLength"`
 		PubDate       string `xml:"pubDate"`
 	} `xml:"torrent"`
 }
 
 type xmlAtomLink struct {
-	Href string `xml:"href,attr"`
-	Rel  string `xml:"rel,attr"`
-	Type string `xml:"type,attr"`
+	Href   string `xml:"href,attr"`
+	Length string `xml:"length,attr"`
+	Rel    string `xml:"rel,attr"`
+	Type   string `xml:"type,attr"`
 }
 
 type xmlAtomEntry struct {
+	xmlFeedMetadata
 	Title   string        `xml:"title"`
 	ID      string        `xml:"id"`
 	Updated string        `xml:"updated"`
 	Links   []xmlAtomLink `xml:"link"`
-	Summary string        `xml:"summary"`
+	Summary xmlFeedText   `xml:"summary"`
+	Content xmlFeedText   `xml:"content"`
+}
+
+// Normalize Atom links and metadata so RSS, Atom and Torznab use one parser.
+func (e xmlAtomEntry) rssItem() xmlRSSItem {
+	it := xmlRSSItem{
+		xmlFeedMetadata: e.xmlFeedMetadata,
+		Title:           e.Title, GUID: e.ID, PubDate: e.Updated,
+	}
+	if it.Description == "" {
+		it.Description = e.Summary + " " + e.Content
+	}
+	for _, link := range e.Links {
+		if link.Href == "" {
+			continue
+		}
+		if it.Link == "" || strings.EqualFold(link.Rel, "alternate") {
+			it.Link = link.Href
+		}
+		enc := xmlEnclosure{URL: link.Href, Type: link.Type}
+		if strings.EqualFold(link.Rel, "enclosure") || isLikelyTorrentDownloadURL(link.Href, link.Type) {
+			enc.Length = link.Length
+		}
+		it.Enclosure = append(it.Enclosure, enc)
+	}
+	return it
 }
 
 var (
-	btihHexRE    = regexp.MustCompile(`(?i)urn:btih:([0-9a-f]{40})\b`)
-	btihBase32RE = regexp.MustCompile(`(?i)urn:btih:([a-z2-7]{32})\b`)
-	urlHashHexRE = regexp.MustCompile(`(?i)(?:hash=|/Episode/|/show-|/Download/[^/]+/|/torrent/download/)([0-9a-f]{40})\b`)
-	bareHex40RE  = regexp.MustCompile(`(?i)\b([0-9a-f]{40})\b`)
-	magnetRawRE  = regexp.MustCompile(`(?i)magnet:\?xt=urn:btih:[A-Za-z0-9]{32,40}[^\s"'<>]*`)
+	btihHexRE     = regexp.MustCompile(`(?i)urn:btih:([0-9a-f]{40})\b`)
+	btihBase32RE  = regexp.MustCompile(`(?i)urn:btih:([a-z2-7]{32})\b`)
+	urlHashHexRE  = regexp.MustCompile(`(?i)(?:/Episode/|/show-|/Download/[^/]+/|/torrent/download/)([0-9a-f]{40})\b`)
+	queryHashRE   = regexp.MustCompile(`(?i)(?:^|&)(?:info)?hash=([0-9a-f]{40})(?:&|$|#)`)
+	torrentHashRE = regexp.MustCompile(`(?i)\b([0-9a-f]{40})\.torrent\b`)
+	feedSizeRE    = regexp.MustCompile(`(?i)(?:^|[^0-9])([0-9]+(?:\.[0-9]+)?)\s*([kmgt])i?b\b`)
+	magnetRawRE   = regexp.MustCompile(`(?i)magnet:\?(?:[^&\s"'<>]+&)*xt=urn:btih:[A-Za-z0-9]{32,40}[^\s"'<>]*`)
 )
 
 // CanonicalInfoHash converts a 40-char hex or 32-char base32 BTIH hash into canonical lowercase 40-char hex.
@@ -283,13 +375,25 @@ func CanonicalInfoHash(raw string) string {
 	return ""
 }
 
+func feedMagnet(field string) string {
+	m := magnetRawRE.FindString(field)
+	if m == "" {
+		return ""
+	}
+	// A magnet-looking substring inside a signed proxy URL isn't public.
+	if before, _, _ := strings.Cut(field, m); hasRSSCredential(before, true) {
+		return ""
+	}
+	return m
+}
+
 // ExtractMagnetAndHash resolves a canonical 40-char hex infoHash and usable magnet URI
 // from RSS item fields (direct magnet, infoHash tag, Mikan/Comicat torrent URL, etc.).
 func ExtractMagnetAndHash(title string, explicitHash string, candidates ...string) (string, string) {
 	if h := CanonicalInfoHash(explicitHash); h != "" {
 		// Check if any candidate is already a full magnet URI with trackers for this hash
 		for _, c := range candidates {
-			if m := magnetRawRE.FindString(c); m != "" {
+			if m := feedMagnet(c); m != "" {
 				if mh := extractHashFromMagnet(m); mh == h {
 					return normalizeMagnet(h, title, m), h
 				}
@@ -298,26 +402,33 @@ func ExtractMagnetAndHash(title string, explicitHash string, candidates ...strin
 		return buildMagnet(h, title), h
 	}
 	for _, c := range candidates {
-		if m := magnetRawRE.FindString(c); m != "" {
+		if m := feedMagnet(c); m != "" {
 			if h := extractHashFromMagnet(m); h != "" {
 				return normalizeMagnet(h, title, m), h
 			}
 		}
 	}
+	// Only infer a hash from the actual file path. Jackett's path/file query
+	// values (or credentials ending in .torrent) aren't torrent identifiers.
 	for _, c := range candidates {
-		if m := urlHashHexRE.FindStringSubmatch(c); len(m) == 2 {
-			if h := CanonicalInfoHash(m[1]); h != "" {
-				return buildMagnet(h, title), h
-			}
+		path, query, hasQuery := strings.Cut(c, "?")
+		if !hasQuery {
+			query = c
 		}
-	}
-	for _, c := range candidates {
-		if strings.Contains(strings.ToLower(c), ".torrent") || strings.Contains(strings.ToLower(c), "hash=") {
-			if m := bareHex40RE.FindStringSubmatch(c); len(m) == 2 {
-				if h := CanonicalInfoHash(m[1]); h != "" {
-					return buildMagnet(h, title), h
-				}
-			}
+		if m := queryHashRE.FindStringSubmatch(query); len(m) == 2 {
+			h := strings.ToLower(m[1])
+			return buildMagnet(h, title), h
+		}
+		if hasRSSCredential(path, true) {
+			continue
+		}
+		m := urlHashHexRE.FindStringSubmatch(path)
+		if m == nil {
+			m = torrentHashRE.FindStringSubmatch(path)
+		}
+		if len(m) == 2 {
+			h := strings.ToLower(m[1])
+			return buildMagnet(h, title), h
 		}
 	}
 	return "", ""
@@ -341,6 +452,9 @@ func buildMagnet(infoHash, title string) string {
 }
 
 func normalizeMagnet(infoHash, title, original string) string {
+	if hasRSSCredential(original, true) {
+		return buildMagnet(infoHash, publicRSSText(title))
+	}
 	// Always ensure canonical 40-char hex BTIH so 115 offline accepts Base32 magnets reliably.
 	if m := btihBase32RE.FindStringSubmatch(original); len(m) == 2 {
 		return btihBase32RE.ReplaceAllString(original, "urn:btih:"+infoHash)
@@ -382,14 +496,90 @@ func stripHTMLSummary(raw string) string {
 	if s == "" {
 		return ""
 	}
-	s = htmlTagRE.ReplaceAllString(s, " ")
-	s = html.UnescapeString(s)
-	s = strings.Join(strings.Fields(s), " ")
-	runes := []rune(s)
-	if len(runes) > 400 {
-		s = string(runes[:400])
+	s = htmlTagRE.ReplaceAllString(html.UnescapeString(s), " ")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// Bare numbers are byte counts only in structured size fields, never in titles.
+func parseFeedSize(value string) int64 {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
 	}
-	return s
+	if n, err := strconv.ParseInt(value, 10, 64); err == nil && n > 0 {
+		return n
+	}
+	return feedSizeFromText(value)
+}
+
+func feedSizeFromText(text string) int64 {
+	m := feedSizeRE.FindStringSubmatch(text)
+	if m == nil {
+		return 0
+	}
+	n, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	// Torrent indexes commonly label binary sizes as GB as well as GiB.
+	shift := 10 * (1 + strings.Index("kmgt", strings.ToLower(m[2])))
+	size := n * float64(int64(1)<<shift)
+	if size >= math.MaxInt64 {
+		return 0
+	}
+	return int64(size)
+}
+
+func feedCount(text string) *int {
+	n, err := strconv.Atoi(strings.TrimSpace(text))
+	if err != nil || n < 0 {
+		return nil
+	}
+	return &n
+}
+
+func feedFactor(text string) *float64 {
+	n, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil || n < 0 || math.IsNaN(n) || math.IsInf(n, 0) {
+		return nil
+	}
+	return &n
+}
+
+func inferredLeechers(peers, seeders *int) *int {
+	if peers == nil || seeders == nil {
+		return nil
+	}
+	n := max(0, *peers-*seeders)
+	return &n
+}
+
+// Only direct, public web pages are safe for the original-post button.
+// A masked Jackett proxy link is neither a detail page nor a usable URL.
+func feedDetailURL(candidates ...string) string {
+	for _, raw := range candidates {
+		raw = strings.TrimSpace(raw)
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+			u.User != nil || isLikelyTorrentDownloadURL(raw, "") || strings.Contains(raw, "****") ||
+			strings.IndexFunc(raw, unicode.IsSpace) >= 0 || strings.ContainsAny(raw, "<>\"\\") {
+			continue
+		}
+		if _, sensitive := MaskRSSURL(raw); !sensitive && !hasRSSCredential(raw, false) {
+			return raw
+		}
+	}
+	return ""
+}
+
+func feedSubtitle(title, summary string) string {
+	// Strip links completely (including masked ones) instead of rendering
+	// download URLs and magnet payloads as part of the subtitle.
+	text := strings.Join(strings.Fields(publicRSSText(summary)), " ")
+	if strings.Trim(text, " |·/,;，；、-") == "" || normalizeLocalMatchText(text) == normalizeLocalMatchText(title) {
+		return ""
+	}
+	return truncateRunes(text, 240)
 }
 
 func isLikelyTorrentDownloadURL(rawURL, mimeType string) bool {
@@ -401,8 +591,14 @@ func isLikelyTorrentDownloadURL(rawURL, mimeType string) bool {
 	if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
 		return false
 	}
+	if parsed, err := url.Parse(u); err != nil || parsed.Hostname() == "" {
+		return false
+	}
 	if strings.Contains(strings.ToLower(mimeType), "bittorrent") {
 		return true
+	}
+	if decoded, err := url.PathUnescape(low); err == nil {
+		low = strings.ToLower(decoded)
 	}
 	return strings.Contains(low, ".torrent") || strings.Contains(low, "download.php") || strings.Contains(low, "/download/") || strings.Contains(low, "/dl/")
 }
@@ -427,6 +623,12 @@ func deferredTorrentKey(sourceID, rawURL, guid, link string) string {
 		pick = strings.TrimSpace(rawURL)
 	}
 	masked, _ := MaskRSSURL(pick)
+	// Without an independent GUID/detail page, the opaque path may be the
+	// only distinction between two proxy downloads. It is hashed, never returned.
+	if strings.Contains(strings.ToLower(pick), "/dl/") && strings.Contains(strings.ToLower(pick), "path=") {
+		sum := sha256.Sum256([]byte(pick))
+		return "torrent:" + hex.EncodeToString(sum[:12])
+	}
 	if !strings.HasPrefix(strings.ToLower(masked), "http://") && !strings.HasPrefix(strings.ToLower(masked), "https://") {
 		if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil && u.Host != "" {
 			masked = strings.ToLower(u.Host) + "|" + masked
@@ -454,29 +656,47 @@ func parseFeedXMLWithOptions(sourceID, sourceLabel string, body []byte, stripTra
 	dec := xml.NewDecoder(strings.NewReader(string(body)))
 	dec.Strict = false
 	if err := dec.Decode(&doc); err != nil {
-		return nil, fmt.Errorf("解析 RSS XML 失败: %w", err)
+		return nil, fmt.Errorf("解析 RSS XML 失败，请检查订阅源返回的内容")
 	}
-	out := make([]RawFeedItem, 0, len(doc.Channel.Items)+len(doc.Entries))
+	for _, entry := range doc.Entries {
+		doc.Channel.Items = append(doc.Channel.Items, entry.rssItem())
+	}
+	out := make([]RawFeedItem, 0, len(doc.Channel.Items))
 	for _, it := range doc.Channel.Items {
-		title := strings.TrimSpace(it.Title)
+		title := publicRSSText(it.Title)
 		if title == "" {
 			continue
 		}
-		cands := []string{it.MagnetURI, it.Torrent.MagnetURI, it.Link, it.GUID, it.Description}
-		var size int64 = it.Torrent.ContentLength
-		if size == 0 && it.Size > 0 {
-			size = it.Size
+		cands := []string{it.MagnetURI, it.Torrent.MagnetURI, it.Link, it.GUID, string(it.Description)}
+		item := RawFeedItem{
+			Kind: "magnet", SourceID: sourceID, SourceName: sourceLabel,
+			Title:   strings.TrimSpace(inlinePromoPrefixRE.ReplaceAllString(title, "")),
+			Indexer: nonEmpty(it.Jackett.label(), it.Prowlarr.label()),
 		}
+		var size int64
+		var private, minimumSeeding bool
 		var torrentURL string
+		pages := []string{it.Comments, it.GUID, it.Link}
 		for _, enc := range it.Enclosure {
 			cands = append([]string{enc.URL}, cands...)
-			if enc.Length > 0 && size == 0 {
-				size = enc.Length
+			if size == 0 {
+				size = parseFeedSize(enc.Length)
 			}
-			if torrentURL == "" && isLikelyTorrentDownloadURL(enc.URL, enc.Type) {
-				torrentURL = strings.TrimSpace(enc.URL)
+			if isLikelyTorrentDownloadURL(enc.URL, enc.Type) {
+				download := strings.TrimSpace(enc.URL)
+				if torrentURL == "" {
+					torrentURL = download
+				}
+				// Some enclosure URLs identify a torrent only by MIME type.
+				for i, page := range pages {
+					if strings.TrimSpace(page) == download {
+						pages[i] = ""
+					}
+				}
 			}
 		}
+		item.DetailURL = feedDetailURL(pages...)
+		item.Link = feedDetailURL(pages[2])
 		explicitHash := strings.TrimSpace(it.InfoHash)
 		if explicitHash == "" {
 			explicitHash = strings.TrimSpace(it.Torrent.InfoHash)
@@ -489,20 +709,67 @@ func parseFeedXMLWithOptions(sourceID, sourceLabel string, body []byte, stripTra
 						explicitHash = h
 					}
 				}
-			case "magneturl":
+			case "magneturl", "magneturi":
 				if v := strings.TrimSpace(attr.Value); v != "" {
 					cands = append([]string{v}, cands...)
 				}
 			case "size":
 				if size == 0 {
-					if n, pErr := strconv.ParseInt(strings.TrimSpace(attr.Value), 10, 64); pErr == nil && n > 0 {
-						size = n
-					}
+					size = parseFeedSize(attr.Value)
+				}
+			case "indexer":
+				item.Indexer = nonEmpty(item.Indexer, strings.TrimSpace(attr.Value))
+			case "seeders":
+				item.Seeders = feedCount(attr.Value)
+			case "peers":
+				item.Peers = feedCount(attr.Value)
+			case "leechers":
+				item.Leechers = feedCount(attr.Value)
+			case "grabs":
+				item.Grabs = feedCount(attr.Value)
+			case "downloadvolumefactor":
+				item.DownloadVolumeFactor = feedFactor(attr.Value)
+			case "uploadvolumefactor":
+				item.UploadVolumeFactor = feedFactor(attr.Value)
+			case "minimumratio", "minimumseedtime":
+				minimumSeeding = true
+			case "type":
+				private = private || strings.EqualFold(strings.TrimSpace(attr.Value), "private")
+			case "private", "isprivate", "is_private":
+				switch strings.ToLower(strings.TrimSpace(attr.Value)) {
+				case "1", "true", "yes", "private":
+					private = true
 				}
 			}
 		}
+		item.Indexer = publicRSSText(item.Indexer)
+		if item.Grabs == nil {
+			item.Grabs = feedCount(it.Grabs)
+		}
+		if item.Leechers == nil {
+			item.Leechers = inferredLeechers(item.Peers, item.Seeders)
+			item.leechersInferred = item.Leechers != nil
+		}
+		summary := stripHTMLSummary(string(it.Description))
+		item.Subtitle = feedSubtitle(item.Title, summary)
+		item.SearchText = truncateRunes(publicRSSText(summary), 400)
+		if size == 0 {
+			size = parseFeedSize(it.Size)
+		}
+		if size == 0 {
+			size = parseFeedSize(it.Torrent.ContentLength)
+		}
+		if size == 0 {
+			size = feedSizeFromText(title)
+		}
+		if size == 0 {
+			size = feedSizeFromText(summary)
+		}
 		if torrentURL == "" && isLikelyTorrentDownloadURL(it.Link, "") {
 			torrentURL = strings.TrimSpace(it.Link)
+		}
+		if torrentURL == "" && isLikelyTorrentDownloadURL(it.GUID, "") {
+			torrentURL = strings.TrimSpace(it.GUID)
 		}
 		// NexusPHP / PTTime feeds frequently put the bare 40-char hex infoHash directly in <guid>.
 		if explicitHash == "" {
@@ -510,86 +777,38 @@ func parseFeedXMLWithOptions(sourceID, sourceLabel string, body []byte, stripTra
 				explicitHash = gh
 			}
 		}
-		cleanTitle := strings.TrimSpace(inlinePromoPrefixRE.ReplaceAllString(title, ""))
-		magnet, hash := ExtractMagnetAndHash(cleanTitle, explicitHash, cands...)
-		if hash != "" && stripTrackers {
-			magnet = buildMagnet(hash, cleanTitle)
-		}
-		if hash == "" && torrentURL != "" {
-			hash = deferredTorrentKey(sourceID, torrentURL, it.GUID, it.Link)
-		}
-		if hash == "" {
-			continue
-		}
-		pub := parseRSSDate(it.PubDate)
-		if pub == nil {
-			pub = parseRSSDate(it.Torrent.PubDate)
-		}
-		safeLink, _ := MaskRSSURL(strings.TrimSpace(it.Link))
-		item := RawFeedItem{
-			Kind:       "magnet",
-			SourceID:   sourceID,
-			SourceName: sourceLabel,
-			Title:      cleanTitle,
-			SearchText: stripHTMLSummary(it.Description),
-			Link:       safeLink,
-			Magnet:     magnet,
-			InfoHash:   hash,
-			PubDate:    pub,
-			SizeBytes:  size,
-		}
+		magnet, hash := ExtractMagnetAndHash(item.Title, explicitHash, cands...)
 		if torrentURL != "" {
-			item.TorrentURL = torrentURL
-		}
-		out = append(out, item)
-	}
-	for _, e := range doc.Entries {
-		title := strings.TrimSpace(e.Title)
-		if title == "" {
-			continue
-		}
-		cands := []string{e.ID, e.Summary}
-		link := ""
-		torrentURL := ""
-		for _, l := range e.Links {
-			if l.Href != "" {
-				cands = append([]string{l.Href}, cands...)
-				if link == "" {
-					link = l.Href
-				}
-				if torrentURL == "" && (strings.EqualFold(l.Rel, "enclosure") || isLikelyTorrentDownloadURL(l.Href, l.Type)) {
-					if isLikelyTorrentDownloadURL(l.Href, l.Type) {
-						torrentURL = strings.TrimSpace(l.Href)
+			// A synthetic trackerless magnet built from a GUID/infohash isn't
+			// evidence of a public torrent. Only a real magnet in the feed is.
+			if _, auth := MaskRSSURL(torrentURL); auth && (hash == "" || it.Jackett != nil || item.Indexer != "" ||
+				(item.DownloadVolumeFactor != nil && minimumSeeding)) {
+				publicMagnet := false
+				for _, candidate := range cands {
+					if m := feedMagnet(candidate); m != "" && extractHashFromMagnet(m) == hash && !hasRSSCredential(m, true) {
+						publicMagnet = true
+						break
 					}
 				}
+				private = private || !publicMagnet
 			}
-		}
-		explicitHash := CanonicalInfoHash(e.ID)
-		cleanTitle := strings.TrimSpace(inlinePromoPrefixRE.ReplaceAllString(title, ""))
-		magnet, hash := ExtractMagnetAndHash(cleanTitle, explicitHash, cands...)
-		if hash != "" && stripTrackers {
-			magnet = buildMagnet(hash, cleanTitle)
-		}
-		if hash == "" && torrentURL != "" {
-			hash = deferredTorrentKey(sourceID, torrentURL, e.ID, link)
+			if hash == "" {
+				hash = deferredTorrentKey(sourceID, torrentURL, it.GUID, nonEmpty(item.DetailURL, it.Link))
+			}
+			item.TorrentURL = torrentURL
+			item.CanInspectFiles = true
 		}
 		if hash == "" {
 			continue
 		}
-		safeLink, _ := MaskRSSURL(strings.TrimSpace(link))
-		item := RawFeedItem{
-			Kind:       "magnet",
-			SourceID:   sourceID,
-			SourceName: sourceLabel,
-			Title:      cleanTitle,
-			SearchText: stripHTMLSummary(e.Summary),
-			Link:       safeLink,
-			Magnet:     magnet,
-			InfoHash:   hash,
-			PubDate:    parseRSSDate(e.Updated),
+		if magnet != "" && (stripTrackers || private || hasRSSCredential(magnet, true)) {
+			magnet = buildMagnet(hash, item.Title)
 		}
-		if torrentURL != "" {
-			item.TorrentURL = torrentURL
+		item.IsPrivateTorrent = private
+		item.InfoHash, item.Magnet, item.SizeBytes = hash, magnet, size
+		item.PubDate = parseRSSDate(it.PubDate)
+		if item.PubDate == nil {
+			item.PubDate = parseRSSDate(it.Torrent.PubDate)
 		}
 		out = append(out, item)
 	}
@@ -597,6 +816,9 @@ func parseFeedXMLWithOptions(sourceID, sourceLabel string, body []byte, stripTra
 }
 
 func validateCustomRSSURL(raw string) (string, error) {
+	if strings.Contains(raw, "********") {
+		return "", fmt.Errorf("自定义 RSS 地址已脱敏，请重新填写完整链接")
+	}
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return "", fmt.Errorf("自定义 RSS 地址须为有效的 http/https 链接")
@@ -613,8 +835,8 @@ type feedHTTPError struct {
 
 func (e *feedHTTPError) Error() string {
 	if e.StatusCode == http.StatusTooManyRequests {
-		if strings.TrimSpace(e.RetryAfter) != "" {
-			return fmt.Sprintf("HTTP 429（站点限流，建议 %s 秒后再试）", strings.TrimSpace(e.RetryAfter))
+		if seconds, err := strconv.ParseUint(strings.TrimSpace(e.RetryAfter), 10, 32); err == nil {
+			return fmt.Sprintf("HTTP 429（站点限流，建议 %d 秒后再试）", seconds)
 		}
 		return "HTTP 429（站点频率限制，请等待 1~5 分钟后再试）"
 	}
@@ -654,6 +876,8 @@ func fetchFeedURL(ctx context.Context, client *http.Client, rawURL string) ([]by
 	return data, nil
 }
 
+var errTorrentTooLarge = errors.New("种子文件超过 4 MiB 大小限制")
+
 func fetchTorrentBytes(ctx context.Context, client *http.Client, rawURL string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -670,9 +894,16 @@ func fetchTorrentBytes(ctx context.Context, client *http.Client, rawURL string) 
 		return nil, fmt.Errorf("下载种子文件失败：%w", &feedHTTPError{StatusCode: resp.StatusCode, RetryAfter: resp.Header.Get("Retry-After")})
 	}
 	// 4 MiB cap is generous for any legitimate .torrent metadata file.
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	const maxTorrentBytes = 4 << 20
+	if resp.ContentLength > maxTorrentBytes {
+		return nil, errTorrentTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxTorrentBytes+1))
 	if err != nil {
 		return nil, RedactURLInError(err, rawURL)
+	}
+	if len(data) > maxTorrentBytes {
+		return nil, errTorrentTooLarge
 	}
 	return data, nil
 }

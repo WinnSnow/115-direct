@@ -20,3 +20,11 @@ func TestBoundedText(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestLineDropsTorrentCredentials(t *testing.T) {
+	for _, key := range []string{"jackett_apikey", "apikey", "passkey", "rsskey", "uid", "sign", "path"} {
+		if got := Line("剧名 " + key + "=test-value"); got != "剧名" {
+			t.Errorf("credential key %s not removed", key)
+		}
+	}
+}

@@ -13,45 +13,59 @@ import (
 )
 
 type FilterSpec struct {
-	IncludeKeywords []string `json:"include_keywords"`
-	ExcludeKeywords []string `json:"exclude_keywords"`
-	Groups          []string `json:"groups"`
-	MinResolution   int      `json:"min_resolution"`
-	ExcludeBatch    bool     `json:"exclude_batch"`
-	IncludeRegex    string   `json:"include_regex,omitempty"`
-	ExcludeRegex    string   `json:"exclude_regex,omitempty"`
-	TMDBKind        string   `json:"tmdb_kind,omitempty"`
-	TMDBID          int64    `json:"tmdb_id,omitempty"`
-	SourceSeason    int      `json:"source_season,omitempty"`
-	Season          int      `json:"season,omitempty"`
-	EpisodeOffset   int      `json:"episode_offset,omitempty"`
+	IncludeKeywords    []string `json:"include_keywords"`
+	ExcludeKeywords    []string `json:"exclude_keywords"`
+	Groups             []string `json:"groups"`
+	MinResolution      int      `json:"min_resolution"`
+	ExcludeBatch       bool     `json:"exclude_batch"`
+	IncludeRegex       string   `json:"include_regex,omitempty"`
+	ExcludeRegex       string   `json:"exclude_regex,omitempty"`
+	TMDBKind           string   `json:"tmdb_kind,omitempty"`
+	TMDBID             int64    `json:"tmdb_id,omitempty"`
+	ExpectedYear       int      `json:"expected_year,omitempty"`
+	StrictYear         bool     `json:"strict_year,omitempty"`
+	SourceSeason       int      `json:"source_season,omitempty"`
+	Season             int      `json:"season,omitempty"`
+	EpisodeOffset      int      `json:"episode_offset,omitempty"`
 	SkipInLibrary      bool     `json:"skip_in_library"`
 	AllowUpgrade       bool     `json:"allow_upgrade"`
 	SkipWatchedUpgrade bool     `json:"skip_watched_upgrade"`
 }
 
 type SearchItem struct {
-	Kind            string        `json:"kind"` // magnet | share115
-	InfoHash        string        `json:"info_hash"`
-	Title           string        `json:"title"`
-	Magnet          string        `json:"magnet,omitempty"`
-	TorrentURL      string        `json:"-"`
-	DeferredTorrent bool          `json:"deferred_torrent,omitempty"`
-	ShareURL        string        `json:"share_url,omitempty"`
-	ShareCode       string        `json:"share_code,omitempty"`
-	Link            string        `json:"link,omitempty"`
-	Sources       []string      `json:"sources"`
-	SourceNames   []string      `json:"source_names"`
-	PubDate       *time.Time    `json:"pub_date,omitempty"`
-	SizeBytes     int64         `json:"size_bytes,omitempty"`
-	TMDBHintKind  string        `json:"tmdb_hint_kind,omitempty"`
-	TMDBHintID    int64         `json:"tmdb_hint_id,omitempty"`
-	Parsed        ParsedRelease `json:"parsed"`
-	Matched       bool          `json:"matched"`
-	FilterReason  string        `json:"filter_reason,omitempty"`
-	LibraryStatus string        `json:"library_status"` // new | in_library | upgrade | seen_hash
-	LibraryNote   string        `json:"library_note,omitempty"`
-	Actionable    bool          `json:"actionable"` // Matched && (new || upgrade)
+	Kind                 string        `json:"kind"` // magnet | share115
+	InfoHash             string        `json:"info_hash"`
+	Title                string        `json:"title"`
+	Subtitle             string        `json:"subtitle,omitempty"`
+	Indexer              string        `json:"indexer,omitempty"`
+	DetailURL            string        `json:"detail_url,omitempty"`
+	CanInspectFiles      bool          `json:"can_inspect_files,omitempty"`
+	Seeders              *int          `json:"seeders,omitempty"`
+	Peers                *int          `json:"peers,omitempty"`
+	Leechers             *int          `json:"leechers,omitempty"`
+	Grabs                *int          `json:"grabs,omitempty"`
+	DownloadVolumeFactor *float64      `json:"download_volume_factor,omitempty"`
+	UploadVolumeFactor   *float64      `json:"upload_volume_factor,omitempty"`
+	Magnet               string        `json:"magnet,omitempty"`
+	TorrentURL           string        `json:"-"`
+	DeferredTorrent      bool          `json:"deferred_torrent,omitempty"`
+	IsPrivateTorrent     bool          `json:"is_private_torrent,omitempty"`
+	ShareURL             string        `json:"share_url,omitempty"`
+	ShareCode            string        `json:"share_code,omitempty"`
+	Link                 string        `json:"link,omitempty"`
+	Sources              []string      `json:"sources"`
+	SourceNames          []string      `json:"source_names"`
+	PubDate              *time.Time    `json:"pub_date,omitempty"`
+	SizeBytes            int64         `json:"size_bytes,omitempty"`
+	TMDBHintKind         string        `json:"tmdb_hint_kind,omitempty"`
+	TMDBHintID           int64         `json:"tmdb_hint_id,omitempty"`
+	Parsed               ParsedRelease `json:"parsed"`
+	YearMismatch         bool          `json:"year_mismatch,omitempty"`
+	Matched              bool          `json:"matched"`
+	FilterReason         string        `json:"filter_reason,omitempty"`
+	LibraryStatus        string        `json:"library_status"` // new | in_library | upgrade | seen_hash
+	LibraryNote          string        `json:"library_note,omitempty"`
+	Actionable           bool          `json:"actionable"` // Matched && (new || upgrade)
 }
 
 type LibrarySummary struct {
@@ -239,6 +253,20 @@ func compileFilter(spec FilterSpec) (*compiledFilter, error) {
 	return cf, nil
 }
 
+func (spec *FilterSpec) yearMismatch(year int) bool {
+	if year <= 0 || spec.ExpectedYear <= 0 {
+		return false
+	}
+	switch spec.TMDBKind {
+	case "movie":
+		return year != spec.ExpectedYear
+	case "tv":
+		// Later seasons often use their own air year instead of the premiere year.
+		return year < spec.ExpectedYear-1
+	}
+	return false
+}
+
 func (cf *compiledFilter) evaluate(item *SearchItem, lib *LibraryIndex, seenHashes map[string]string, seenEpisodes map[int]map[int]string, failedEpisodes map[int]map[int]bool, shareCache *shareCheckCache) {
 	titleLower := strings.ToLower(item.Title)
 	matched := true
@@ -380,6 +408,11 @@ func (cf *compiledFilter) evaluate(item *SearchItem, lib *LibraryIndex, seenHash
 		}
 	}
 
+	item.YearMismatch = cf.spec.yearMismatch(item.Parsed.DetectedYear)
+	if cf.spec.StrictYear && item.YearMismatch {
+		matched = false
+		reason = fmt.Sprintf("年份不符（资源 %d ≠ 目标 %d）", item.Parsed.DetectedYear, cf.spec.ExpectedYear)
+	}
 	item.Matched = matched
 	item.FilterReason = reason
 

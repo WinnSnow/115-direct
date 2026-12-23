@@ -184,6 +184,7 @@ func (s *Server) Handler() http.Handler {
 		api.Post("/api/v1/subscriptions/{id}/check", s.checkSubscription)
 		api.Post("/api/v1/subscriptions/check-all", s.checkAllSubscriptions)
 		api.Get("/api/v1/rss/sources", s.listRSSSources)
+		api.Get("/api/v1/search/media", s.searchMedia)
 		api.Get("/api/v1/rss/discover", s.discoverRSSMedia)
 		api.Get("/api/v1/rss/discover/detail", s.discoverRSSMediaDetail)
 		api.Get("/api/v1/rss/discover/poster", s.discoverDoubanPoster)
@@ -198,6 +199,7 @@ func (s *Server) Handler() http.Handler {
 		api.Post("/api/v1/wecom/push", s.pushWecomMessage)
 		api.Post("/api/v1/rss/search", s.searchRSS)
 		api.Post("/api/v1/rss/check-shares", s.checkRSSShares)
+		api.Post("/api/v1/rss/inspect", s.inspectRSSResource)
 		api.Post("/api/v1/rss/offline", s.submitRSSOffline)
 		api.Post("/api/v1/rss/qb", s.submitRSSQB)
 		api.Get("/api/v1/qb/config", s.getQBConfig)
@@ -1166,11 +1168,14 @@ func (s *Server) runIncrementalSync(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]bool{"queued": true})
 }
 
-func decodeJSON(w http.ResponseWriter, r *http.Request, out any) bool {
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, out any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
+	return dec.Decode(out)
+}
+func decodeJSON(w http.ResponseWriter, r *http.Request, out any) bool {
+	if err := decodeJSONBody(w, r, out); err != nil {
 		writeError(w, 400, "invalid_json", err.Error())
 		return false
 	}

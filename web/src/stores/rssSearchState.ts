@@ -58,7 +58,7 @@ function defaultWorkbench(): RSSWorkbenchState {
 
 interface PersistedSnapshot {
   subscriptionsMode?: 'rss' | 'share'
-  panelMode?: 'subs' | 'discover' | 'search'
+  panelMode?: 'subs' | 'search'
   editingSubId?: string
   workbench?: Partial<RSSWorkbenchState>
   lastSearchedQuery?: string
@@ -88,14 +88,8 @@ export const subscriptionsTabMode = ref<'rss' | 'share'>(
   restored?.subscriptionsMode === 'share' ? 'share' : 'rss',
 )
 
-export const rssPanelMode = ref<'subs' | 'discover' | 'search'>(
-  restored?.panelMode === 'search' || restored?.panelMode === 'discover' || restored?.panelMode === 'subs'
-    ? restored.panelMode
-    : 'subs',
-)
-
-// True once the user has either navigated inside the panel or restored a previous session.
-export const rssPanelInitialized = ref<boolean>(Boolean(restored?.panelMode || restored?.searchResult))
+// Older sessions can still contain the former discovery panel. Open subscriptions instead.
+export const rssPanelMode = ref<'subs' | 'search'>(restored?.panelMode === 'search' ? 'search' : 'subs')
 
 const staleEditingSnapshot = Boolean(restored?.editingSubId)
 

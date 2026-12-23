@@ -26,7 +26,7 @@ func Text(title, body string) string {
 	return s[:end] + "…"
 }
 
-var privateText = regexp.MustCompile(`(?i)(?:https?://|magnet:|ed2k:|(?:passkey|password|token|cookie|secret|authkey)\s*[:=]|提取码[：:]?)\S*.*|^[a-f0-9]{32,}$`)
+var privateText = regexp.MustCompile(`(?i)(?:https?://|magnet:|ed2k:|(?:passkey|password|token|cookie|secret|authkey)\s*[:=]|\b(?:jackett_apikey|api_?key|rsskey|uid|sign|path)\s*=|提取码[：:]?)\S*.*|^[a-f0-9]{32,}$`)
 
 // Line bounds external display fields and keeps links and credentials out of alerts.
 func Line(value string) string {

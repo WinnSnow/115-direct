@@ -223,6 +223,16 @@ func (s *Store) migrate() error {
 			updated_at DATETIME NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_qb_tasks_status ON qb_tasks(status, updated_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS qb_ingest_files (
+			hash TEXT NOT NULL REFERENCES qb_tasks(hash) ON DELETE CASCADE,
+			upload_id TEXT NOT NULL, job_id TEXT NOT NULL DEFAULT '',
+			reported TEXT NOT NULL DEFAULT '', created_at DATETIME NOT NULL,
+			PRIMARY KEY(hash, upload_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_qb_ingest_upload ON qb_ingest_files(upload_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_qb_ingest_job ON qb_ingest_files(job_id) WHERE job_id <> ''`,
+		`CREATE INDEX IF NOT EXISTS idx_qb_ingest_open ON qb_ingest_files(hash) WHERE reported NOT IN ('completed','skipped')`,
+		`CREATE INDEX IF NOT EXISTS idx_upload_remote ON upload_tasks(remote_id) WHERE remote_id <> ''`,
 	}
 	for _, statement := range statements {
 		if _, err := s.db.Exec(statement); err != nil {

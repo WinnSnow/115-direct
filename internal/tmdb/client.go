@@ -4,15 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/local/115-direct/internal/store"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/local/115-direct/internal/store"
 )
 
 type discoverCacheEntry struct {
@@ -111,6 +113,63 @@ func New(token func(context.Context) (string, error)) *Client {
 	return &Client{HTTP: &http.Client{Timeout: 15 * time.Second}, BaseURL: "https://api.themoviedb.org/3", Token: token}
 }
 
+// /search/multi, /find and discovery lists use the same movie/TV fields.
+// /find supplies the media type through the result bucket, not media_type.
+type mediaResult struct {
+	MediaType     string  `json:"media_type"`
+	Title         string  `json:"title"`
+	Name          string  `json:"name"`
+	OriginalTitle string  `json:"original_title"`
+	OriginalName  string  `json:"original_name"`
+	ReleaseDate   string  `json:"release_date"`
+	FirstAirDate  string  `json:"first_air_date"`
+	Overview      string  `json:"overview"`
+	PosterPath    string  `json:"poster_path"`
+	VoteAverage   float64 `json:"vote_average"`
+	ID            int64   `json:"id"`
+}
+
+func (r mediaResult) candidate(kind string) Candidate {
+	title, original, date := r.Title, r.OriginalTitle, r.ReleaseDate
+	if kind == "tv" {
+		title, original, date = r.Name, r.OriginalName, r.FirstAirDate
+	}
+	if strings.TrimSpace(title) == "" {
+		title = original
+	}
+	return Candidate{
+		Kind: kind, ID: r.ID, Title: title, OriginalTitle: original,
+		Year: parseYear(date), Date: date, Rating: r.VoteAverage,
+		Overview: r.Overview, PosterPath: r.PosterPath,
+	}
+}
+
+var imdbTitleID = regexp.MustCompile(`^tt[0-9]{6,10}$`)
+
+// FindByIMDbID looks up titles only, excluding people, seasons and episodes.
+func (c *Client) FindByIMDbID(ctx context.Context, imdbID string) ([]Candidate, error) {
+	imdbID = strings.ToLower(strings.TrimSpace(imdbID))
+	if !imdbTitleID.MatchString(imdbID) {
+		return nil, fmt.Errorf("invalid IMDb title ID")
+	}
+	var response struct {
+		Movies []mediaResult `json:"movie_results"`
+		TV     []mediaResult `json:"tv_results"`
+	}
+	params := url.Values{"external_source": {"imdb_id"}, "language": {"zh-CN"}}
+	if err := c.get(ctx, "/find/"+imdbID, params, &response); err != nil {
+		return nil, err
+	}
+	out := make([]Candidate, 0, len(response.Movies)+len(response.TV))
+	for _, item := range response.Movies {
+		out = append(out, item.candidate("movie"))
+	}
+	for _, item := range response.TV {
+		out = append(out, item.candidate("tv"))
+	}
+	return out, nil
+}
+
 func (c *Client) Search(ctx context.Context, query string) ([]Candidate, error) {
 	return c.SearchPage(ctx, query, 1)
 }
@@ -123,19 +182,7 @@ func (c *Client) SearchPage(ctx context.Context, query string, page int) ([]Cand
 		page = 10
 	}
 	var response struct {
-		Results []struct {
-			MediaType     string  `json:"media_type"`
-			Title         string  `json:"title"`
-			Name          string  `json:"name"`
-			OriginalTitle string  `json:"original_title"`
-			OriginalName  string  `json:"original_name"`
-			ReleaseDate   string  `json:"release_date"`
-			FirstAirDate  string  `json:"first_air_date"`
-			Overview      string  `json:"overview"`
-			PosterPath    string  `json:"poster_path"`
-			VoteAverage   float64 `json:"vote_average"`
-			ID            int64   `json:"id"`
-		} `json:"results"`
+		Results []mediaResult `json:"results"`
 	}
 	params := url.Values{"query": {query}, "language": {"zh-CN"}, "include_adult": {"false"}, "page": {strconv.Itoa(page)}}
 	if err := c.get(ctx, "/search/multi", params, &response); err != nil {
@@ -146,12 +193,7 @@ func (c *Client) SearchPage(ctx context.Context, query string, page int) ([]Cand
 		if item.MediaType != "movie" && item.MediaType != "tv" {
 			continue
 		}
-		title, original, date := item.Title, item.OriginalTitle, item.ReleaseDate
-		if item.MediaType == "tv" {
-			title, original, date = item.Name, item.OriginalName, item.FirstAirDate
-		}
-		out = append(out, Candidate{Kind: item.MediaType, ID: item.ID, Title: title, OriginalTitle: original,
-			Year: parseYear(date), Date: date, Rating: item.VoteAverage, Overview: item.Overview, PosterPath: item.PosterPath})
+		out = append(out, item.candidate(item.MediaType))
 	}
 	return out, nil
 }
@@ -216,19 +258,7 @@ func (c *Client) DiscoverList(ctx context.Context, category string, page int) ([
 	c.discoverMu.RUnlock()
 
 	var response struct {
-		Results []struct {
-			MediaType     string  `json:"media_type"`
-			Title         string  `json:"title"`
-			Name          string  `json:"name"`
-			OriginalTitle string  `json:"original_title"`
-			OriginalName  string  `json:"original_name"`
-			ReleaseDate   string  `json:"release_date"`
-			FirstAirDate  string  `json:"first_air_date"`
-			Overview      string  `json:"overview"`
-			PosterPath    string  `json:"poster_path"`
-			VoteAverage   float64 `json:"vote_average"`
-			ID            int64   `json:"id"`
-		} `json:"results"`
+		Results []mediaResult `json:"results"`
 	}
 	if err := c.getUncached(ctx, path, params, &response); err != nil {
 		return nil, err
@@ -242,24 +272,7 @@ func (c *Client) DiscoverList(ctx context.Context, category string, page int) ([
 		if kind != "movie" && kind != "tv" {
 			continue
 		}
-		title, original, date := item.Title, item.OriginalTitle, item.ReleaseDate
-		if kind == "tv" {
-			title, original, date = item.Name, item.OriginalName, item.FirstAirDate
-		}
-		if strings.TrimSpace(title) == "" {
-			title = original
-		}
-		out = append(out, Candidate{
-			Kind:          kind,
-			ID:            item.ID,
-			Title:         title,
-			OriginalTitle: original,
-			Year:          parseYear(date),
-			Date:          date,
-			Rating:        item.VoteAverage,
-			Overview:      item.Overview,
-			PosterPath:    item.PosterPath,
-		})
+		out = append(out, item.candidate(kind))
 	}
 	c.discoverMu.Lock()
 	if c.discoverCache == nil {
@@ -275,6 +288,16 @@ func (c *Client) Details(ctx context.Context, kind string, id int64) (*Details, 
 }
 
 func (c *Client) DetailsFresh(ctx context.Context, kind string, id int64, maxAge time.Duration) (*Details, error) {
+	return c.details(ctx, kind, id, maxAge, url.Values{"language": {"zh-CN"}})
+}
+
+// TVDetailsWithExternalIDs includes the series IMDb ID in the same request.
+// Unlike movies, TMDB's ordinary TV details do not contain imdb_id.
+func (c *Client) TVDetailsWithExternalIDs(ctx context.Context, id int64) (*Details, error) {
+	return c.details(ctx, "tv", id, 0, url.Values{"language": {"zh-CN"}, "append_to_response": {"external_ids"}})
+}
+
+func (c *Client) details(ctx context.Context, kind string, id int64, maxAge time.Duration, params url.Values) (*Details, error) {
 	if (kind != "movie" && kind != "tv") || id <= 0 {
 		return nil, fmt.Errorf("invalid TMDB kind")
 	}
@@ -324,13 +347,20 @@ func (c *Client) DetailsFresh(ctx context.Context, kind string, id int64, maxAge
 			ID   int    `json:"id"`
 			Name string `json:"name"`
 		} `json:"genres"`
+		ExternalIDs struct {
+			IMDbID string `json:"imdb_id"`
+		} `json:"external_ids"`
 	}
-	if err := c.getWithMaxAge(ctx, "/"+kind+"/"+strconv.FormatInt(id, 10), url.Values{"language": {"zh-CN"}}, maxAge, &response); err != nil {
+	path := "/" + kind + "/" + strconv.FormatInt(id, 10)
+	if err := c.getWithMaxAge(ctx, path, params, maxAge, &response); err != nil {
 		return nil, err
 	}
 	title, original, date := response.Title, response.OriginalTitle, response.ReleaseDate
 	if kind == "tv" {
 		title, original, date = response.Name, response.OriginalName, response.FirstAirDate
+		if response.ExternalIDs.IMDbID != "" {
+			response.IMDbID = response.ExternalIDs.IMDbID
+		}
 		if response.Runtime == 0 && len(response.EpisodeRuntime) > 0 {
 			response.Runtime = response.EpisodeRuntime[0]
 		}
@@ -343,7 +373,7 @@ func (c *Client) DetailsFresh(ctx context.Context, kind string, id int64, maxAge
 	}
 	if response.ID != id || strings.TrimSpace(title) == "" {
 		if c.Cache != nil {
-			_ = c.Cache.DeleteCached(ctx, c.cacheKey("/"+kind+"/"+strconv.FormatInt(id, 10), url.Values{"language": {"zh-CN"}}))
+			_ = c.Cache.DeleteCached(ctx, c.cacheKey(path, params))
 		}
 		return nil, fmt.Errorf("invalid TMDB details for %s/%d", kind, id)
 	}
@@ -847,6 +877,9 @@ func (c *Client) getWithMaxAge(ctx context.Context, path string, params url.Valu
 		if strings.HasPrefix(path, "/search/") {
 			kind = "search"
 			label = params.Get("query")
+		} else if strings.HasPrefix(path, "/find/") {
+			kind = "search"
+			label = strings.TrimPrefix(path, "/find/")
 		} else if strings.Contains(path, "/season/") {
 			kind = "season"
 		}

@@ -417,6 +417,11 @@ func (s *Service) Sync(ctx context.Context) (SyncSummary, error) {
 	defer func() {
 		s.syncMu.Unlock()
 		s.sendNotices(ctx, events)
+		// Some uploads (including deduplicated ones) may already have
+		// finished before the complete manifest was published.
+		if s.Jobs != nil && (sum.Enqueued > 0 || sum.Uploaded > 0) {
+			s.Jobs.WakeQBIngestNotices()
+		}
 	}()
 
 	c, err := s.clientFor(cfg)
@@ -661,6 +666,11 @@ func (s *Service) enqueueTorrentUpload(ctx context.Context, cfg Config, t *store
 		ut, enqErr := s.Upload.EnqueueCompletedFile(ctx, fp, info.Name(), info.Size(), sha1Hex, preHex, targetCID, "")
 		if enqErr != nil {
 			return fmt.Errorf("加入 115 上传队列失败 %s: %w", info.Name(), enqErr)
+		}
+		if len(files) > 1 {
+			if err := s.Store.TrackQBIngestUpload(ctx, t.Hash, ut.ID); err != nil {
+				return fmt.Errorf("登记 qB 多文件入库批次失败: %w", err)
+			}
 		}
 		if ut.Status != "completed" {
 			s.Upload.Enqueue(ut.ID)

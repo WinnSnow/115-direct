@@ -1,6 +1,8 @@
 package rsssub
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -44,11 +46,49 @@ type ExternalSourcesConfig struct {
 func isSensitiveRSSQueryKey(key string) bool {
 	k := strings.ToLower(strings.TrimSpace(key))
 	switch k {
-	case "passkey", "key", "token", "auth", "authkey", "secret", "sign", "sig", "pwd", "password",
-		"apikey", "api_key", "rsskey", "rss_key", "cookie", "credential", "downhash", "dlkey", "torrent_pass":
+	case "passkey", "key", "token", "auth", "authkey", "secret", "sign", "sig", "signature", "uid", "pwd", "password",
+		"jackett_apikey", "apikey", "api_key", "rsskey", "rss_key", "cookie", "credential", "downhash", "dlkey", "torrent_pass":
 		return true
 	}
 	return strings.Contains(k, "passkey") || strings.Contains(k, "token") || strings.Contains(k, "secret") || strings.Contains(k, "apikey")
+}
+
+// Free text (descriptions, filenames, errors) can contain links embedded in
+// prose, or isolated query fragments. Never display those as resource metadata.
+var (
+	rssTextURLRE    = regexp.MustCompile(`(?i)(?:https?://|magnet:\?|ed2k://|ftp://|www\.)[^\s<>"']+`)
+	rssAssignmentRE = regexp.MustCompile(`(?i)\b([a-z0-9_-]+)\s*=\s*`)
+)
+
+func hasRSSCredential(text string, includePath bool) bool {
+	// A magnet tracker or redirect target may itself contain an encoded URL.
+	for range 2 {
+		if !strings.Contains(text, "%") {
+			break
+		}
+		decoded, err := url.QueryUnescape(text)
+		if err != nil {
+			break
+		}
+		text = decoded
+	}
+	if !strings.Contains(text, "=") {
+		return false
+	}
+	for _, match := range rssAssignmentRE.FindAllStringSubmatch(text, -1) {
+		if isSensitiveRSSQueryKey(match[1]) || (includePath && strings.EqualFold(match[1], "path")) {
+			return true
+		}
+	}
+	return false
+}
+
+func publicRSSText(text string) string {
+	text = strings.TrimSpace(rssTextURLRE.ReplaceAllString(text, ""))
+	if hasRSSCredential(text, true) {
+		return ""
+	}
+	return text
 }
 
 // MaskRSSURL masks sensitive query parameters (such as passkey/token/downhash) and URL credentials
@@ -60,14 +100,25 @@ func MaskRSSURL(raw string) (string, bool) {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return trimmed, false
+		// Never return malformed, potentially credential-bearing input verbatim.
+		return "********", true
+	}
+	if hasRSSCredential(u.Path, true) {
+		return "********", true
+	}
+	query, err := url.QueryUnescape(u.RawQuery)
+	if err != nil {
+		return "********", true
 	}
 	hasSecret := false
+	// Jackett's /dl/ path is an encrypted download token. "path" on a
+	// regular detail page, however, may be a perfectly public directory.
+	privatePath := isLikelyTorrentDownloadURL(trimmed, "") ||
+		strings.Contains(strings.ToLower(query), "jackett_apikey")
 	if u.User != nil {
-		if _, hasPwd := u.User.Password(); hasPwd {
-			u.User = url.UserPassword(u.User.Username(), "********")
-			hasSecret = true
-		}
+		// A username alone can be a credential too.
+		u.User = url.User("********")
+		hasSecret = true
 	}
 	if u.RawQuery != "" {
 		parts := strings.Split(u.RawQuery, "&")
@@ -77,17 +128,30 @@ func MaskRSSURL(raw string) (string, bool) {
 			}
 			k, v, hasEq := strings.Cut(part, "=")
 			decK, _ := url.QueryUnescape(k)
-			if decK == "" {
-				decK = k
+			if hasRSSCredential(decK, privatePath) {
+				// The entire assignment was encoded as a single query key.
+				parts[i] = "********"
+				hasSecret = true
+				continue
 			}
-			if isSensitiveRSSQueryKey(decK) && hasEq && v != "" {
+			if hasEq && v != "" && (isSensitiveRSSQueryKey(decK) ||
+				(privatePath && strings.EqualFold(strings.TrimSpace(decK), "path")) ||
+				hasRSSCredential(part, privatePath) || hasRSSCredential(v, true)) {
 				parts[i] = k + "=********"
 				hasSecret = true
 			}
 		}
 		u.RawQuery = strings.Join(parts, "&")
 	}
-	return u.String(), hasSecret
+	if hasRSSCredential(u.Fragment, true) {
+		u.Fragment = ""
+		hasSecret = true
+	}
+	masked := u.String()
+	if u.User != nil {
+		masked = strings.Replace(masked, u.User.String()+"@", "********@", 1)
+	}
+	return masked, hasSecret
 }
 
 // RedactURLInError removes sensitive query parameters from error messages that may embed a request URL.
@@ -95,22 +159,24 @@ func RedactURLInError(err error, rawURL string) error {
 	if err == nil {
 		return nil
 	}
-	msg := err.Error()
-	if rawURL != "" && strings.Contains(msg, rawURL) {
-		masked, _ := MaskRSSURL(rawURL)
-		msg = strings.ReplaceAll(msg, rawURL, masked)
-		return fmt.Errorf("%s", msg)
+	// url.Error may include a redirect target, an escaped copy, or only part of
+	// the failing URL. Do not attempt literal replacement of individual secrets.
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
 	}
-	if u, parseErr := url.Parse(strings.TrimSpace(rawURL)); parseErr == nil && u.RawQuery != "" {
-		for _, part := range strings.Split(u.RawQuery, "&") {
-			k, v, hasEq := strings.Cut(part, "=")
-			if hasEq && len(v) >= 6 && isSensitiveRSSQueryKey(k) && strings.Contains(msg, v) {
-				msg = strings.ReplaceAll(msg, v, "********")
-			}
-		}
-		if msg != err.Error() {
-			return fmt.Errorf("%s", msg)
-		}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	var status *feedHTTPError
+	if errors.As(err, &status) {
+		// Keep numeric HTTP status and Retry-After, not an upstream response body.
+		return status
+	}
+	if errors.Is(err, errTorrentTooLarge) {
+		return errTorrentTooLarge
+	}
+	if _, sensitive := MaskRSSURL(rawURL); sensitive || hasRSSCredential(err.Error(), true) {
+		return fmt.Errorf("请求上游站点失败，请检查网络和鉴权配置")
 	}
 	return err
 }
@@ -136,6 +202,7 @@ func (c ExternalSourcesConfig) Masked() ExternalSourcesConfig {
 		maskedFeeds := make([]CustomRSSFeed, len(c.CustomFeeds))
 		for i, f := range c.CustomFeeds {
 			mf := f
+			mf.Name = publicRSSText(f.Name)
 			maskedURL, hasSecret := MaskRSSURL(f.URL)
 			mf.URL = maskedURL
 			mf.HasSecretURL = hasSecret

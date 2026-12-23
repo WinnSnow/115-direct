@@ -314,6 +314,9 @@ func (s *Service) queueUploadedLocal(ctx context.Context, m store.MediaEntry) er
 		_ = json.Unmarshal(j.Expected, &ids)
 		for _, id := range ids {
 			if id == m.RemoteID {
+				if j.Source == "local" && j.Sender == "" && len(ids) == 1 {
+					return s.Store.BindQBIngestJob(ctx, j.ID, id)
+				}
 				return nil
 			}
 		}
@@ -324,10 +327,7 @@ func (s *Service) queueUploadedLocal(ctx context.Context, m store.MediaEntry) er
 	}
 	ids, _ := json.Marshal([]string{m.RemoteID})
 	j := &store.TransferJob{ID: id, Source: "local", StageCID: filepath.ToSlash(filepath.Dir(strings.TrimSuffix(m.RemotePath, filepath.Ext(m.RemotePath)))), Title: strings.TrimSuffix(m.Name, filepath.Ext(m.Name)), Status: "queued", Expected: ids, CreatedAt: time.Now().UTC()}
-	if err := s.Store.CreateJob(ctx, j); err != nil {
-		return err
-	}
-	if err := s.Store.UpdateJob(ctx, j); err != nil {
+	if err := s.Store.CreateUploadedJob(ctx, j, m.RemoteID); err != nil {
 		return err
 	}
 	s.Enqueue(id)

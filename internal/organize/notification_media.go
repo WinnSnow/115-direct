@@ -101,6 +101,9 @@ func (g *summaryGroup) add(ep Episode) {
 		g.unknown++
 		return
 	}
+	if g.seasons == nil {
+		g.seasons = map[int]map[int]bool{}
+	}
 	if g.seasons[ep.Season] == nil {
 		g.seasons[ep.Season] = map[int]bool{}
 	}
@@ -109,10 +112,52 @@ func (g *summaryGroup) add(ep Episode) {
 	}
 }
 
+func (g *summaryGroup) description() string {
+	label := organizedEpisodes(g.seasons)
+	if g.unknown > 0 {
+		if label != "" {
+			label += "，另有 "
+		}
+		label += fmt.Sprintf("%d 个视频", g.unknown)
+	}
+	return label
+}
+
+type qualityGroups map[int]*summaryGroup
+
+func (groups qualityGroups) add(res int, ep Episode) {
+	if groups[res] == nil {
+		groups[res] = &summaryGroup{}
+	}
+	groups[res].add(ep)
+}
+
+func (groups qualityGroups) lines(base string, movie bool) []string {
+	var qualities []int
+	for res := range groups {
+		qualities = append(qualities, res)
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(qualities)))
+	var lines []string
+	for _, res := range qualities {
+		g := groups[res]
+		label := base
+		if !movie {
+			if len(g.seasons) == 0 {
+				label += " · "
+			} else if strings.HasSuffix(label, "）") {
+				label += " "
+			}
+			label += g.description()
+		}
+		lines = append(lines, notice.WithResolution(label, res))
+	}
+	return lines
+}
+
 // Group episodes by actual quality; never describe an entire mixed batch as 4K.
 func (s *Service) mediaSummary(ctx context.Context, details *tmdb.Details, media []store.MediaEntry) string {
-	groups := map[int]*summaryGroup{}
-	var qualities []int
+	groups := qualityGroups{}
 	for _, item := range media {
 		name := filepath.Base(item.STRMPath)
 		ep, ok := parseEpisode(name)
@@ -131,33 +176,13 @@ func (s *Service) mediaSummary(ctx context.Context, details *tmdb.Details, media
 		if res == 0 {
 			res = resolution(item.Name, name)
 		}
-		if groups[res] == nil {
-			groups[res] = &summaryGroup{seasons: map[int]map[int]bool{}}
-			qualities = append(qualities, res)
-		}
-		groups[res].add(ep)
+		groups.add(res, ep)
 	}
-	sort.Sort(sort.Reverse(sort.IntSlice(qualities)))
-	var lines []string
-	for _, res := range qualities {
-		g := groups[res]
-		base := notice.Name(details.Title, 0)
-		if details.Kind == "movie" {
-			base = notice.Name(details.Title, details.Year)
-		} else {
-			base += organizedEpisodes(g.seasons)
-			if g.unknown > 0 {
-				if len(g.seasons) > 0 {
-					base += "，另有 "
-				} else {
-					base += " · "
-				}
-				base += fmt.Sprintf("%d 个视频", g.unknown)
-			}
-		}
-		lines = append(lines, notice.WithResolution(base, res))
+	year := 0
+	if details.Kind == "movie" {
+		year = details.Year
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(groups.lines(notice.Name(details.Title, year), details.Kind == "movie"), "\n")
 }
 
 // shareSummary reads only the selected delta. Don't turn a file count into

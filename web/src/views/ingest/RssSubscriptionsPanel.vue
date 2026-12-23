@@ -25,7 +25,6 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
-  Star,
   Trash2,
   Tv,
   Webhook,
@@ -37,8 +36,6 @@ import { organizeApi, qbApi, rssApi, settingsApi } from '../../api/endpoints'
 import type {
   CMSJellyfinHealth,
   CMSPushHealth,
-  DiscoverMediaItem,
-  DiscoverSourceId,
   PanSouHealth,
   RSSCustomFeed,
   RSSCustomFeedHealth,
@@ -53,15 +50,14 @@ import type {
   TMDBCandidate,
   WeComAppInfo,
 } from '../../api/types'
-import MediaSubscribeModal from '../../components/MediaSubscribeModal.vue'
 import ShareLinkModal, { type ShareLinkTarget } from '../../components/ShareLinkModal.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
+import { clearRouteQuery, navigateTo, route } from '../../router'
 import { canWrite, pushToast, reportError } from '../../stores/app'
 import {
   rssEditingSubId,
   rssKnownCustomSourceIds,
   rssLastSearchedQuery,
-  rssPanelInitialized,
   rssPanelMode,
   rssSearchResult,
   rssSelectedHashes,
@@ -252,177 +248,6 @@ const subViewMode = ref<'grid' | 'list'>('grid')
 const detailSubId = ref('')
 const brokenPosters = reactive<Record<string, boolean>>({})
 
-// TMDB + Douban Discovery & Subscribe state
-const discoverSource = ref<DiscoverSourceId>('tmdb_cn_tv')
-const discoverQuery = ref('')
-const discoverKind = ref<'' | 'tv' | 'movie'>('')
-const discoverLoading = ref(false)
-const discoverLoadingMore = ref(false)
-const discoverLoadedOnce = ref(false)
-const discoverItems = ref<DiscoverMediaItem[]>([])
-const discoverPage = ref(1)
-const discoverHasMore = ref(false)
-const discoverFallbackMsg = ref('')
-const discoverBrokenPosters = reactive<Record<string, boolean>>({})
-const subscribeModalTarget = ref<DiscoverMediaItem | null>(null)
-
-const discoverCategories: Array<{ id: DiscoverSourceId; label: string }> = [
-  { id: 'tmdb_cn_tv', label: '国产热播' },
-  { id: 'tmdb_on_air', label: '正在播出' },
-  { id: 'tmdb_trending_tv', label: '本周热剧' },
-  { id: 'tmdb_us_tv', label: '欧美热剧' },
-  { id: 'tmdb_jpkr_tv', label: '日韩剧集' },
-  { id: 'tmdb_anime', label: '热门动漫' },
-  { id: 'tmdb_trending_movie', label: '热门电影' },
-  { id: 'tmdb_now_playing', label: '院线新片' },
-  { id: 'douban_tv', label: '豆瓣热剧' },
-  { id: 'douban_tv_hot', label: '豆瓣全球剧' },
-  { id: 'douban_movie', label: '豆瓣热影' },
-  { id: 'douban_movie_top', label: '豆瓣热门电影' },
-]
-
-function discoverItemKey(item: DiscoverMediaItem): string {
-  return `${item.source}:${item.kind}:${item.tmdb_id || item.douban_id || item.title}`
-}
-
-async function loadDiscover(append = false) {
-  const nextPage = append ? discoverPage.value + 1 : 1
-  if (append) {
-    if (discoverLoadingMore.value || !discoverHasMore.value) return
-    discoverLoadingMore.value = true
-  } else {
-    discoverLoading.value = true
-    discoverFallbackMsg.value = ''
-  }
-  try {
-    const res = await rssApi.discover({
-      source: discoverSource.value,
-      q: discoverQuery.value.trim() || undefined,
-      kind: discoverKind.value || undefined,
-      page: nextPage,
-    })
-    const batch = res.items || []
-    if (append) {
-      const seen = new Set(discoverItems.value.map(discoverItemKey))
-      const merged = [...discoverItems.value]
-      for (const it of batch) {
-        const k = discoverItemKey(it)
-        if (!seen.has(k)) {
-          seen.add(k)
-          merged.push(it)
-        }
-      }
-      discoverItems.value = merged
-    } else {
-      discoverItems.value = batch
-    }
-    discoverPage.value = res.page || nextPage
-    discoverHasMore.value = Boolean(res.has_more) && batch.length > 0
-    discoverFallbackMsg.value = res.fallback_message || ''
-    discoverLoadedOnce.value = true
-  } catch (err) {
-    reportError(err, '加载 TMDB / 豆瓣发现列表失败')
-  } finally {
-    discoverLoading.value = false
-    discoverLoadingMore.value = false
-  }
-}
-
-function selectDiscoverSource(src: DiscoverSourceId) {
-  discoverSource.value = src
-  discoverQuery.value = ''
-  void loadDiscover(false)
-}
-
-function runDiscoverSearch() {
-  void loadDiscover(false)
-}
-
-function clearDiscoverSearch() {
-  discoverQuery.value = ''
-  discoverKind.value = ''
-  void loadDiscover(false)
-}
-
-function loadMoreDiscover() {
-  void loadDiscover(true)
-}
-
-let prefetchTimer: ReturnType<typeof setTimeout> | null = null
-
-function scheduleDiscoverPrefetch(item: DiscoverMediaItem) {
-  cancelDiscoverPrefetch()
-  prefetchTimer = setTimeout(() => {
-    rssApi.prefetchDiscoverDetail({
-      kind: item.kind,
-      id: item.tmdb_id,
-      douban_id: item.douban_id,
-      title: item.title,
-      year: item.year,
-    })
-  }, 150)
-}
-
-function cancelDiscoverPrefetch() {
-  if (prefetchTimer) {
-    clearTimeout(prefetchTimer)
-    prefetchTimer = null
-  }
-}
-
-function openDiscoverDetail(item: DiscoverMediaItem) {
-  cancelDiscoverPrefetch()
-  subscribeModalTarget.value = item
-}
-
-async function onMediaSubscribed(newSub: RSSSubscription) {
-  subscribeModalTarget.value = null
-  try {
-    const listRes = await rssApi.listSubscriptions()
-    subscriptions.value = listRes.items || []
-  } catch {
-    subscriptions.value = [newSub, ...subscriptions.value]
-  }
-  emit('update:topMode', 'rss')
-  panelMode.value = 'subs'
-  subStatusTab.value = 'subscribing'
-  // Refresh discover badges lazily in background
-  if (discoverLoadedOnce.value) {
-    void loadDiscover()
-  }
-}
-
-async function onOpenExistingSub(subId: string) {
-  subscribeModalTarget.value = null
-  emit('update:topMode', 'rss')
-  panelMode.value = 'subs'
-  const found = subscriptions.value.find(s => s.id === subId)
-  if (found) {
-    subStatusTab.value = subLifecycle(found)
-    await openSubDetail(found)
-  }
-}
-
-async function onOpenManualSearchFromModal(payload: { query: string; kind: 'tv' | 'movie'; tmdbId: number; title: string; season: number }) {
-  subscribeModalTarget.value = null
-  editingSubId.value = ''
-  emit('update:topMode', 'rss')
-  panelMode.value = 'search'
-  workbench.query = payload.query
-  workbench.tmdb_kind = payload.tmdbId > 0 ? payload.kind : ''
-  workbench.tmdb_id = payload.tmdbId || 0
-  workbench.tmdb_title = payload.title
-  workbench.season = payload.season || 0
-  lastSearchedQuery.value = payload.query
-  await runSearch()
-}
-
-watch(panelMode, mode => {
-  if (mode === 'discover' && !discoverLoadedOnce.value && !discoverLoading.value) {
-    void loadDiscover()
-  }
-})
-
 const detailSub = computed(() => subscriptions.value.find(s => s.id === detailSubId.value) || null)
 const sourceSubId = ref('')
 const sourceSub = computed(() => subscriptions.value.find(s => s.id === sourceSubId.value))
@@ -450,7 +275,7 @@ function openExtDrawer(tab: 'rss' | 'pansou' | 'cms' | 'webhook' = 'rss') {
   showExtConfig.value = true
 }
 
-function selectTopView(view: 'subs' | 'share' | 'discover' | 'search') {
+function selectTopView(view: 'subs' | 'share' | 'search') {
   openHeaderMenu.value = ''
   if (view === 'share') {
     emit('update:topMode', 'share')
@@ -475,6 +300,10 @@ function toggleRowMenu(hash: string) {
 
 function handleAddAction(target: 'discover' | 'search' | 'share') {
   openHeaderMenu.value = ''
+  if (target === 'discover') {
+    navigateTo('discover')
+    return
+  }
   if (target === 'share') {
     emit('open-add-share')
     return
@@ -908,8 +737,6 @@ function onKeydown(e: KeyboardEvent) {
       openHeaderMenu.value = ''
     } else if (showSaveDrawer.value) {
       showSaveDrawer.value = false
-    } else if (subscribeModalTarget.value) {
-      subscribeModalTarget.value = null
     } else if (showExtConfig.value) {
       showExtConfig.value = false
     } else if (detailSubId.value && !shareTarget.value) {
@@ -919,7 +746,6 @@ function onKeydown(e: KeyboardEvent) {
 }
 
 onUnmounted(() => {
-  cancelDiscoverPrefetch()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('click', closeHeaderMenus)
   if (pollTimer !== null) {
@@ -1370,7 +1196,17 @@ const evaluatedItems = computed<RSSSearchItem[]>(() => {
   })
 })
 
-type ResultSortMode = 'default' | 'season_ep_asc' | 'season_ep_desc' | 'pack_first' | 'quality_desc' | 'time_desc'
+type ResultSortMode =
+  | 'default'
+  | 'seeders_desc'
+  | 'seeders_asc'
+  | 'size_desc'
+  | 'size_asc'
+  | 'season_ep_asc'
+  | 'season_ep_desc'
+  | 'pack_first'
+  | 'quality_desc'
+  | 'time_desc'
 const resultSort = ref<ResultSortMode>('default')
 const userPickedSort = ref(false)
 const seasonFilter = ref<number>(0)
@@ -1534,6 +1370,21 @@ const visibleItems = computed(() => {
   if (mode === 'default') return list
   const copy = [...list]
   copy.sort((a, b) => {
+    if (mode === 'seeders_desc' || mode === 'seeders_asc') {
+      const hasA = typeof a.seeders === 'number'
+      const hasB = typeof b.seeders === 'number'
+      if (hasA !== hasB) return hasA ? -1 : 1
+      const diff = (b.seeders ?? 0) - (a.seeders ?? 0)
+      if (diff !== 0) return mode === 'seeders_desc' ? diff : -diff
+      return (b.size_bytes || 0) - (a.size_bytes || 0)
+    }
+    if (mode === 'size_desc' || mode === 'size_asc') {
+      const sa = a.size_bytes || 0
+      const sb = b.size_bytes || 0
+      if ((sa > 0) !== (sb > 0)) return sa > 0 ? -1 : 1
+      if (sb !== sa) return mode === 'size_desc' ? sb - sa : sa - sb
+      return compareBySeasonEpAsc(a, b)
+    }
     if (mode === 'season_ep_asc') {
       return compareBySeasonEpAsc(a, b)
     }
@@ -1712,19 +1563,7 @@ async function loadInitial() {
     builtinSources.value = srcRes.sources || []
     syncWorkbenchCustomSources(builtinSources.value)
     subscriptions.value = subRes.items || []
-    if (!rssPanelInitialized.value && !editingSubId.value && !searchResult.value) {
-      if (!subscriptions.value.length) {
-        panelMode.value = 'discover'
-      } else {
-        panelMode.value = 'subs'
-      }
-      rssPanelInitialized.value = true
-    } else {
-      rssPanelInitialized.value = true
-    }
-    if (panelMode.value === 'discover') {
-      void loadDiscover()
-    } else if (panelMode.value === 'subs') {
+    if (panelMode.value === 'subs') {
       if (subscribingSubs.value.length > 0) subStatusTab.value = 'subscribing'
       else if (incompleteSubs.value.length > 0) subStatusTab.value = 'incomplete'
       else if (completedSubs.value.length > 0) subStatusTab.value = 'completed'
@@ -2688,10 +2527,59 @@ function formatEpisode(season?: number, ep?: number, epEnd?: number): string {
   return `${s}${e1}`
 }
 
+async function consumeRouteIntent() {
+  if (route.section !== 'ingest' || route.sub !== 'subscriptions') return
+  const qMode = route.query.mode
+  const qRaw = (route.query.q || '').trim()
+  const qSubId = (route.query.sub_id || '').trim()
+
+  if (qSubId) {
+    clearRouteQuery()
+    emit('update:topMode', 'rss')
+    panelMode.value = 'subs'
+    const found = subscriptions.value.find(s => s.id === qSubId)
+    if (found) {
+      subStatusTab.value = subLifecycle(found)
+      await openSubDetail(found)
+    }
+    return
+  }
+
+  if (qMode === 'raw') {
+    emit('update:topMode', 'rss')
+    editingSubId.value = ''
+    panelMode.value = 'search'
+    clearSearchBindingState()
+    workbench.query = qRaw
+    if (route.query.tmdb_id && Number(route.query.tmdb_id) > 0 && (route.query.tmdb_kind === 'movie' || route.query.tmdb_kind === 'tv')) {
+      workbench.tmdb_kind = route.query.tmdb_kind
+      workbench.tmdb_id = Number(route.query.tmdb_id)
+      workbench.tmdb_title = route.query.tmdb_title || qRaw
+      workbench.season = Number(route.query.season || '0') || 0
+    } else {
+      userUnboundTmdb.value = true
+    }
+    lastSearchedQuery.value = qRaw
+    clearRouteQuery()
+    if (qRaw) {
+      await runSearch()
+    }
+  }
+}
+
+watch(
+  () => [route.query.mode, route.query.q, route.query.sub_id] as const,
+  ([m, , s]) => {
+    if (m === 'raw' || s) {
+      void consumeRouteIntent()
+    }
+  },
+)
+
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('click', closeHeaderMenus)
-  void loadInitial()
+  void loadInitial().then(() => consumeRouteIntent())
   void qbApi
     .getConfig()
     .then(cfg => {
@@ -2733,21 +2621,11 @@ onMounted(() => {
           type="button"
           role="tab"
           class="sub-seg-btn"
-          :class="{ active: props.topMode === 'rss' && panelMode === 'discover' }"
-          @click="selectTopView('discover')"
-        >
-          <Compass :size="13" />
-          <span>发现</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="sub-seg-btn"
           :class="{ active: props.topMode === 'rss' && panelMode === 'search' }"
           @click="selectTopView('search')"
         >
           <Search :size="13" />
-          <span>{{ editingSubId ? '调试规则' : '资源直搜' }}</span>
+          <span>{{ editingSubId ? '调试规则' : '手动搜源' }}</span>
         </button>
       </div>
 
@@ -2821,7 +2699,7 @@ onMounted(() => {
             </button>
             <button type="button" class="hdr-drop-item" role="menuitem" @click="handleAddAction('search')">
               <Search :size="14" />
-              <span><strong>关键字资源直搜</strong><small>按画质与压制组精准建立追更规则</small></span>
+              <span><strong>手动原词搜源</strong><small>无 TMDB 词条内容兜底检索与正则规则调试</small></span>
             </button>
             <button type="button" class="hdr-drop-item" role="menuitem" @click="handleAddAction('share')">
               <Link2 :size="14" />
@@ -2836,151 +2714,6 @@ onMounted(() => {
     <slot v-if="props.topMode === 'share'" name="share" />
 
     <template v-else>
-    <!-- TMDB + Douban Discovery & Media-First Subscribe Wall -->
-    <section v-if="panelMode === 'discover'" class="card discover-panel">
-      <div class="discover-head">
-        <div>
-          <span class="page-kicker">TMDB &amp; DOUBAN DISCOVERY</span>
-          <h2 class="card-title">搜作品详情 · 一键订阅并后台自动搜源</h2>
-          <p class="card-desc">
-            先从 TMDB 或豆瓣选定作品、季号与画质，一键加入追更后由后台自动去 PanSou / TG / BT 搜源、验活 115 分享并补齐入库；未开播新剧也可提前订阅等更新。
-          </p>
-        </div>
-        <div class="page-actions">
-          <button type="button" class="btn btn-sm" @click="panelMode = 'search'">
-            <Search :size="13" /> 手动搜资源 / 配置源
-          </button>
-        </div>
-      </div>
-
-      <form class="discover-search-bar" @submit.prevent="runDiscoverSearch">
-        <div class="search-input-wrap">
-          <Search :size="16" class="search-icon" />
-          <input
-            v-model="discoverQuery"
-            class="input search-input"
-            placeholder="输入剧名/电影名搜 TMDB · 豆瓣，或粘贴豆瓣链接（如 https://movie.douban.com/subject/...）"
-          />
-        </div>
-        <div class="view-seg" role="tablist" aria-label="类型过滤">
-          <button type="button" class="view-seg-btn" :class="{ active: discoverKind === '' }" @click="discoverKind = ''; runDiscoverSearch()">全部</button>
-          <button type="button" class="view-seg-btn" :class="{ active: discoverKind === 'tv' }" @click="discoverKind = 'tv'; runDiscoverSearch()">剧集</button>
-          <button type="button" class="view-seg-btn" :class="{ active: discoverKind === 'movie' }" @click="discoverKind = 'movie'; runDiscoverSearch()">电影</button>
-        </div>
-        <button type="submit" class="btn btn-primary" :disabled="discoverLoading">
-          <RefreshCw v-if="discoverLoading" :size="14" class="spin" />
-          <Search v-else :size="14" />
-          {{ discoverLoading ? '检索中…' : '查找作品' }}
-        </button>
-        <button v-if="discoverQuery" type="button" class="btn btn-sm" @click="clearDiscoverSearch">
-          <X :size="13" /> 返回榜单
-        </button>
-      </form>
-
-      <!-- Curated Hot / Trending Categories when browsing without search query -->
-      <div v-if="!discoverQuery.trim()" class="discover-cats">
-        <button
-          v-for="cat in discoverCategories"
-          :key="cat.id"
-          type="button"
-          class="filter-pill"
-          :class="{ active: discoverSource === cat.id }"
-          @click="selectDiscoverSource(cat.id)"
-        >
-          {{ cat.label }}
-        </button>
-      </div>
-
-      <div v-if="discoverFallbackMsg" class="discover-fallback-note">{{ discoverFallbackMsg }}</div>
-
-      <div v-if="discoverLoading && !discoverItems.length" class="empty-state" style="padding: 44px 16px">
-        <RefreshCw :size="22" class="spin" />
-        <strong>正在加载 TMDB / 豆瓣作品列表…</strong>
-      </div>
-
-      <div v-else-if="discoverItems.length" class="discover-body-stack">
-        <div class="discover-grid">
-          <article
-            v-for="item in discoverItems"
-            :key="discoverItemKey(item)"
-            class="discover-card"
-            @mouseenter="scheduleDiscoverPrefetch(item)"
-            @mouseleave="cancelDiscoverPrefetch"
-            @click="openDiscoverDetail(item)"
-          >
-            <div class="discover-poster-wrap">
-              <img
-                v-if="item.poster_url && !discoverBrokenPosters[discoverItemKey(item)]"
-                :src="item.poster_url"
-                :alt="item.title"
-                class="poster-img"
-                loading="lazy"
-                @error="discoverBrokenPosters[discoverItemKey(item)] = true"
-              />
-              <div v-else class="poster-fallback" :style="{ background: posterFallbackBg(discoverItemKey(item)) }">
-                <span>{{ (item.title || '?').slice(0, 2) }}</span>
-              </div>
-
-              <span class="discover-kind-tag">
-                {{ item.kind === 'tv' ? '剧集' : '电影' }}<template v-if="item.source === 'douban' && !item.tmdb_id"> · 豆瓣</template>
-              </span>
-
-              <span v-if="item.rating || item.douban_rating" class="discover-rating mono">
-                <Star :size="10" /> {{ (item.douban_rating || item.rating || 0).toFixed(1) }}
-              </span>
-
-              <span
-                v-if="item.subscribed"
-                class="discover-sub-badge"
-                :class="item.subscription_lifecycle === 'completed' ? 'done' : item.subscription_lifecycle === 'incomplete' ? 'warn' : 'ok'"
-              >
-                {{ item.subscription_lifecycle === 'completed' ? '已完成' : item.subscription_lifecycle === 'incomplete' ? '未完成' : '已订阅' }}
-              </span>
-              <span v-else-if="item.library_in_lib" class="discover-sub-badge lib">
-                {{ item.kind === 'movie' ? '库中已有' : `库内 ${item.library_episodes} 集` }}
-              </span>
-            </div>
-
-            <div class="discover-info">
-              <strong class="discover-title" :title="item.title">{{ item.title }}</strong>
-              <div class="discover-sub">
-                <span v-if="item.year" class="mono">{{ item.year }}</span>
-                <span v-if="item.episodes_info">{{ item.episodes_info }}</span>
-                <span v-else-if="item.original_title && item.original_title !== item.title" class="discover-orig-clip">
-                  {{ item.original_title }}
-                </span>
-              </div>
-            </div>
-          </article>
-        </div>
-
-        <div class="discover-more-bar">
-          <span class="muted-hint">已展示 {{ discoverItems.length }} 部作品</span>
-          <button
-            v-if="discoverHasMore"
-            type="button"
-            class="btn btn-sm discover-more-btn"
-            :disabled="discoverLoadingMore"
-            @click="loadMoreDiscover"
-          >
-            <RefreshCw v-if="discoverLoadingMore" :size="13" class="spin" />
-            <Plus v-else :size="13" />
-            {{ discoverLoadingMore ? '加载中…' : '加载更多（+24）' }}
-          </button>
-          <span v-else class="muted-hint">已到底部</span>
-        </div>
-      </div>
-
-      <div v-else-if="!discoverLoading" class="empty-state" style="padding: 40px 16px">
-        <Compass :size="24" />
-        <strong>未找到匹配的作品</strong>
-        <span>可尝试更换关键词、粘贴豆瓣详情页链接，或直接切到「资源直搜」按原始关键字搜索。</span>
-        <button type="button" class="btn btn-sm" style="margin-top: 8px" @click="panelMode = 'search'">
-          <Search :size="13" /> 去资源直搜
-        </button>
-      </div>
-    </section>
-
     <!-- Aggregated Search & Real-time Filter Workbench -->
     <section v-if="panelMode === 'search'" class="card sw-shell">
       <!-- Compact Editing Banner (only when debugging an existing subscription) -->
@@ -3002,6 +2735,19 @@ onMounted(() => {
             <X :size="13" /> 退出编辑
           </button>
         </div>
+      </div>
+      <div v-else class="sw-editing-bar">
+        <span>
+          <Sparkles :size="13" />
+          手动搜源用于<strong>网盘合集 / 综艺赛事等无 TMDB 词条内容</strong>或<strong>调试订阅正则</strong>；常规电影/剧集推荐先选片锁定年份与 ID，避免同名串版。
+        </span>
+        <button
+          type="button"
+          class="btn btn-sm"
+          @click="navigateTo('search', '', { q: workbench.query.trim() || undefined })"
+        >
+          <Compass :size="12" /> 去选片找源 →
+        </button>
       </div>
 
       <!-- Row 1: Single Dominant Search Bar -->
@@ -3438,6 +3184,10 @@ onMounted(() => {
               @change="userPickedSort = true"
             >
               <option value="default">默认排序</option>
+              <option value="seeders_desc">做种人数：从多到少</option>
+              <option value="seeders_asc">做种人数：从少到多</option>
+              <option value="size_desc">文件体积：从大到小</option>
+              <option value="size_asc">文件体积：从小到大</option>
               <option value="season_ep_asc">按季/集升序</option>
               <option value="season_ep_desc">按季/集降序</option>
               <option value="pack_first">全季/合集优先</option>
@@ -3530,13 +3280,19 @@ onMounted(() => {
 
             <div class="sw-row-main">
               <div class="sw-row-title" :title="item.title">{{ item.title }}</div>
+              <div v-if="item.subtitle" class="sw-muted" style="font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap" :title="item.subtitle">
+                {{ item.subtitle }}
+              </div>
               <div class="sw-row-meta">
                 <span v-if="item.kind === 'share115'" class="sw-tag ok"><Zap :size="10" /> 115 秒存</span>
                 <span v-else-if="item.magnet?.toLowerCase().startsWith('ed2k://')" class="sw-tag">电驴</span>
-                <span v-else-if="item.deferred_torrent" class="sw-tag accent" title="提交时本地计算纯 InfoHash，绝不传递 Passkey">
-                  <ShieldCheck :size="10" /> PT 纯Hash
+                <span v-else-if="item.deferred_torrent || item.is_private_torrent" class="sw-tag accent" title="私有 PT 种子源">
+                  <ShieldCheck :size="10" /> {{ item.indexer || 'PT 种子' }}
                 </span>
                 <span v-else class="sw-tag">磁力</span>
+
+                <span v-if="item.download_volume_factor === 0" class="sw-tag ok">Free</span>
+                <span v-else-if="typeof item.download_volume_factor === 'number' && item.download_volume_factor > 0 && item.download_volume_factor <= 0.5" class="sw-tag warn">50%</span>
 
                 <span v-if="item.parsed.mapped && item.parsed.raw_episode_label" class="sw-tag accent mono">
                   {{ item.parsed.raw_episode_label }}→{{ item.parsed.episode_label }}
@@ -3544,11 +3300,25 @@ onMounted(() => {
                 <span v-else-if="item.parsed.episode_label" class="sw-tag accent mono">{{ item.parsed.episode_label }}</span>
                 <span v-if="item.parsed.quality_label" class="sw-tag mono">{{ item.parsed.quality_label }}</span>
                 <span v-if="item.parsed.group" class="sw-tag">{{ item.parsed.group }}</span>
+                <span v-if="item.size_bytes" class="sw-tag mono">{{ formatBytes(item.size_bytes) }}</span>
+                <span v-if="typeof item.seeders === 'number'" class="sw-tag mono" :class="item.seeders > 0 ? 'ok' : 'warn'">
+                  ↑{{ item.seeders }}
+                </span>
                 <span v-if="item.parsed.is_season_pack" class="sw-tag ok">全季包</span>
                 <span v-else-if="item.parsed.is_batch" class="sw-tag warn">合集</span>
 
                 <a
-                  v-if="item.kind === 'share115' && item.share_url"
+                  v-if="item.detail_url"
+                  :href="item.detail_url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="sw-inline-link"
+                  title="在新标签页打开原帖详情页"
+                >
+                  <ExternalLink :size="11" /> 原帖
+                </a>
+                <a
+                  v-else-if="item.kind === 'share115' && item.share_url"
                   :href="item.share_url"
                   target="_blank"
                   rel="noopener noreferrer"
@@ -4193,7 +3963,7 @@ onMounted(() => {
           <strong v-else>暂无已完成订阅</strong>
           <span v-if="subStatusTab === 'completed'">剧集在 TMDB 完结且全集入库后，会自动归档到这里（也可以在详情里手动标记完成）。</span>
           <span v-else>点击右上角「新增追更」即可搜索片名并一键开启追更。</span>
-          <button v-if="subStatusTab !== 'completed'" type="button" class="btn btn-primary btn-sm" style="margin-top: 8px" @click="panelMode = 'discover'">
+          <button v-if="subStatusTab !== 'completed'" type="button" class="btn btn-primary btn-sm" style="margin-top: 8px" @click="navigateTo('discover')">
             <Plus :size="13" /> 去发现页新增追更
           </button>
         </template>
@@ -4545,16 +4315,6 @@ onMounted(() => {
       @close="sourceSubId = ''"
       @manage="manageCustomSources"
       @saved="onSourcesSaved"
-    />
-
-    <MediaSubscribeModal
-      :target="subscribeModalTarget"
-      :cms-enabled="cmsEnabledSaved"
-      :can-write="canWrite"
-      @close="subscribeModalTarget = null"
-      @subscribed="onMediaSubscribed"
-      @open-existing="onOpenExistingSub"
-      @open-manual-search="onOpenManualSearchFromModal"
     />
 
     <ShareLinkModal :target="shareTarget" @close="shareTarget = null" />
@@ -7044,214 +6804,6 @@ onMounted(() => {
   color: var(--text-muted);
   text-align: center;
   padding: 10px 0;
-}
-
-/* TMDB + Douban Discovery Wall */
-.discover-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.discover-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-}
-
-.discover-search-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
-.discover-cats {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.discover-fallback-note {
-  padding: 7px 11px;
-  border-radius: var(--radius-sm);
-  background: rgba(245, 158, 11, 0.1);
-  border: 1px solid rgba(245, 158, 11, 0.28);
-  color: #d97706;
-  font-size: 12px;
-}
-
-.discover-body-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.discover-grid {
-  display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 14px;
-}
-
-@media (min-width: 1520px) {
-  .discover-grid {
-    grid-template-columns: repeat(8, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 1119px) {
-  .discover-grid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 759px) {
-  .discover-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 10px;
-  }
-}
-
-@media (max-width: 519px) {
-  .discover-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
-}
-
-.discover-more-bar {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 14px;
-  padding-top: 6px;
-  border-top: 1px dashed var(--border-subtle);
-  font-size: 12px;
-}
-
-.discover-more-btn {
-  min-width: 160px;
-  justify-content: center;
-}
-
-.discover-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  cursor: pointer;
-  border-radius: var(--radius-md);
-  transition: transform 0.16s ease;
-}
-
-.discover-card:hover {
-  transform: translateY(-3px);
-}
-
-.discover-card:hover .discover-poster-wrap {
-  border-color: var(--accent);
-  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.18);
-}
-
-.discover-poster-wrap {
-  position: relative;
-  width: 100%;
-  aspect-ratio: 2 / 3;
-  border-radius: 10px;
-  overflow: hidden;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  transition: border-color 0.16s ease, box-shadow 0.16s ease;
-}
-
-.discover-kind-tag {
-  position: absolute;
-  top: 7px;
-  left: 7px;
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: rgba(15, 23, 42, 0.76);
-  color: #f8fafc;
-  font-size: 10px;
-  font-weight: 700;
-  backdrop-filter: blur(4px);
-}
-
-.discover-rating {
-  position: absolute;
-  top: 7px;
-  right: 7px;
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: rgba(15, 23, 42, 0.78);
-  color: #fbbf24;
-  font-size: 10.5px;
-  font-weight: 700;
-  backdrop-filter: blur(4px);
-}
-
-.discover-sub-badge {
-  position: absolute;
-  left: 7px;
-  bottom: 7px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 700;
-  color: #fff;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
-}
-
-.discover-sub-badge.ok {
-  background: rgba(16, 185, 129, 0.92);
-}
-
-.discover-sub-badge.done {
-  background: rgba(13, 148, 136, 0.92);
-}
-
-.discover-sub-badge.warn {
-  background: rgba(217, 119, 6, 0.92);
-}
-
-.discover-sub-badge.lib {
-  background: rgba(59, 130, 246, 0.9);
-}
-
-.discover-info {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 0 2px;
-}
-
-.discover-title {
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.discover-sub {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--text-secondary);
-  overflow: hidden;
-  white-space: nowrap;
-}
-
-.discover-orig-clip {
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 @media (max-width: 900px) {

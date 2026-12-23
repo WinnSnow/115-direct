@@ -12,6 +12,8 @@ import (
 
 type ParsedRelease struct {
 	Group           string        `json:"group,omitempty"`
+	EpisodeCount    int           `json:"episode_count,omitempty"`
+	DetectedYear    int           `json:"detected_year,omitempty"`
 	RawSeason       int           `json:"raw_season,omitempty"`
 	RawEpisode      int           `json:"raw_episode,omitempty"`
 	RawEpisodeEnd   int           `json:"raw_episode_end,omitempty"`
@@ -31,6 +33,12 @@ type ParsedRelease struct {
 }
 
 var (
+	// Word boundaries exclude contiguous dates, CRC32s and tokens such as EP1988.
+	releaseYearRE = regexp.MustCompile(`\b(?:19[5-9]\d|20[0-3]\d)\b`)
+	// Spaced episode numbers and range endpoints can still look like years.
+	yearEpisodeRE  = regexp.MustCompile(`(?i)(?:\b(?:S\d{1,2}E[.\s-]*|EP(?:ISODE)?[.\s-]*|E)|(?:第|更(?:新)?至)\s*)\d{1,4}(?:\s*[-~～–—至到]\s*\d{1,4})?|\d{1,4}(?:\s*[-~～–—至到]\s*\d{1,4})?\s*[集话話回期]`)
+	releaseMediaRE = regexp.MustCompile(`(?i)\b(?:\d{3,4}[pi]|[48]k|uhd|blu[. -]?ray|web[. -]?(?:dl|rip)|remux|[xh]\.?26[45]|hevc)\b`)
+
 	// Group extraction: leading [Group] or 【Group】, or trailing -Group
 	leadingGroupRE  = regexp.MustCompile(`^\s*(?:\[([^\[\]]{2,40})\]|【([^【】]{2,40})】)`)
 	trailingGroupRE = regexp.MustCompile(`-([A-Za-z0-9][A-Za-z0-9._]{1,24})(?:\.[a-z0-9]{2,4})?$`)
@@ -52,6 +60,12 @@ var (
 	cnSeasonsAllSuffixRE = regexp.MustCompile(`(\d{1,2}|[一二两兩三四五六七八九十]+)\s*季\s*全`)
 	enSeasonRangeSRE     = regexp.MustCompile(`(?i)\bS(\d{1,2})\s*[-~–—&+]\s*S(\d{1,2})(?:\b|[^0-9E])`)
 	enSeasonRangeWordRE  = regexp.MustCompile(`(?i)\bSeasons?\s*(\d{1,2})\s*(?:[-~–—&+]|to|and)\s*(?:Season\s*)?(\d{1,2})\b`)
+
+	// Subtitles often describe a rolling release whose scene title only says S01.
+	subtitleFullRE     = regexp.MustCompile(`(?:全|共)\s*(\d{1,4})\s*[集话話期]`)
+	subtitleRangeRE    = regexp.MustCompile(`(?:^|[^\d])(?:第\s*)?(\d{1,4})\s*[-~～–—至到]\s*(?:第\s*)?(\d{1,4})\s*[集话話期]`)
+	subtitleEPRangeRE  = regexp.MustCompile(`(?i)\bEP?\s*(\d{1,4})\s*[-~～–—至到]\s*(?:EP?\s*)?(\d{1,4})\b`)
+	subtitleProgressRE = regexp.MustCompile(`更(?:新)?至\s*(?:第\s*)?(\d{1,4})\s*([集话話回期])?\b`)
 
 	// Episode markers
 	epFractionRE   = regexp.MustCompile(`更(?:新)?(?:至)?\s*(\d{1,4})\s*/\s*(\d{1,4})\s*[集话話回]`)
@@ -81,6 +95,34 @@ var (
 	// Strip known noise before fallback dash-number scanning
 	stripBeforeDashRE = regexp.MustCompile(`(?i)(?:2160p|1080p|1080i|720p|480p|4k|x26[45]|h\.?26[45]|10bit|8bit|\d{2,3}fps|5\.1|7\.1|2\.0|\[[0-9a-f]{8}\]|\([0-9a-f]{8}\))`)
 )
+
+func detectReleaseYear(title string) int {
+	// Treat underscores as scene separators rather than part of a word.
+	title = strings.ReplaceAll(title, "_", ".")
+	if !releaseYearRE.MatchString(title) {
+		return 0
+	}
+	title = yearEpisodeRE.ReplaceAllString(title, " ")
+	years := releaseYearRE.FindAllStringIndex(title, -1)
+	if len(years) == 0 {
+		return 0
+	}
+	// In "2012.2009.2160p" the first number is the title. Prefer the last
+	// year before technical tags; still accept releases prefixed with quality.
+	pick := years[0]
+	if len(years) > 1 {
+		afterFirst := pick[1]
+		tag := releaseMediaRE.FindStringIndex(title[afterFirst:])
+		for _, loc := range years[1:] {
+			if tag != nil && loc[0] >= afterFirst+tag[0] {
+				break
+			}
+			pick = loc
+		}
+	}
+	year, _ := strconv.Atoi(title[pick[0]:pick[1]])
+	return year
+}
 
 func chineseNumToInt(s string) int {
 	digits := map[rune]int{'一': 1, '二': 2, '两': 2, '兩': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
@@ -317,8 +359,9 @@ func formatQualitySummary(q store.Quality) string {
 // merged into TMDB Season 1) while RawSeason preserves the literal season parsed from the title.
 func ParseRelease(title string, targetSeason int, episodeOffset int) ParsedRelease {
 	rel := ParsedRelease{
-		Group:   extractGroup(title),
-		Quality: organize.ParseQuality(title),
+		Group:        extractGroup(title),
+		DetectedYear: detectReleaseYear(title),
+		Quality:      organize.ParseQuality(title),
 	}
 	rel.QualityLabel = formatQualitySummary(rel.Quality)
 	rel.IsNonVideo = nonVideoRE.MatchString(title)
@@ -481,42 +524,7 @@ func ParseRelease(title string, targetSeason int, episodeOffset int) ParsedRelea
 		if rel.Season == 0 {
 			rel.Season = extractSeason(title)
 		}
-		rawSeason := rel.Season
-		if rawSeason == 0 {
-			rawSeason = 1
-		}
-		rel.RawSeason = rawSeason
-		rel.RawEpisode = rel.Episode
-		rel.RawEpisodeEnd = rel.EpisodeEnd
-		if rel.RawEpisodeEnd > rel.RawEpisode {
-			rel.RawEpisodeLabel = fmt.Sprintf("S%02dE%02d-E%02d", rel.RawSeason, rel.RawEpisode, rel.RawEpisodeEnd)
-		} else {
-			rel.RawEpisodeLabel = fmt.Sprintf("S%02dE%02d", rel.RawSeason, rel.RawEpisode)
-		}
-
-		// Map season to TMDB target season when explicitly configured (e.g., S03 -> TMDB S01).
-		if targetSeason > 0 {
-			rel.Season = targetSeason
-		} else {
-			rel.Season = rawSeason
-		}
-		if episodeOffset != 0 {
-			if rel.Episode+episodeOffset > 0 {
-				rel.Episode += episodeOffset
-				rel.EpisodeEnd += episodeOffset
-			}
-		}
-		rel.Mapped = rel.Season != rel.RawSeason || rel.Episode != rel.RawEpisode || rel.EpisodeEnd != rel.RawEpisodeEnd
-		// Treat ranges spanning 5+ episodes (e.g. 01-26) as batch packs,
-		// while keeping 2-4 episode weekly drops (e.g. 35-36, 31-34) as normal updates.
-		if rel.EpisodeEnd-rel.Episode >= 4 {
-			rel.IsBatch = true
-		}
-		if rel.EpisodeEnd > rel.Episode {
-			rel.EpisodeLabel = fmt.Sprintf("S%02dE%02d-E%02d", rel.Season, rel.Episode, rel.EpisodeEnd)
-		} else {
-			rel.EpisodeLabel = fmt.Sprintf("S%02dE%02d", rel.Season, rel.Episode)
-		}
+		rel.mapEpisodes(targetSeason, episodeOffset)
 	} else {
 		// Whole-season / multi-season pack without individual episode numbers
 		// (e.g. "塔尔萨之王 第一季和第二季", "权力的游戏 1-8季", "Tulsa.King.S01-S02.2160p", "塔尔萨之王 第4季")
@@ -554,4 +562,77 @@ func ParseRelease(title string, targetSeason int, episodeOffset int) ParsedRelea
 	}
 
 	return rel
+}
+
+func episodeRangeLabel(season, start, end int) string {
+	if end > start {
+		return fmt.Sprintf("S%02dE%02d-E%02d", season, start, end)
+	}
+	return fmt.Sprintf("S%02dE%02d", season, start)
+}
+
+// Apply identical raw/target numbering to title and subtitle episode ranges.
+func (rel *ParsedRelease) mapEpisodes(targetSeason, episodeOffset int) {
+	rel.RawSeason = max(1, rel.Season)
+	rel.RawEpisode, rel.RawEpisodeEnd = rel.Episode, rel.EpisodeEnd
+	rel.RawEpisodeLabel = episodeRangeLabel(rel.RawSeason, rel.RawEpisode, rel.RawEpisodeEnd)
+	rel.Season = rel.RawSeason
+	if targetSeason > 0 {
+		rel.Season = targetSeason
+	}
+	if episodeOffset != 0 && rel.Episode+episodeOffset > 0 {
+		rel.Episode += episodeOffset
+		rel.EpisodeEnd += episodeOffset
+	}
+	rel.Mapped = rel.Season != rel.RawSeason || rel.Episode != rel.RawEpisode
+	// Keep weekly drops of two to four episodes distinct from batch packs.
+	rel.IsBatch = rel.IsBatch || rel.EpisodeEnd-rel.Episode >= 4
+	rel.EpisodeLabel = episodeRangeLabel(rel.Season, rel.Episode, rel.EpisodeEnd)
+}
+
+func enrichParsedFromSubtitle(rel *ParsedRelease, subtitle string, targetSeason, episodeOffset int) {
+	if rel == nil || rel.HasEpisode || rel.IsNonVideo || subtitle == "" {
+		return
+	}
+	// Only explicit episode markers count. Never run the general release
+	// parser over a synopsis, which may contain dates and unrelated numbers.
+	season := rel.RawSeason
+	if season <= 0 {
+		season = extractExplicitSeason(subtitle)
+	}
+	var start, end int
+	if m := subtitleRangeRE.FindStringSubmatch(subtitle); m != nil {
+		start, _ = strconv.Atoi(m[1])
+		end, _ = strconv.Atoi(m[2])
+	} else if m := subtitleEPRangeRE.FindStringSubmatch(subtitle); m != nil {
+		start, _ = strconv.Atoi(m[1])
+		end, _ = strconv.Atoi(m[2])
+	} else if m := subtitleProgressRE.FindStringSubmatch(subtitle); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		if m[2] != "" || isPlausibleEpisode(n) {
+			start, end = 1, n
+		}
+	} else if m := subtitleFullRE.FindStringSubmatch(subtitle); m != nil &&
+		!strings.Contains(subtitle, "更至") && !strings.Contains(subtitle, "更新至") {
+		n, _ := strconv.Atoi(m[1])
+		if n > 0 && n <= 2000 {
+			rel.EpisodeCount = n
+			if !rel.IsSeasonPack {
+				if season == 0 {
+					season = max(1, targetSeason)
+				}
+				rel.RawSeason, rel.Season, rel.SeasonEnd = season, season, season
+				rel.IsSeasonPack, rel.IsBatch = true, true
+				rel.EpisodeLabel = fmt.Sprintf("S%02d 全季", season)
+			}
+		}
+		return
+	}
+	if start <= 0 || end < start || end > 2000 {
+		return
+	}
+	rel.IsSeasonPack, rel.IsBatch, rel.HasEpisode = false, false, true
+	rel.SeasonEnd, rel.EpisodeCount = 0, 0
+	rel.Season, rel.Episode, rel.EpisodeEnd = season, start, end
+	rel.mapEpisodes(targetSeason, episodeOffset)
 }

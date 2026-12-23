@@ -17,82 +17,80 @@ type TMDBClient interface {
 	Season(ctx context.Context, id int64, number int) (*tmdb.SeasonDetails, error)
 }
 
-func pickBestTMDBCandidate(cands []tmdb.Candidate, query, preferredKind, inferredKind string) *tmdb.Candidate {
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" || len(cands) == 0 {
+// Break ties in upstream popularity order without sorting the client's slice.
+func pickBestTMDBCandidate(cands []tmdb.Candidate, query, preferredKind, inferredKind string, expectedYear int) *tmdb.Candidate {
+	base, year := splitMediaYear(query)
+	if expectedYear > 0 {
+		year = expectedYear
+	}
+	q := normalizeMediaKey(base)
+	if q == "" {
 		return nil
 	}
-	// If user explicitly locked movie/tv, filter strictly first.
-	pool := cands
-	if preferredKind == "tv" || preferredKind == "movie" {
-		var strict []tmdb.Candidate
-		for _, c := range cands {
-			if c.Kind == preferredKind {
-				strict = append(strict, c)
+	best, bestScore := -1, -1
+	for i, c := range cands {
+		if preferredKind != "" && c.Kind != preferredKind {
+			continue
+		}
+		score := 0
+		for _, title := range []string{c.Title, c.OriginalTitle} {
+			t := normalizeMediaKey(title)
+			if t == q {
+				score = 200
+				break
+			}
+			if t != "" && (strings.Contains(t, q) || strings.Contains(q, t)) {
+				score = 100
 			}
 		}
-		if len(strict) > 0 {
-			pool = strict
-		}
-	}
-
-	isExact := func(c tmdb.Candidate) bool {
-		return strings.EqualFold(strings.TrimSpace(c.Title), q) || strings.EqualFold(strings.TrimSpace(c.OriginalTitle), q)
-	}
-	isClose := func(c tmdb.Candidate) bool {
-		tl := strings.ToLower(strings.TrimSpace(c.Title))
-		ol := strings.ToLower(strings.TrimSpace(c.OriginalTitle))
-		return (tl != "" && (strings.Contains(tl, q) || strings.Contains(q, tl))) ||
-			(ol != "" && (strings.Contains(ol, q) || strings.Contains(q, ol)))
-	}
-
-	// 1. Exact title match matching preferred/inferred kind
-	wantKind := preferredKind
-	if wantKind == "" {
-		wantKind = inferredKind
-	}
-	if wantKind != "" {
-		for i := range pool {
-			if pool[i].Kind == wantKind && isExact(pool[i]) {
-				hit := pool[i]
-				return &hit
+		if year > 0 && c.Year > 0 {
+			if c.Year == year {
+				score += 50
+			} else {
+				score -= 40
 			}
 		}
-	}
-	// 2. Any exact title match (e.g. searching movie "流浪地球2" even if RSS had few items)
-	for i := range pool {
-		if isExact(pool[i]) {
-			hit := pool[i]
-			return &hit
+		if c.Kind == inferredKind {
+			score += 5
+		}
+		if score > bestScore {
+			best, bestScore = i, score
 		}
 	}
-	// 3. Close title match matching preferred/inferred kind
-	if wantKind != "" {
-		for i := range pool {
-			if pool[i].Kind == wantKind && isClose(pool[i]) {
-				hit := pool[i]
-				return &hit
-			}
-		}
+	if best < 0 {
+		return nil
 	}
-	// 4. Any close title match
-	for i := range pool {
-		if isClose(pool[i]) {
-			hit := pool[i]
-			return &hit
-		}
+	hit := cands[best]
+	// Do not turn an explicit request for a missing remake into an IMDb
+	// lookup for the older film. Keyword-only feeds can still be searched.
+	if hit.Kind == "movie" && year > 0 && hit.Year > 0 && hit.Year != year {
+		return nil
 	}
-	// 5. Fallback to top candidate of wanted kind, then top overall
-	if wantKind != "" {
-		for i := range pool {
-			if pool[i].Kind == wantKind {
-				hit := pool[i]
-				return &hit
-			}
-		}
-	}
-	hit := pool[0]
 	return &hit
+}
+
+// Only offer genuine same-name alternatives, not unrelated search results.
+func tmdbAlternatives(cands []tmdb.Candidate, hit *tmdb.Candidate, title string) []tmdb.Candidate {
+	q := normalizeMediaKey(title)
+	if name := normalizeMediaKey(hit.Title); name != "" && q != normalizeMediaKey(hit.OriginalTitle) {
+		q = name
+	}
+	var out []tmdb.Candidate
+	seen := make(map[int64]bool)
+	for _, c := range cands {
+		if c.Kind != hit.Kind || seen[c.ID] || (normalizeMediaKey(c.Title) != q && normalizeMediaKey(c.OriginalTitle) != q) {
+			continue
+		}
+		seen[c.ID] = true
+		out = append(out, c)
+		if len(out) == 6 {
+			break
+		}
+	}
+	if len(out) < 2 {
+		return nil
+	}
+	return out
 }
 
 type AutoAlignMapping struct {
@@ -114,6 +112,13 @@ func autoAlignItemsWithTMDB(ctx context.Context, client TMDBClient, tmdbID int64
 	}
 	details, err := client.Details(ctx, "tv", tmdbID)
 	if err != nil || details == nil {
+		return nil, nil
+	}
+	return alignWithTMDBDetails(ctx, client, tmdbID, details, items)
+}
+
+func alignWithTMDBDetails(ctx context.Context, client TMDBClient, tmdbID int64, details *tmdb.Details, items []*SearchItem) ([]AutoAlignMapping, []int) {
+	if len(items) == 0 {
 		return nil, nil
 	}
 	hasSeason := map[int]bool{}

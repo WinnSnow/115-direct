@@ -39,6 +39,7 @@ type DiscoverItem struct {
 	Source                string  `json:"source"` // tmdb | douban
 	Kind                  string  `json:"kind"`   // tv | movie
 	TMDBID                int64   `json:"tmdb_id,omitempty"`
+	IMDbID                string  `json:"imdb_id,omitempty"`
 	DoubanID              string  `json:"douban_id,omitempty"`
 	Title                 string  `json:"title"`
 	OriginalTitle         string  `json:"original_title,omitempty"`
@@ -88,6 +89,7 @@ type ExistingSubBrief struct {
 type DiscoverDetailResponse struct {
 	Kind                  string               `json:"kind"`
 	TMDBID                int64                `json:"tmdb_id,omitempty"`
+	IMDbID                string               `json:"imdb_id,omitempty"`
 	DoubanID              string               `json:"douban_id,omitempty"`
 	DoubanURL             string               `json:"douban_url,omitempty"`
 	DoubanRating          float64              `json:"douban_rating,omitempty"`
@@ -147,11 +149,9 @@ type discoverMetaCacheEntry struct {
 }
 
 var (
-	doubanCacheMu        sync.RWMutex
-	doubanCache          = map[string]doubanCacheEntry{}
-	doubanSubjectCacheMu sync.RWMutex
-	doubanSubjectCache   = map[string]doubanSubjectCacheEntry{}
-	doubanHTTP           = &http.Client{Timeout: 8 * time.Second}
+	doubanCacheMu sync.RWMutex
+	doubanCache   = map[string]doubanCacheEntry{}
+	doubanHTTP    = &http.Client{Timeout: 8 * time.Second}
 )
 
 type doubanSubject struct {
@@ -193,10 +193,17 @@ func tmdbPosterProxyURL(path string) string {
 	return "/api/v1/tmdb/image?path=" + url.QueryEscape(p)
 }
 
+var mediaKeyReplacer = strings.NewReplacer(" ", "", "：", ":", "·", "", "-", "", "—", "", "《", "", "》", "", "（", "(", "）", ")")
+
 func normalizeMediaKey(title string) string {
-	s := strings.ToLower(strings.TrimSpace(title))
-	s = strings.NewReplacer(" ", "", "：", ":", "·", "", "-", "", "—", "", "《", "", "》", "", "（", "(", "）", ")").Replace(s)
-	return s
+	return mediaKeyReplacer.Replace(strings.ToLower(strings.TrimSpace(title)))
+}
+
+func (s *Service) doubanClient() *http.Client {
+	if s.DoubanHTTP != nil {
+		return s.DoubanHTTP
+	}
+	return doubanHTTP
 }
 
 func (s *Service) DiscoverMedia(ctx context.Context, req DiscoverRequest) (*DiscoverResponse, error) {
@@ -205,10 +212,7 @@ func (s *Service) DiscoverMedia(ctx context.Context, req DiscoverRequest) (*Disc
 		source = "tmdb_cn_tv"
 	}
 	query := strings.TrimSpace(req.Query)
-	kindFilter := strings.ToLower(strings.TrimSpace(req.Kind))
-	if kindFilter != "tv" && kindFilter != "movie" {
-		kindFilter = ""
-	}
+	kindFilter := mediaKind(req.Kind)
 	page := req.Page
 	if page <= 0 {
 		page = 1
@@ -218,11 +222,14 @@ func (s *Service) DiscoverMedia(ctx context.Context, req DiscoverRequest) (*Disc
 
 	// 1. Direct Douban URL or douban:<id> paste -> fetch Douban subject + resolve TMDB!
 	if dbID := extractDoubanID(query); dbID != "" {
-		sub, err := fetchDoubanSubject(ctx, dbID, kindFilter)
+		sub, err := s.fetchDoubanSubject(ctx, dbID, kindFilter)
 		if err != nil {
 			return nil, fmt.Errorf("解析豆瓣条目失败：%w", err)
 		}
 		item := discoverItemFromDoubanSubject(sub)
+		if kindFilter != "" && item.Kind != kindFilter {
+			return resp, nil
+		}
 		if cand := s.resolveDoubanToTMDB(ctx, sub.Title, sub.OriginalTitle, sub.Aka, parseIntSafe(sub.Year), item.Kind); cand != nil {
 			item.TMDBID = cand.ID
 			item.Kind = cand.Kind
@@ -268,67 +275,14 @@ func (s *Service) DiscoverMedia(ctx context.Context, req DiscoverRequest) (*Disc
 				defer wg.Done()
 				dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				defer cancel()
-				if list, err := searchDoubanSuggest(dCtx, query); err == nil {
+				if list, err := s.searchDoubanSuggest(dCtx, query); err == nil {
 					dbItems = list
 				}
 			}()
 		}
 		wg.Wait()
 
-		seenKey := map[string]int{}
-		for _, c := range tmdbItems {
-			if kindFilter != "" && c.Kind != kindFilter {
-				continue
-			}
-			it := DiscoverItem{
-				Source:        "tmdb",
-				Kind:          c.Kind,
-				TMDBID:        c.ID,
-				Title:         c.Title,
-				OriginalTitle: c.OriginalTitle,
-				Year:          c.Year,
-				Date:          c.Date,
-				Rating:        c.Rating,
-				Overview:      c.Overview,
-				PosterPath:    c.PosterPath,
-				PosterURL:     tmdbPosterProxyURL(c.PosterPath),
-			}
-			k := normalizeMediaKey(c.Title) + "|" + c.Kind
-			seenKey[k] = len(resp.Items)
-			resp.Items = append(resp.Items, it)
-		}
-
-		// Merge Douban suggestions: attach DoubanID to existing TMDB hit or append Douban-only hit (great for brand-new CN shows!)
-		for _, d := range dbItems {
-			if kindFilter != "" && d.Kind != kindFilter {
-				continue
-			}
-			k := normalizeMediaKey(d.Title) + "|" + d.Kind
-			if idx, ok := seenKey[k]; ok {
-				if resp.Items[idx].DoubanID == "" {
-					resp.Items[idx].DoubanID = d.DoubanID
-					resp.Items[idx].DoubanURL = d.DoubanURL
-				}
-				if resp.Items[idx].EpisodesInfo == "" {
-					resp.Items[idx].EpisodesInfo = d.EpisodesInfo
-				}
-				continue
-			}
-			// Also check opposite kind match by title+year before appending duplicate
-			altKind := "movie"
-			if d.Kind == "movie" {
-				altKind = "tv"
-			}
-			if idx, ok := seenKey[normalizeMediaKey(d.Title)+"|"+altKind]; ok && (d.Year == 0 || resp.Items[idx].Year == d.Year) {
-				if resp.Items[idx].DoubanID == "" {
-					resp.Items[idx].DoubanID = d.DoubanID
-					resp.Items[idx].DoubanURL = d.DoubanURL
-				}
-				continue
-			}
-			seenKey[k] = len(resp.Items)
-			resp.Items = append(resp.Items, d)
-		}
+		resp.Items = mergeDiscoverItems(tmdbItems, dbItems, kindFilter)
 
 		if len(resp.Items) == 0 && tmdbErr != nil {
 			return nil, fmt.Errorf("搜索 TMDB 失败：%w", tmdbErr)
@@ -469,6 +423,65 @@ func (s *Service) fetchTMDBDiscoverBatch(ctx context.Context, category string, u
 	return out, hasMore, nil
 }
 
+// Keep each TMDB identity, even if several films share a title and year. Year
+// zero indexes the entire name/kind group for unambiguous weak matches only.
+func mergeDiscoverItems(cands []tmdb.Candidate, suggestions []DiscoverItem, kind string) []DiscoverItem {
+	type mediaKey struct {
+		title, kind string
+		year        int
+	}
+	items := make([]DiscoverItem, 0, len(cands)+len(suggestions))
+	seenKey := make(map[mediaKey][]int)
+	for _, c := range cands {
+		if kind != "" && c.Kind != kind {
+			continue
+		}
+		key := mediaKey{normalizeMediaKey(c.Title), c.Kind, c.Year}
+		if c.Year > 0 {
+			seenKey[key] = append(seenKey[key], len(items))
+			key.year = 0
+		}
+		seenKey[key] = append(seenKey[key], len(items))
+		items = append(items, discoverItemFromTMDBCandidate(c))
+	}
+
+	// A weak match must be one-to-one in both directions. For example, a
+	// single undated TMDB hit cannot disambiguate two dated Douban remakes.
+	doubanCount := make(map[mediaKey]int)
+	for _, d := range suggestions {
+		doubanCount[mediaKey{normalizeMediaKey(d.Title), d.Kind, 0}]++
+	}
+	seenDouban := make(map[string]bool)
+	for _, d := range suggestions {
+		if (kind != "" && d.Kind != kind) || (d.DoubanID != "" && seenDouban[d.DoubanID]) {
+			continue
+		}
+		seenDouban[d.DoubanID] = true
+		key := mediaKey{normalizeMediaKey(d.Title), d.Kind, d.Year}
+		hits := seenKey[key]
+		if d.Year == 0 || len(hits) == 0 {
+			key.year = 0
+			hits = seenKey[key]
+			if doubanCount[key] != 1 || (len(hits) == 1 && d.Year > 0 && items[hits[0]].Year > 0) {
+				hits = nil
+			}
+		}
+		if len(hits) != 1 || items[hits[0]].DoubanID != "" {
+			items = append(items, d)
+			continue
+		}
+		it := &items[hits[0]]
+		it.DoubanID, it.DoubanURL, it.DoubanRating = d.DoubanID, d.DoubanURL, d.DoubanRating
+		it.EpisodesInfo = d.EpisodesInfo
+		it.OriginalTitle = nonEmpty(it.OriginalTitle, d.OriginalTitle)
+		it.PosterURL = nonEmpty(it.PosterURL, d.PosterURL)
+		if it.Year == 0 {
+			it.Year = d.Year
+		}
+	}
+	return items
+}
+
 func discoverItemFromTMDBCandidate(c tmdb.Candidate) DiscoverItem {
 	return DiscoverItem{
 		Source:        "tmdb",
@@ -551,6 +564,9 @@ func (s *Service) enrichDiscoverItems(ctx context.Context, items []DiscoverItem)
 			if _, exists := subByTMDB[k]; !exists || lc != "completed" {
 				subByTMDB[k] = info
 			}
+			// A bound subscription belongs to its TMDB version, not every
+			// same-name Douban-only release.
+			continue
 		}
 		for _, candidateName := range []string{sub.TMDBTitle, sub.Query, sub.Name} {
 			nk := normalizeMediaKey(candidateName)
@@ -699,10 +715,7 @@ func (s *Service) putCachedDoubanTMDB(doubanID, kind string, tmdbID int64) {
 }
 
 func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailRequest) (*DiscoverDetailResponse, error) {
-	kind := strings.ToLower(strings.TrimSpace(req.Kind))
-	if kind != "tv" && kind != "movie" {
-		kind = ""
-	}
+	kind := mediaKind(req.Kind)
 	tmdbID := req.TMDBID
 	doubanID := strings.TrimSpace(req.DoubanID)
 	reqTitle := strings.TrimSpace(req.Title)
@@ -734,7 +747,7 @@ func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailReque
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if sub, err := fetchDoubanSubject(ctx, doubanID, kind); err == nil && sub != nil {
+				if sub, err := s.fetchDoubanSubject(ctx, doubanID, kind); err == nil && sub != nil {
 					dbSub = sub
 				}
 			}()
@@ -744,7 +757,7 @@ func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailReque
 				wg.Add(1)
 				go func(k string, id int64) {
 					defer wg.Done()
-					if det, err := s.TMDB.Details(ctx, k, id); err == nil && det != nil {
+					if det, err := s.mediaDetails(ctx, k, id); err == nil && det != nil {
 						tmdbDet = det
 					}
 				}(kind, tmdbID)
@@ -758,7 +771,7 @@ func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailReque
 					// Confident match right away (e.g. exact title + kind = 90, or exact title + exact year = 85):
 					// immediately fetch TMDB details without waiting for Douban to finish!
 					if cand != nil && score >= 85 {
-						if det, err := s.TMDB.Details(ctx, cand.Kind, cand.ID); err == nil && det != nil {
+						if det, err := s.mediaDetails(ctx, cand.Kind, cand.ID); err == nil && det != nil {
 							tmdbDet = det
 						}
 					}
@@ -767,8 +780,19 @@ func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailReque
 		}
 		wg.Wait()
 
-		if dbSub != nil && kind == "" && (dbSub.Type == "tv" || dbSub.Type == "movie") {
-			kind = dbSub.Type
+		alreadySearched, targetYear := reqTitle, req.Year
+		if dbSub != nil {
+			if kind == "" || req.TMDBID <= 0 {
+				kind = mediaKind(dbSub.Type)
+			}
+			if y := parseIntSafe(dbSub.Year); y > 0 {
+				targetYear = y
+			}
+			// The parallel title lookup may have run without the subject's year.
+			// Re-rank with the actual Douban metadata before caching any mapping.
+			if req.TMDBID <= 0 && preCand != nil && ((targetYear > 0 && preCand.Year != targetYear) || (kind != "" && preCand.Kind != kind)) {
+				preCand, preScore, tmdbDet, alreadySearched = nil, -1, nil, ""
+			}
 		}
 		if tmdbDet != nil {
 			tmdbID = tmdbDet.ID
@@ -782,35 +806,47 @@ func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailReque
 				title := reqTitle
 				orig := ""
 				var aka []string
-				year := req.Year
 				if dbSub != nil {
 					if dbSub.Title != "" {
 						title = dbSub.Title
 					}
 					orig = dbSub.OriginalTitle
 					aka = dbSub.Aka
-					if y := parseIntSafe(dbSub.Year); y > 0 {
-						year = y
-					}
 				}
 				if preCand != nil && preScore >= 85 && (kind == "" || preCand.Kind == kind) {
 					tmdbID = preCand.ID
 					kind = preCand.Kind
 				} else if title != "" {
-					if cand := s.resolveDoubanToTMDBWithSeed(ctx, title, orig, aka, year, kind, reqTitle, preCand, preScore); cand != nil {
+					if cand := s.resolveDoubanToTMDBWithSeed(ctx, title, orig, aka, targetYear, kind, alreadySearched, preCand, preScore); cand != nil {
 						tmdbID = cand.ID
 						kind = cand.Kind
 					}
 				}
 			}
 			if tmdbID > 0 && (kind == "tv" || kind == "movie") {
-				if det, err := s.TMDB.Details(ctx, kind, tmdbID); err == nil && det != nil {
+				if det, err := s.mediaDetails(ctx, kind, tmdbID); err == nil && det != nil {
 					tmdbDet = det
 				}
 			}
 		}
 
-		if doubanID != "" && tmdbID > 0 && (kind == "tv" || kind == "movie") {
+		// Search results may lack a year or come from an older mapping cache.
+		// Never cache or display an association disproved by the full details.
+		if tmdbDet != nil {
+			wrongYear := targetYear > 0 && tmdbDet.Year > 0 && targetYear != tmdbDet.Year
+			wrongKind := dbSub != nil && dbSub.Type != "" && dbSub.Type != tmdbDet.Kind
+			if wrongYear || wrongKind {
+				if req.TMDBID > 0 {
+					dbSub, doubanID = nil, ""
+				} else {
+					tmdbDet, tmdbID = nil, 0
+					if dbSub != nil {
+						kind = dbSub.Type
+					}
+				}
+			}
+		}
+		if dbSub != nil && tmdbDet != nil {
 			s.putCachedDoubanTMDB(doubanID, kind, tmdbID)
 		}
 
@@ -818,6 +854,7 @@ func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailReque
 			Kind:            kind,
 			TMDBID:          tmdbID,
 			DoubanID:        doubanID,
+			Year:            req.Year,
 			LibraryBySeason: map[int]int{},
 		}
 		if doubanID != "" {
@@ -826,7 +863,7 @@ func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailReque
 		if dbSub != nil {
 			out.Title = dbSub.Title
 			out.OriginalTitle = dbSub.OriginalTitle
-			out.Year = parseIntSafe(dbSub.Year)
+			out.Year = targetYear
 			out.Date = dbSub.PubDate
 			out.DoubanRating = dbSub.Rating
 			out.Overview = dbSub.Intro
@@ -840,6 +877,7 @@ func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailReque
 			out.TMDBResolved = true
 			out.Kind = tmdbDet.Kind
 			out.TMDBID = tmdbDet.ID
+			out.IMDbID = tmdbDet.IMDbID
 			out.Title = tmdbDet.Title
 			if tmdbDet.OriginalTitle != "" {
 				out.OriginalTitle = tmdbDet.OriginalTitle
@@ -957,7 +995,8 @@ func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailReque
 			matched := false
 			if out.TMDBID > 0 && sub.TMDBID == out.TMDBID && sub.TMDBKind == out.Kind {
 				matched = true
-			} else if out.TMDBID == 0 && titleKey != "" && (normalizeMediaKey(sub.Query) == titleKey || normalizeMediaKey(sub.TMDBTitle) == titleKey) {
+			} else if out.TMDBID == 0 && sub.TMDBID == 0 && titleKey != "" &&
+				(normalizeMediaKey(sub.Query) == titleKey || normalizeMediaKey(sub.TMDBTitle) == titleKey) {
 				matched = true
 			}
 			if !matched {
@@ -988,36 +1027,24 @@ func cleanSearchTitle(title string) string {
 }
 
 func scoreTMDBCandidate(c tmdb.Candidate, normTarget, normOrig string, year int, preferredKind string, isPrimaryTop bool) float64 {
+	// A same-name remake from another known year is not an alias, even if
+	// it is the most popular (or only) TMDB result for a Douban-only title.
+	if (year > 0 && c.Year > 0 && year != c.Year) || (preferredKind != "" && c.Kind != preferredKind) {
+		return -1
+	}
 	score := 0.0
 	if preferredKind != "" {
-		if c.Kind == preferredKind {
-			score += 35
-		} else {
-			score -= 10
-		}
+		score += 35
 	}
 	nc := normalizeMediaKey(c.Title)
 	no := normalizeMediaKey(c.OriginalTitle)
-	if nc == normTarget || (normOrig != "" && (no == normOrig || nc == normOrig)) {
+	if nc == normTarget || no == normTarget || (normOrig != "" && (no == normOrig || nc == normOrig)) {
 		score += 55
-	} else if normTarget != "" && (strings.Contains(nc, normTarget) || strings.Contains(normTarget, nc)) {
+	} else if normTarget != "" && nc != "" && (strings.Contains(nc, normTarget) || strings.Contains(normTarget, nc)) {
 		score += 30
 	}
-	if year > 0 && c.Year > 0 {
-		diff := c.Year - year
-		if diff < 0 {
-			diff = -diff
-		}
-		switch {
-		case diff == 0:
-			score += 30
-		case diff == 1:
-			score += 18
-		case diff <= 2:
-			score += 8
-		default:
-			score -= 15
-		}
+	if year > 0 && c.Year == year {
+		score += 30
 	}
 	if isPrimaryTop {
 		score += 5
@@ -1247,7 +1274,7 @@ func fetchDoubanCollection(ctx context.Context, collection string, start, count 
 	return items, payload.Total, nil
 }
 
-func searchDoubanSuggest(ctx context.Context, query string) ([]DiscoverItem, error) {
+func (s *Service) searchDoubanSuggest(ctx context.Context, query string) ([]DiscoverItem, error) {
 	endpoint := "https://movie.douban.com/j/subject_suggest?q=" + url.QueryEscape(query)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -1257,7 +1284,7 @@ func searchDoubanSuggest(ctx context.Context, query string) ([]DiscoverItem, err
 	req.Header.Set("Referer", "https://movie.douban.com/")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := doubanHTTP.Do(req)
+	resp, err := s.doubanClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -1285,7 +1312,7 @@ func searchDoubanSuggest(ctx context.Context, query string) ([]DiscoverItem, err
 		if it.Type != "" && it.Type != "movie" && it.Type != "tv" {
 			continue
 		}
-		kind := "movie"
+		kind := nonEmpty(it.Type, "movie")
 		epInfo := ""
 		if ep := parseIntSafe(it.Episode); ep > 0 {
 			kind = "tv"
@@ -1313,18 +1340,18 @@ func searchDoubanSuggest(ctx context.Context, query string) ([]DiscoverItem, err
 	return out, nil
 }
 
-func fetchDoubanSubject(ctx context.Context, id string, preferredKind ...string) (*doubanSubject, error) {
+func (s *Service) fetchDoubanSubject(ctx context.Context, id string, preferredKind ...string) (*doubanSubject, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, fmt.Errorf("empty douban id")
 	}
-	doubanSubjectCacheMu.RLock()
-	if ent, ok := doubanSubjectCache[id]; ok && ent.subject != nil && time.Since(ent.fetchedAt) < 30*time.Minute {
+	s.detailMetaMu.RLock()
+	ent, ok := s.doubanSubjectCache[id]
+	s.detailMetaMu.RUnlock()
+	if ok && ent.subject != nil && time.Since(ent.fetchedAt) < 30*time.Minute {
 		cp := *ent.subject
-		doubanSubjectCacheMu.RUnlock()
 		return &cp, nil
 	}
-	doubanSubjectCacheMu.RUnlock()
 
 	order := []string{"tv", "movie"}
 	if len(preferredKind) > 0 && strings.EqualFold(strings.TrimSpace(preferredKind[0]), "movie") {
@@ -1343,7 +1370,7 @@ func fetchDoubanSubject(ctx context.Context, id string, preferredKind ...string)
 		req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148")
 		req.Header.Set("Referer", "https://m.douban.com/movie/subject/"+id+"/")
 		req.Header.Set("Accept", "application/json")
-		resp, err := doubanHTTP.Do(req)
+		resp, err := s.doubanClient().Do(req)
 		if err != nil {
 			cancel()
 			lastErr = err
@@ -1405,13 +1432,13 @@ func fetchDoubanSubject(ctx context.Context, id string, preferredKind ...string)
 			PubDate:       pub,
 			Genres:        raw.Genres,
 		}
-		doubanSubjectCacheMu.Lock()
-		if len(doubanSubjectCache) >= 512 {
-			doubanSubjectCache = map[string]doubanSubjectCacheEntry{}
+		s.detailMetaMu.Lock()
+		if s.doubanSubjectCache == nil || len(s.doubanSubjectCache) >= 512 {
+			s.doubanSubjectCache = map[string]doubanSubjectCacheEntry{}
 		}
 		cp := *sub
-		doubanSubjectCache[id] = doubanSubjectCacheEntry{subject: &cp, fetchedAt: time.Now()}
-		doubanSubjectCacheMu.Unlock()
+		s.doubanSubjectCache[id] = doubanSubjectCacheEntry{subject: &cp, fetchedAt: time.Now()}
+		s.detailMetaMu.Unlock()
 		return sub, nil
 	}
 	if lastErr == nil {

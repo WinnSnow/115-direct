@@ -52,6 +52,7 @@ type Service struct {
 	Notify        func(context.Context, string, string)
 	Alert         func(ctx context.Context, category, dedupKey, title, body string)
 	queue         chan string
+	qbNoticeWake  chan struct{}
 	queueOverflow atomic.Bool
 	once          sync.Once
 	operationMu   sync.Mutex
@@ -60,7 +61,10 @@ type Service struct {
 }
 
 func NewService(st *store.Store, pan pan115.Provider, tmdbClient *tmdb.Client, secret []byte, defaults DirectoryConfig) *Service {
-	return &Service{Store: st, Pan: pan, TMDB: tmdbClient, Secret: secret, Defaults: defaults, queue: make(chan string, 128)}
+	return &Service{
+		Store: st, Pan: pan, TMDB: tmdbClient, Secret: secret, Defaults: defaults,
+		queue: make(chan string, 128), qbNoticeWake: make(chan struct{}, 1),
+	}
 }
 
 func (s *Service) LibraryMutex() *sync.Mutex { return &s.operationMu }
@@ -78,6 +82,9 @@ func (s *Service) Start(ctx context.Context) {
 		}
 		go s.worker(ctx)
 		go s.receivedCleanupLoop(ctx)
+		if s.Alert != nil {
+			go s.qbIngestNoticeLoop(ctx)
+		}
 		if jobs, err := s.Store.QueuedJobs(ctx); err == nil {
 			for _, job := range jobs {
 				s.Enqueue(job.ID)

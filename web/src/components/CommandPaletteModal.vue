@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ArrowDownToLine, ArrowRight, Command, Search, X } from 'lucide-vue-next'
+import { ArrowDownToLine, ArrowRight, Command, Film, Magnet, Search, X } from 'lucide-vue-next'
 import { computed, nextTick, ref, watch } from 'vue'
-import { ingestApi } from '../api/endpoints'
+import { ingestApi, offlineApi } from '../api/endpoints'
 import { navigateTo, type RouteSection } from '../router'
 import { appStore, canWrite, isAdmin, pushToast, refreshGlobalSummary, reportError } from '../stores/app'
 
@@ -16,6 +16,8 @@ interface CommandEntry {
 
 const entries: CommandEntry[] = [
   { id: 'dash', label: '仪表盘总览', desc: '真实海报媒体墙、115 容量、302 测速与异常待办', section: 'dashboard' },
+  { id: 'discover', label: '发现', desc: '浏览 TMDB 与豆瓣的热门电影、剧集和动漫榜单', section: 'discover' },
+  { id: 'search', label: '搜片与聚合找源', desc: '先选准确年份词条，一键聚合 115 秒转存、PT 与磁力或开启追更', section: 'search' },
   { id: 'transfers', label: '入库与追更：分享转存与历史台账', desc: '提交 115 分享链接、筛选历史转存与接收目录整理', section: 'ingest', sub: 'transfers' },
   { id: 'subs', label: '入库与追更：115 分享追更订阅', desc: '连载剧集定时增量追更与外部 Webhook 入口', section: 'ingest', sub: 'subscriptions' },
   { id: 'offline', label: '入库与追更：115 离线下载', desc: '提交磁力 / ED2K / 直链离线任务并整理入库', section: 'ingest', sub: 'offline' },
@@ -45,6 +47,8 @@ const query = ref('')
 const busy = ref(false)
 
 const isShareLink = computed(() => /https?:\/\/[^\s]*(115\.com|115cdn\.com|anxia\.com)\/s\//i.test(query.value.trim()))
+const isOfflineLink = computed(() => /(?:^|\s)(magnet:\?|ed2k:\/\/)/i.test(query.value.trim()))
+const canSearchMedia = computed(() => Boolean(query.value.trim()) && !isShareLink.value && !isOfflineLink.value)
 
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase()
@@ -68,6 +72,47 @@ watch(
 function go(item: CommandEntry) {
   appStore.commandOpen = false
   navigateTo(item.section, item.sub || '')
+}
+
+function goMediaSearch() {
+  const q = query.value.trim()
+  if (!q) return
+  appStore.commandOpen = false
+  navigateTo('search', '', { q })
+}
+
+async function quickSubmitOffline() {
+  if (!isOfflineLink.value || !canWrite.value || busy.value) return
+  busy.value = true
+  try {
+    const normalized = query.value.trim().replace(/\s+(?=(?:magnet:\?|ed2k:\/\/))/gi, '\n')
+    const res = await offlineApi.add({ text: normalized })
+    pushToast(`已提交 ${res.submitted || 1} 条 115 离线下载任务`, 'ok')
+    appStore.commandOpen = false
+    navigateTo('ingest', 'offline')
+  } catch (err) {
+    reportError(err, '提交离线任务失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+function handleEnter() {
+  if (isShareLink.value) {
+    void quickSubmitShare()
+    return
+  }
+  if (isOfflineLink.value) {
+    void quickSubmitOffline()
+    return
+  }
+  if (canSearchMedia.value) {
+    goMediaSearch()
+    return
+  }
+  if (filtered.value[0]) {
+    go(filtered.value[0])
+  }
 }
 
 async function quickSubmitShare() {
@@ -96,8 +141,8 @@ async function quickSubmitShare() {
           ref="inputRef"
           v-model="query"
           class="command-input"
-          placeholder="搜索页面 / 设置项，或直接粘贴 115 分享链接回车投递…"
-          @keyup.enter="isShareLink ? quickSubmitShare() : filtered[0] && go(filtered[0])"
+          placeholder="输入片名回车找资源/追更，搜设置项，或粘贴 115 分享 / 磁力链接投递…"
+          @keyup.enter="handleEnter"
         />
         <button type="button" class="btn btn-ghost btn-icon" aria-label="关闭命令面板" @click="appStore.commandOpen = false">
           <X :size="15" />
@@ -117,6 +162,33 @@ async function quickSubmitShare() {
             <small class="mono">{{ query.trim() }}</small>
           </div>
           <span class="chip accent">{{ busy ? '提交中…' : 'Enter 投递' }}</span>
+        </button>
+        <button
+          v-else-if="isOfflineLink"
+          type="button"
+          class="command-item share-action"
+          :disabled="!canWrite || busy"
+          @click="quickSubmitOffline"
+        >
+          <Magnet :size="16" />
+          <div>
+            <strong>立即提交 115 离线下载任务</strong>
+            <small class="mono">{{ query.trim() }}</small>
+          </div>
+          <span class="chip accent">{{ busy ? '提交中…' : 'Enter 离线' }}</span>
+        </button>
+        <button
+          v-else-if="canSearchMedia"
+          type="button"
+          class="command-item share-action"
+          @click="goMediaSearch"
+        >
+          <Film :size="16" />
+          <div>
+            <strong>搜影视作品「{{ query.trim() }}」</strong>
+            <small>先选准确年份版本 → 聚合 115 秒转存 / PT / 磁力或一键追更</small>
+          </div>
+          <span class="chip accent">Enter 搜片</span>
         </button>
         <button v-for="item in filtered" :key="item.id" type="button" class="command-item" @click="go(item)">
           <Command :size="15" />

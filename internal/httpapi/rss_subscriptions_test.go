@@ -21,6 +21,13 @@ func TestRSSSearchAndSubscriptionEndpoints(t *testing.T) {
 	}
 	feedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")
+		if r.URL.Path == "/protected" {
+			if r.URL.Query().Get("jackett_apikey") != "dedicated-fixture" {
+				t.Error("masked address was sent upstream")
+			}
+			_, _ = w.Write([]byte("<rss><channel/></rss>"))
+			return
+		}
 		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel><title>Mock</title>
   <item>
@@ -189,5 +196,40 @@ func TestRSSSearchAndSubscriptionEndpoints(t *testing.T) {
 	w = doReq(http.MethodPost, "/api/v1/rss/custom-feed/check", string(chkPayload))
 	if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte(`"ok":true`)) || !bytes.Contains(w.Body.Bytes(), []byte(`"count":1`)) || bytes.Contains(w.Body.Bytes(), []byte("SUPER_SECRET_123456")) {
 		t.Fatalf("check custom feed failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 7. Dedicated subscription URLs must also stay private across nested
+	// summaries, edit/test searches and subsequent background checks.
+	const subs = "/api/v1/rss/subscriptions"
+	rawURL := feedSrv.URL + "/protected?jackett_apikey=dedicated-fixture&path=opaque-fixture"
+	masked, _ := rsssub.MaskRSSURL(rawURL)
+	checkResponse := func(method, path string, body any, want int) []byte {
+		t.Helper()
+		payload, _ := json.Marshal(body)
+		w := doReq(method, path, string(payload))
+		if w.Code != want || bytes.Contains(w.Body.Bytes(), []byte("fixture")) {
+			t.Fatalf("%s %s: unexpected status %d or exposed a private parameter", method, path, w.Code)
+		}
+		return w.Body.Bytes()
+	}
+	body := checkResponse(http.MethodPost, subs, map[string]string{"custom_url": rawURL}, 201)
+	var protected struct {
+		Item struct {
+			ID        string `json:"id"`
+			CustomURL string `json:"custom_url"`
+		} `json:"item"`
+	}
+	if json.Unmarshal(body, &protected) != nil || protected.Item.ID == "" || protected.Item.CustomURL != masked {
+		t.Fatal("expected a masked dedicated RSS URL")
+	}
+	itemPath := subs + "/" + protected.Item.ID
+	checkResponse(http.MethodGet, subs, nil, 200)
+	checkResponse(http.MethodPut, itemPath, map[string]string{"custom_url": masked}, 200)
+	checkResponse(http.MethodPost, "/api/v1/rss/search", map[string]string{"subscription_id": protected.Item.ID, "custom_url": masked}, 200)
+	checkResponse(http.MethodPost, "/api/v1/rss/search", map[string]string{"subscription_id": protected.Item.ID, "custom_url": masked + "&changed=1"}, 400)
+	checkResponse(http.MethodPost, itemPath+"/check", nil, 200)
+	checkResponse(http.MethodPost, itemPath+"/backfill", nil, 200)
+	if saved, err := st.GetRSSSubscription(t.Context(), protected.Item.ID); err != nil || saved.CustomURL != rawURL {
+		t.Fatal("round-tripping the masked subscription changed the real upstream URL")
 	}
 }

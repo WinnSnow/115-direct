@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"sort"
@@ -56,18 +57,20 @@ type QBSubmitter interface {
 }
 
 type Service struct {
-	Store   *store.Store
-	Pan     pan115.Provider
-	Jobs    *organize.Service
-	TMDB    TMDBClient
+	Store           *store.Store
+	Pan             pan115.Provider
+	Jobs            *organize.Service
+	TMDB            TMDBClient
 	HTTP            *http.Client
+	DoubanHTTP      *http.Client // optional client for Douban subject and suggestion lookups
 	CMSJellyfinHTTP *http.Client
 	shareProbe      func(ctx context.Context, rawURL, code string) (ShareCheckStatus, bool)
 	Alert           AlertFunc
 	Watched         func(ctx context.Context, kind string, tmdbID int64) store.WatchedState
 	QB              QBSubmitter
 	tgCache         *telegraphCache
-	shareCache      *shareCheckCache
+	shareCache      shareCheckCache
+	inspections     torrentInspectCache
 
 	syncMu              sync.Mutex
 	cmsSyncMu           sync.Mutex
@@ -77,8 +80,11 @@ type Service struct {
 	offlineByURL        map[string]pan115.OfflineTask
 	detailMetaMu        sync.RWMutex
 	detailMetaCache     map[string]discoverMetaCacheEntry
+	doubanSubjectCache  map[string]doubanSubjectCacheEntry
 	doubanTMDBCache     map[string]doubanTMDBMapEntry
 	torrentCacheMu      sync.RWMutex
+	torrentPersistMu    sync.Mutex
+	torrentLastSweep    time.Time
 	torrentURLCache     map[string]cachedTorrentRef
 	resolvedTorrentURLs map[string]string
 	resolvedHashes      map[string]string
@@ -92,12 +98,11 @@ func NewService(st *store.Store, pan pan115.Provider, jobs *organize.Service, ht
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
 	return &Service{
-		Store:      st,
-		Pan:        pan,
-		Jobs:       jobs,
-		HTTP:       httpClient,
-		tgCache:    newTelegraphCache(),
-		shareCache: newShareCheckCache(),
+		Store:   st,
+		Pan:     pan,
+		Jobs:    jobs,
+		HTTP:    httpClient,
+		tgCache: newTelegraphCache(),
 	}
 }
 
@@ -193,7 +198,7 @@ func (s *Service) SaveExternalConfig(ctx context.Context, cfg ExternalSourcesCon
 	for idx, rawFeed := range cfg.CustomFeeds {
 		id := strings.ToLower(strings.TrimSpace(rawFeed.ID))
 		id = strings.TrimPrefix(id, "rss:")
-		name := strings.TrimSpace(rawFeed.Name)
+		name := publicRSSText(rawFeed.Name)
 		rawURL := strings.TrimSpace(rawFeed.URL)
 		if name == "" && rawURL == "" {
 			continue
@@ -221,7 +226,7 @@ func (s *Service) SaveExternalConfig(ctx context.Context, cfg ExternalSourcesCon
 				name = fmt.Sprintf("自定义 RSS #%d", idx+1)
 			}
 		}
-		if id == "" || seenFeedID[id] {
+		if id == "" || seenFeedID[id] || hasRSSCredential(id, true) {
 			id = "feed-" + randomHexID(4)
 		}
 		seenFeedID[id] = true
@@ -255,14 +260,14 @@ func (s *Service) AllSources(ctx context.Context) []SourceMeta {
 		if !f.Enabled || strings.TrimSpace(f.URL) == "" {
 			continue
 		}
-		supportsSearch := strings.Contains(f.URL, "{query}")
+		supportsSearch := strings.Contains(f.URL, "{query}") || strings.Contains(f.URL, "{imdbid}")
 		desc := "常驻自定义 RSS 源（按需本地算纯 InfoHash，不传 Passkey / Tracker）"
 		if supportsSearch {
-			desc = "常驻自定义 RSS 搜索源（支持 {query}，纯 InfoHash 安全离线）"
+			desc = "常驻自定义 RSS 搜索源（按片名或 IMDb 编号检索）"
 		}
 		out = append(out, SourceMeta{
 			ID:             "rss:" + f.ID,
-			Name:           f.Name,
+			Name:           publicRSSText(f.Name),
 			Category:       "custom",
 			Description:    desc,
 			SupportsSearch: supportsSearch,
@@ -301,7 +306,8 @@ func (s *Service) rememberTorrentURL(key, rawURL string, stripTrackers bool) {
 	if s.torrentURLCache == nil {
 		s.torrentURLCache = map[string]cachedTorrentRef{}
 	}
-	if len(s.torrentURLCache) > 2000 {
+	if len(s.torrentURLCache) > 2000 && now.Sub(s.torrentLastSweep) >= time.Minute {
+		s.torrentLastSweep = now
 		for k, v := range s.torrentURLCache {
 			if now.Sub(v.SeenAt) > 4*time.Hour {
 				delete(s.torrentURLCache, k)
@@ -364,6 +370,8 @@ func (s *Service) saveResolvedTorrentHash(ctx context.Context, deferredKey, info
 	}
 	// Ensure existing persisted map is loaded before writing back.
 	_ = s.lookupResolvedTorrentHash(ctx, k)
+	s.torrentPersistMu.Lock()
+	defer s.torrentPersistMu.Unlock()
 	s.torrentCacheMu.Lock()
 	if s.resolvedHashes == nil {
 		s.resolvedHashes = map[string]string{}
@@ -382,14 +390,13 @@ func (s *Service) saveResolvedTorrentHash(ctx context.Context, deferredKey, info
 		}
 	}
 	s.resolvedHashes[k] = h
-	snapshot := make(map[string]string, len(s.resolvedHashes))
-	for mk, mv := range s.resolvedHashes {
-		snapshot[mk] = mv
+	if s.Store == nil {
+		s.torrentCacheMu.Unlock()
+		return
 	}
+	snapshot := maps.Clone(s.resolvedHashes)
 	s.torrentCacheMu.Unlock()
-	if s.Store != nil {
-		_ = s.Store.PutSetting(ctx, "rss_torrent_hashes", snapshot)
-	}
+	_ = s.Store.PutSetting(ctx, "rss_torrent_hashes", snapshot)
 }
 
 func (s *Service) resolveDeferredTorrent(ctx context.Context, item *SearchItem) error {
@@ -427,7 +434,7 @@ func (s *Service) resolveDeferredTorrent(ctx context.Context, item *SearchItem) 
 	if err != nil {
 		return err
 	}
-	hash, totalSize, _, err := ParseTorrentInfoHash(raw)
+	hash, totalSize, private, err := ParseTorrentInfoHash(raw)
 	if err != nil {
 		return fmt.Errorf("解析 PT 种子 InfoHash 失败: %w", err)
 	}
@@ -437,6 +444,7 @@ func (s *Service) resolveDeferredTorrent(ctx context.Context, item *SearchItem) 
 	item.InfoHash = hash
 	item.Magnet = buildMagnet(hash, item.Title)
 	item.DeferredTorrent = false
+	item.IsPrivateTorrent = item.IsPrivateTorrent || private
 	if item.SizeBytes == 0 && totalSize > 0 {
 		item.SizeBytes = totalSize
 	}
@@ -449,37 +457,53 @@ func (s *Service) rememberResolvedTorrentURL(ctx context.Context, infoHash, rawU
 	if infoHash == "" || rawURL == "" {
 		return
 	}
+	s.rememberTorrentURL(infoHash, rawURL, true)
+	s.persistResolvedTorrentURLs(ctx, []string{infoHash})
+}
+
+// Persist at most one encrypted snapshot per search, not one per Jackett row.
+// Serialize writers so an older snapshot can never overwrite a newer one.
+// The full set remains available in memory, including without SQLite.
+func (s *Service) persistResolvedTorrentURLs(ctx context.Context, hashes []string) {
+	if s.Store == nil || len(hashes) == 0 {
+		return
+	}
+	s.torrentPersistMu.Lock()
+	defer s.torrentPersistMu.Unlock()
 	s.ensureResolvedTorrentURLsLoaded(ctx)
 	s.torrentCacheMu.Lock()
 	if s.resolvedTorrentURLs == nil {
 		s.resolvedTorrentURLs = map[string]string{}
 	}
-	if s.resolvedTorrentURLs[infoHash] == rawURL {
+	const maxSaved = 400
+	changed := false
+	for _, h := range hashes[:min(maxSaved, len(hashes))] {
+		if rawURL := s.torrentURLCache[h].URL; rawURL != "" && s.resolvedTorrentURLs[h] != rawURL {
+			s.resolvedTorrentURLs[h] = rawURL
+			changed = true
+		}
+	}
+	if !changed {
 		s.torrentCacheMu.Unlock()
 		return
 	}
-	if len(s.resolvedTorrentURLs) > 400 {
-		// Trim to keep encrypted setting compact.
-		trimmed := make(map[string]string, 200)
-		n := 0
-		for k, v := range s.resolvedTorrentURLs {
-			trimmed[k] = v
-			n++
-			if n >= 200 {
+	if len(s.resolvedTorrentURLs) > maxSaved {
+		// Keep this search's URLs first, then fill spare slots from older searches.
+		trimmed := make(map[string]string, maxSaved)
+		for _, h := range hashes[:min(maxSaved, len(hashes))] {
+			trimmed[h] = s.resolvedTorrentURLs[h]
+		}
+		for h, rawURL := range s.resolvedTorrentURLs {
+			if len(trimmed) >= maxSaved {
 				break
 			}
+			trimmed[h] = rawURL
 		}
 		s.resolvedTorrentURLs = trimmed
 	}
-	s.resolvedTorrentURLs[infoHash] = rawURL
-	snapshot := make(map[string]string, len(s.resolvedTorrentURLs))
-	for k, v := range s.resolvedTorrentURLs {
-		snapshot[k] = v
-	}
+	snapshot := maps.Clone(s.resolvedTorrentURLs)
 	s.torrentCacheMu.Unlock()
-	if s.Store != nil {
-		_ = s.Store.PutSetting(ctx, "rss_qb_torrent_urls", snapshot)
-	}
+	_ = s.Store.PutSetting(ctx, "rss_qb_torrent_urls", snapshot)
 }
 
 func (s *Service) ensureResolvedTorrentURLsLoaded(ctx context.Context) {
@@ -504,6 +528,9 @@ func (s *Service) lookupResolvedTorrentURL(ctx context.Context, infoHash string)
 	infoHash = strings.ToLower(strings.TrimSpace(infoHash))
 	if infoHash == "" {
 		return ""
+	}
+	if ref, ok := s.lookupTorrentURL(infoHash); ok {
+		return ref.URL
 	}
 	s.ensureResolvedTorrentURLsLoaded(ctx)
 	s.torrentCacheMu.RLock()
@@ -590,7 +617,7 @@ func (s *Service) CheckCustomFeed(ctx context.Context, feedID, rawURL string, st
 	if cleanID != "" {
 		for _, f := range ext.CustomFeeds {
 			if strings.ToLower(f.ID) == cleanID {
-				name = f.Name
+				name = publicRSSText(f.Name)
 				if targetURL == "" || strings.Contains(targetURL, "********") {
 					targetURL = f.URL
 				}
@@ -784,26 +811,30 @@ func (s *Service) PushToCMS(ctx context.Context, items []CMSPushItem) (CMSPushSu
 }
 
 type SearchRequest struct {
-	Query           string   `json:"query"`
-	Sources         []string `json:"sources"`
-	CustomURL       string   `json:"custom_url"`
-	IncludeKeywords []string `json:"include_keywords"`
-	ExcludeKeywords []string `json:"exclude_keywords"`
-	Groups          []string `json:"groups"`
-	MinResolution   int      `json:"min_resolution"`
-	ExcludeBatch    bool     `json:"exclude_batch"`
-	IncludeRegex    string   `json:"include_regex"`
-	ExcludeRegex    string   `json:"exclude_regex"`
-	TMDBKind        string   `json:"tmdb_kind"`
-	TMDBID          int64    `json:"tmdb_id"`
-	SourceSeason    int      `json:"source_season"`
-	Season          int      `json:"season"`
-	EpisodeOffset   int      `json:"episode_offset"`
+	Query              string   `json:"query"`
+	Sources            []string `json:"sources"`
+	CustomURL          string   `json:"custom_url"`
+	IncludeKeywords    []string `json:"include_keywords"`
+	ExcludeKeywords    []string `json:"exclude_keywords"`
+	Groups             []string `json:"groups"`
+	MinResolution      int      `json:"min_resolution"`
+	ExcludeBatch       bool     `json:"exclude_batch"`
+	IncludeRegex       string   `json:"include_regex"`
+	ExcludeRegex       string   `json:"exclude_regex"`
+	TMDBKind           string   `json:"tmdb_kind"`
+	TMDBID             int64    `json:"tmdb_id"`
+	ExpectedYear       int      `json:"expected_year,omitempty"`
+	IMDbID             string   `json:"imdb_id,omitempty"`
+	OriginalTitle      string   `json:"original_title,omitempty"`
+	StrictYear         bool     `json:"strict_year,omitempty"`
+	SourceSeason       int      `json:"source_season"`
+	Season             int      `json:"season"`
+	EpisodeOffset      int      `json:"episode_offset"`
 	SkipInLibrary      bool     `json:"skip_in_library"`
 	AllowUpgrade       bool     `json:"allow_upgrade"`
 	SkipWatchedUpgrade *bool    `json:"skip_watched_upgrade,omitempty"`
 	AutoMatchTMDB      bool     `json:"auto_match_tmdb,omitempty"`
-	SubscriptionID  string   `json:"subscription_id,omitempty"`
+	SubscriptionID     string   `json:"subscription_id,omitempty"`
 }
 
 type GroupCount struct {
@@ -837,6 +868,7 @@ type SearchResult struct {
 	SourceResults  []SourceStatus     `json:"source_results"`
 	LibrarySummary *LibrarySummary    `json:"library_summary,omitempty"`
 	MatchedTMDB    *tmdb.Candidate    `json:"matched_tmdb,omitempty"`
+	TMDBCandidates []tmdb.Candidate   `json:"tmdb_candidates,omitempty"`
 	AutoAlign      []AutoAlignMapping `json:"auto_align,omitempty"`
 	TMDBSeasons    []int              `json:"tmdb_seasons,omitempty"`
 }
@@ -939,9 +971,134 @@ func randomHexID(nBytes int) string {
 	return hex.EncodeToString(b)
 }
 
+type searchTMDBMeta struct {
+	query         string
+	matched       *tmdb.Candidate
+	candidates    []tmdb.Candidate
+	details       *tmdb.Details
+	originalTitle string
+	imdbID        string
+}
+
+// Resolve identity once before starting any feed workers. Both the optional
+// search and its detail lookup share a deadline; ordinary feeds still run if
+// TMDB is slow or unavailable. Explicit request metadata takes precedence.
+func (s *Service) resolveSearchTMDB(ctx context.Context, req SearchRequest, spec *FilterSpec) searchTMDBMeta {
+	meta := searchTMDBMeta{
+		query:         strings.TrimSpace(req.Query),
+		originalTitle: strings.TrimSpace(req.OriginalTitle),
+		imdbID:        strings.TrimSpace(req.IMDbID),
+	}
+	autoMatch := spec.TMDBID == 0 && req.AutoMatchTMDB && meta.query != ""
+	if autoMatch {
+		base, year := splitMediaYear(meta.query)
+		meta.query = base
+		if spec.ExpectedYear <= 0 {
+			spec.ExpectedYear = year
+		}
+	}
+	if s.TMDB == nil {
+		return meta
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if autoMatch {
+		inferred := ""
+		if spec.Season > 0 || spec.SourceSeason > 0 {
+			inferred = "tv"
+		}
+		cands, err := s.TMDB.Search(tCtx, meta.query)
+		if err != nil {
+			return meta
+		}
+		meta.matched = pickBestTMDBCandidate(cands, req.Query, spec.TMDBKind, inferred, spec.ExpectedYear)
+		if meta.matched == nil {
+			return meta
+		}
+		spec.TMDBKind, spec.TMDBID = meta.matched.Kind, meta.matched.ID
+		if spec.ExpectedYear <= 0 {
+			meta.candidates = tmdbAlternatives(cands, meta.matched, meta.query)
+		}
+	}
+	needDetails := autoMatch || meta.imdbID == "" || meta.originalTitle == "" || spec.ExpectedYear <= 0 || spec.TMDBKind == ""
+	if spec.TMDBID > 0 && needDetails {
+		if det, err := s.mediaDetails(tCtx, spec.TMDBKind, spec.TMDBID); err == nil && det != nil {
+			// An undated search hit may turn out to be an older film. Don't
+			// send its IMDb ID to any feeds or attribute its library status.
+			if autoMatch && spec.TMDBKind == "movie" && spec.yearMismatch(det.Year) {
+				spec.TMDBID, meta.matched = 0, nil
+				return meta
+			}
+			meta.details = det
+			spec.TMDBKind = nonEmpty(spec.TMDBKind, det.Kind)
+			meta.originalTitle = nonEmpty(meta.originalTitle, strings.TrimSpace(det.OriginalTitle))
+			meta.imdbID = nonEmpty(meta.imdbID, strings.TrimSpace(det.IMDbID))
+			if spec.ExpectedYear <= 0 {
+				spec.ExpectedYear = det.Year
+			}
+		}
+	}
+	if meta.matched != nil {
+		meta.originalTitle = nonEmpty(meta.originalTitle, strings.TrimSpace(meta.matched.OriginalTitle))
+		if spec.ExpectedYear <= 0 {
+			spec.ExpectedYear = meta.matched.Year
+		}
+	}
+	return meta
+}
+
+func largerReported[T int | float64](a, b *T) *T {
+	if a == nil || (b != nil && *b > *a) {
+		return b
+	}
+	return a
+}
+
+// A zero count or a freeleech factor is a real report, not missing metadata.
+func (it *SearchItem) mergeFeedMetadata(raw RawFeedItem) {
+	betterDeal := raw.DownloadVolumeFactor != nil &&
+		(it.DownloadVolumeFactor == nil || *raw.DownloadVolumeFactor < *it.DownloadVolumeFactor)
+	if raw.TorrentURL != "" && (it.TorrentURL == "" || betterDeal) {
+		// Keep the actual download and the post in sync with the promotion.
+		it.TorrentURL = raw.TorrentURL
+		it.Indexer = nonEmpty(raw.Indexer, it.Indexer)
+		it.DetailURL = nonEmpty(raw.DetailURL, it.DetailURL)
+	}
+	it.Subtitle = nonEmpty(it.Subtitle, raw.Subtitle)
+	it.Indexer = nonEmpty(it.Indexer, raw.Indexer)
+	it.DetailURL = nonEmpty(it.DetailURL, raw.DetailURL)
+	it.CanInspectFiles = it.CanInspectFiles || raw.CanInspectFiles
+	it.IsPrivateTorrent = it.IsPrivateTorrent || raw.IsPrivateTorrent
+	it.Seeders = largerReported(it.Seeders, raw.Seeders)
+	it.Peers = largerReported(it.Peers, raw.Peers)
+	if !raw.leechersInferred {
+		it.Leechers = largerReported(it.Leechers, raw.Leechers)
+	}
+	it.Grabs = largerReported(it.Grabs, raw.Grabs)
+	it.UploadVolumeFactor = largerReported(it.UploadVolumeFactor, raw.UploadVolumeFactor)
+	if betterDeal {
+		it.DownloadVolumeFactor = raw.DownloadVolumeFactor
+	}
+}
+
 func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult, error) {
-	query := strings.TrimSpace(req.Query)
 	customURL := strings.TrimSpace(req.CustomURL)
+	if strings.Contains(customURL, "********") {
+		// The subscription editor sends the masked URL back for a test search.
+		// Only reuse the exact saved address; never splice a key into a new URL.
+		var saved string
+		if id := strings.TrimSpace(req.SubscriptionID); id != "" && s.Store != nil {
+			if sub, err := s.Store.GetRSSSubscription(ctx, id); err == nil {
+				if masked, sensitive := MaskRSSURL(sub.CustomURL); sensitive && masked == customURL {
+					saved = sub.CustomURL
+				}
+			}
+		}
+		if saved == "" {
+			return nil, fmt.Errorf("专用 RSS 地址已脱敏，请重新填写完整链接")
+		}
+		customURL = saved
+	}
 	if customURL != "" {
 		validated, err := validateCustomRSSURL(customURL)
 		if err != nil {
@@ -968,7 +1125,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	if req.SkipWatchedUpgrade != nil {
 		skipWatched = *req.SkipWatchedUpgrade
 	}
-	spec := FilterSpec{
+	cf, err := compileFilter(FilterSpec{
 		IncludeKeywords:    req.IncludeKeywords,
 		ExcludeKeywords:    req.ExcludeKeywords,
 		Groups:             req.Groups,
@@ -976,19 +1133,23 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		ExcludeBatch:       req.ExcludeBatch,
 		IncludeRegex:       req.IncludeRegex,
 		ExcludeRegex:       req.ExcludeRegex,
-		TMDBKind:           strings.TrimSpace(req.TMDBKind),
+		TMDBKind:           mediaKind(req.TMDBKind),
 		TMDBID:             req.TMDBID,
+		ExpectedYear:       req.ExpectedYear,
+		StrictYear:         req.StrictYear,
 		SourceSeason:       req.SourceSeason,
 		Season:             req.Season,
 		EpisodeOffset:      req.EpisodeOffset,
 		SkipInLibrary:      req.SkipInLibrary,
 		AllowUpgrade:       req.AllowUpgrade,
 		SkipWatchedUpgrade: skipWatched,
-	}
-	cf, err := compileFilter(spec)
+	})
 	if err != nil {
 		return nil, err
 	}
+	spec := &cf.spec
+	meta := s.resolveSearchTMDB(ctx, req, spec)
+	query := meta.query
 
 	customFeedByID := map[string]CustomRSSFeed{}
 	for _, f := range extCfg.CustomFeeds {
@@ -1017,17 +1178,13 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		matchTerms = append(matchTerms, s)
 	}
 	addMatchTerm(query)
-	var tmdbOrigTitle, tmdbIMDbID string
-	if hasPersistentRSSSource(sources) && spec.TMDBID > 0 && (spec.TMDBKind == "tv" || spec.TMDBKind == "movie") && s.TMDB != nil {
-		dCtx, dCancel := context.WithTimeout(ctx, 4*time.Second)
-		if det, dErr := s.TMDB.Details(dCtx, spec.TMDBKind, spec.TMDBID); dErr == nil && det != nil {
-			addMatchTerm(det.Title)
-			addMatchTerm(det.OriginalTitle)
-			tmdbOrigTitle = strings.TrimSpace(det.OriginalTitle)
-			tmdbIMDbID = strings.TrimSpace(det.IMDbID)
-		}
-		dCancel()
+	addMatchTerm(meta.originalTitle)
+	if meta.details != nil {
+		addMatchTerm(meta.details.Title)
+	} else if meta.matched != nil {
+		addMatchTerm(meta.matched.Title)
 	}
+	addMatchTerm(meta.imdbID)
 
 	type fetchJob struct {
 		kind          string // rss | pansou | tg
@@ -1072,16 +1229,16 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			localQ := query != ""
 			var feedURLs []string
 			mergeAll := false
-			if strings.Contains(feedURL, "{imdbid}") && tmdbIMDbID != "" {
-				u := strings.ReplaceAll(feedURL, "{imdbid}", url.QueryEscape(tmdbIMDbID))
-				u = strings.ReplaceAll(u, "{query}", url.QueryEscape(nonEmpty(tmdbOrigTitle, query)))
+			if strings.Contains(feedURL, "{imdbid}") && meta.imdbID != "" {
+				u := strings.ReplaceAll(feedURL, "{imdbid}", url.QueryEscape(meta.imdbID))
+				u = strings.ReplaceAll(u, "{query}", url.QueryEscape(nonEmpty(meta.originalTitle, query)))
 				feedURLs = append(feedURLs, u)
 				localQ = false
 			} else if strings.Contains(feedURL, "{query}") {
 				seenU := map[string]bool{}
 				for _, term := range matchTerms {
 					u := strings.ReplaceAll(feedURL, "{query}", url.QueryEscape(term))
-					u = strings.ReplaceAll(u, "{imdbid}", url.QueryEscape(tmdbIMDbID))
+					u = strings.ReplaceAll(u, "{imdbid}", url.QueryEscape(meta.imdbID))
 					if !seenU[u] {
 						seenU[u] = true
 						feedURLs = append(feedURLs, u)
@@ -1097,13 +1254,13 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 				}
 				localQ = false
 				mergeAll = len(feedURLs) > 1
-			} else {
+			} else if !strings.Contains(feedURL, "{imdbid}") {
 				feedURLs = []string{feedURL}
 			}
 			jobs = append(jobs, fetchJob{
 				kind:          "rss",
 				id:            "rss:" + feed.ID,
-				label:         feed.Name,
+				label:         publicRSSText(feed.Name),
 				urls:          feedURLs,
 				localQuery:    localQ,
 				stripTrackers: feed.StripTrackers,
@@ -1141,7 +1298,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 				cancel()
 				elapsed := time.Since(started).Milliseconds()
 				if err != nil {
-					results[idx] = fetchOut{status: SourceStatus{ID: fj.id, Name: fj.label, OK: false, ElapsedMs: elapsed, Error: err.Error()}}
+					results[idx] = fetchOut{status: SourceStatus{ID: fj.id, Name: fj.label, OK: false, ElapsedMs: elapsed, Error: RedactURLInError(err, extCfg.PanSouURL).Error()}}
 					return
 				}
 				results[idx] = fetchOut{status: SourceStatus{ID: fj.id, Name: fj.label, OK: true, Count: len(parsed), ElapsedMs: elapsed}, items: parsed}
@@ -1153,13 +1310,18 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 				cancel()
 				elapsed := time.Since(started).Milliseconds()
 				if err != nil {
-					results[idx] = fetchOut{status: SourceStatus{ID: fj.id, Name: fj.label, OK: false, ElapsedMs: elapsed, Error: err.Error()}}
+					results[idx] = fetchOut{status: SourceStatus{ID: fj.id, Name: fj.label, OK: false, ElapsedMs: elapsed, Error: RedactURLInError(err, "").Error()}}
 					return
 				}
 				results[idx] = fetchOut{status: SourceStatus{ID: fj.id, Name: fj.label, OK: true, Count: len(parsed), ElapsedMs: elapsed}, items: parsed}
 				return
 			}
 
+			if len(fj.urls) == 0 {
+				// An IMDb-only template must never become a literal or unbounded query.
+				results[idx].status = SourceStatus{ID: fj.id, Name: fj.label, Error: "缺少 IMDb 编号，已跳过该源"}
+				return
+			}
 			var parsed []RawFeedItem
 			var lastErr error
 			useCustomCache := strings.HasPrefix(fj.id, "rss:") || fj.id == "custom"
@@ -1223,53 +1385,13 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 				}
 				parsed = clean
 			}
-			for i := range parsed {
-				if parsed[i].TorrentURL != "" && parsed[i].InfoHash != "" {
-					rawTorrentURL := parsed[i].TorrentURL
-					if strings.HasPrefix(strings.ToLower(parsed[i].InfoHash), "torrent:") {
-						if cachedHash := s.lookupResolvedTorrentHash(ctx, parsed[i].InfoHash); cachedHash != "" {
-							// Keep the real .torrent URL mapped to cachedHash so qBittorrent gets the
-							// full PT .torrent (with private tracker) instead of a trackerless magnet!
-							s.rememberResolvedTorrentURL(ctx, cachedHash, rawTorrentURL)
-							parsed[i].InfoHash = cachedHash
-							parsed[i].Magnet = buildMagnet(cachedHash, parsed[i].Title)
-							parsed[i].TorrentURL = ""
-							continue
-						}
-						s.rememberTorrentURL(parsed[i].InfoHash, rawTorrentURL, fj.stripTrackers)
-					} else {
-						// NexusPHP / Torznab item with explicit 40-hex hash + .torrent download URL:
-						// remember the real .torrent URL for qBittorrent, and clear TorrentURL so 115
-						// offline continues to use the pure trackerless magnet without downloading .torrent.
-						s.rememberResolvedTorrentURL(ctx, parsed[i].InfoHash, rawTorrentURL)
-						parsed[i].TorrentURL = ""
-					}
-				}
-			}
 			results[idx] = fetchOut{
 				status: SourceStatus{ID: fj.id, Name: fj.label, OK: true, Count: len(parsed), ElapsedMs: elapsed},
 				items:  parsed,
 			}
 		}(i, j)
 	}
-	// Optionally fetch TMDB search candidates concurrently while fetching RSS feeds so
-	// we can auto-match movie vs TV using both exact title and RSS episodic signals.
-	var tmdbCands []tmdb.Candidate
-	var tmdbWG sync.WaitGroup
-	if req.AutoMatchTMDB && spec.TMDBID == 0 && query != "" && s.TMDB != nil {
-		tmdbWG.Add(1)
-		go func() {
-			defer tmdbWG.Done()
-			tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			defer cancel()
-			if cands, err := s.TMDB.Search(tCtx, query); err == nil {
-				tmdbCands = cands
-			}
-		}()
-	}
-
 	wg.Wait()
-	tmdbWG.Wait()
 
 	// Deduplicate across sources by canonical key (40-hex infoHash for magnets, "115:<id>" for 115 shares).
 	byHash := map[string]*SearchItem{}
@@ -1278,6 +1400,21 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	for _, r := range results {
 		sourceStatuses = append(sourceStatuses, r.status)
 		for _, raw := range r.items {
+			// Resolve aliases before deduplication, but register only the winning
+			// download after all feeds have completed. Worker order is irrelevant.
+			if raw.TorrentURL != "" && strings.HasPrefix(raw.InfoHash, "torrent:") {
+				if h := s.lookupResolvedTorrentHash(ctx, raw.InfoHash); h != "" {
+					raw.InfoHash, raw.Magnet = h, buildMagnet(h, raw.Title)
+				}
+			}
+			if raw.SourceID == "pansou" || strings.HasPrefix(raw.SourceID, "tg:") {
+				// Non-XML sources can also carry reposted Jackett links in a note.
+				raw.Title = publicRSSText(raw.Title)
+				raw.SourceName = publicRSSText(raw.SourceName)
+				if raw.SizeBytes == 0 {
+					raw.SizeBytes = feedSizeFromText(raw.Title)
+				}
+			}
 			kind := raw.Kind
 			if kind == "" {
 				kind = "magnet"
@@ -1285,23 +1422,22 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			existing, ok := byHash[raw.InfoHash]
 			if !ok {
 				it := &SearchItem{
-					Kind:            kind,
-					InfoHash:        raw.InfoHash,
-					Title:           raw.Title,
-					Magnet:          raw.Magnet,
-					TorrentURL:      raw.TorrentURL,
-					DeferredTorrent: raw.TorrentURL != "" && raw.Magnet == "",
-					ShareURL:        raw.ShareURL,
-					ShareCode:       raw.ShareCode,
-					Link:            raw.Link,
-					Sources:         []string{raw.SourceID},
-					SourceNames:     []string{raw.SourceName},
-					PubDate:         raw.PubDate,
-					SizeBytes:       raw.SizeBytes,
-					TMDBHintKind:    raw.TMDBHintKind,
-					TMDBHintID:      raw.TMDBHintID,
-					Parsed:          ParseRelease(raw.Title, req.Season, req.EpisodeOffset),
+					Kind:         kind,
+					InfoHash:     raw.InfoHash,
+					Title:        raw.Title,
+					Magnet:       raw.Magnet,
+					ShareURL:     raw.ShareURL,
+					ShareCode:    raw.ShareCode,
+					Link:         raw.Link,
+					Sources:      []string{raw.SourceID},
+					SourceNames:  []string{raw.SourceName},
+					PubDate:      raw.PubDate,
+					SizeBytes:    raw.SizeBytes,
+					TMDBHintKind: raw.TMDBHintKind,
+					TMDBHintID:   raw.TMDBHintID,
+					Parsed:       ParseRelease(raw.Title, req.Season, req.EpisodeOffset),
 				}
+				it.mergeFeedMetadata(raw)
 				byHash[raw.InfoHash] = it
 				order = append(order, raw.InfoHash)
 				continue
@@ -1312,6 +1448,16 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			}
 			if existing.PubDate == nil && raw.PubDate != nil {
 				existing.PubDate = raw.PubDate
+			}
+			existing.mergeFeedMetadata(raw)
+			// A yearless alias of the same hash must not hide a dated remake.
+			// For strict checks, conflicting years are grounds to skip the hash.
+			if spec.ExpectedYear > 0 && spec.TMDBKind == "movie" && existing.Title != raw.Title {
+				year := detectReleaseYear(raw.Title)
+				if year > 0 && (existing.Parsed.DetectedYear == 0 || (spec.StrictYear && spec.yearMismatch(year))) {
+					existing.Title = raw.Title
+					existing.Parsed = ParseRelease(raw.Title, req.Season, req.EpisodeOffset)
+				}
 			}
 			if existing.SizeBytes == 0 && raw.SizeBytes > 0 {
 				existing.SizeBytes = raw.SizeBytes
@@ -1325,36 +1471,40 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 				existing.TMDBHintID = raw.TMDBHintID
 			}
 			// Prefer a richer magnet (with trackers) if available.
-			if strings.Contains(raw.Magnet, "&tr=") && !strings.Contains(existing.Magnet, "&tr=") {
+			if !existing.IsPrivateTorrent && strings.Contains(raw.Magnet, "&tr=") && !strings.Contains(existing.Magnet, "&tr=") {
 				existing.Magnet = raw.Magnet
 			}
 		}
 	}
 
-	var matchedTMDB *tmdb.Candidate
-	if len(tmdbCands) > 0 && spec.TMDBID == 0 {
-		episodicCount := 0
-		for _, h := range order {
-			if byHash[h].Parsed.HasEpisode {
-				episodicCount++
-			}
+	// The best subtitle or the .torrent may come from a later source. Resolve
+	// both before season-pack detection, auto-alignment and library filtering.
+	var resolvedURLs []string
+	for _, h := range order {
+		it := byHash[h]
+		enrichParsedFromSubtitle(&it.Parsed, it.Subtitle, req.Season, req.EpisodeOffset)
+		if it.Leechers == nil {
+			it.Leechers = inferredLeechers(it.Peers, it.Seeders)
 		}
-		inferredKind := ""
-		if len(order) > 0 {
-			if episodicCount*100 >= len(order)*35 {
-				inferredKind = "tv"
-			} else if episodicCount*100 <= len(order)*15 {
-				inferredKind = "movie"
+		switch {
+		case it.Kind == "share115":
+			it.CanInspectFiles = it.ShareURL != ""
+		case it.TorrentURL != "":
+			s.rememberTorrentURL(h, it.TorrentURL, true)
+			it.CanInspectFiles = true
+			it.DeferredTorrent = strings.HasPrefix(h, "torrent:")
+			if !it.DeferredTorrent {
+				resolvedURLs = append(resolvedURLs, h)
+				it.TorrentURL = ""
 			}
+		case it.Kind == "magnet" && CanonicalInfoHash(h) != "":
+			it.CanInspectFiles = s.lookupResolvedTorrentURL(ctx, h) != ""
 		}
-		if picked := pickBestTMDBCandidate(tmdbCands, query, spec.TMDBKind, inferredKind); picked != nil {
-			matchedTMDB = picked
-			spec.TMDBKind = picked.Kind
-			spec.TMDBID = picked.ID
-			cf.spec.TMDBKind = picked.Kind
-			cf.spec.TMDBID = picked.ID
+		if it.IsPrivateTorrent && it.Magnet != "" {
+			it.Magnet = buildMagnet(h, it.Title)
 		}
 	}
+	s.persistResolvedTorrentURLs(ctx, resolvedURLs)
 
 	var libIdx *LibraryIndex
 	if spec.TMDBID > 0 && (spec.TMDBKind == "tv" || spec.TMDBKind == "movie") {
@@ -1366,8 +1516,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		ws := s.Watched(ctx, spec.TMDBKind, spec.TMDBID)
 		libIdx.Watched = &ws
 	}
-	// Populate TMDB per-season episode totals only when library already has episodes AND
-	// search results include a whole-season pack (cached in TMDB client, 0 extra HTTP for normal searches).
+	// Reuse pre-fetch details for season packs and episode alignment.
 	if libIdx != nil && libIdx.Kind == "tv" && len(libIdx.Episodes) > 0 && s.TMDB != nil {
 		hasSeasonPack := false
 		for _, h := range order {
@@ -1377,16 +1526,19 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			}
 		}
 		if hasSeasonPack {
-			tCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			if det, dErr := s.TMDB.Details(tCtx, "tv", spec.TMDBID); dErr == nil && det != nil && len(det.Seasons) > 0 {
-				libIdx.SeasonTotals = make(map[int]int, len(det.Seasons))
-				for _, sd := range det.Seasons {
+			if meta.details == nil {
+				tCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				meta.details, _ = s.TMDB.Details(tCtx, "tv", spec.TMDBID)
+				cancel()
+			}
+			if meta.details != nil && len(meta.details.Seasons) > 0 {
+				libIdx.SeasonTotals = make(map[int]int, len(meta.details.Seasons))
+				for _, sd := range meta.details.Seasons {
 					if sd.Number > 0 && sd.EpisodeCount > 0 {
 						libIdx.SeasonTotals[sd.Number] = sd.EpisodeCount
 					}
 				}
 			}
-			cancel()
 		}
 	}
 	// Automatic TMDB air-date season/episode alignment when manual Season/Offset are unset (0).
@@ -1397,7 +1549,11 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		for _, h := range order {
 			ptrList = append(ptrList, byHash[h])
 		}
-		autoAlign, tmdbSeasons = autoAlignItemsWithTMDB(ctx, s.TMDB, spec.TMDBID, ptrList)
+		if meta.details != nil {
+			autoAlign, tmdbSeasons = alignWithTMDBDetails(ctx, s.TMDB, spec.TMDBID, meta.details, ptrList)
+		} else {
+			autoAlign, tmdbSeasons = autoAlignItemsWithTMDB(ctx, s.TMDB, spec.TMDBID, ptrList)
+		}
 	}
 	var seenHashes map[string]string
 	var seenEpisodes map[int]map[int]string
@@ -1452,7 +1608,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	stats := SearchStats{}
 	for _, h := range order {
 		it := byHash[h]
-		cf.evaluate(it, libIdx, seenHashes, seenEpisodes, failedEpisodes, s.shareCache)
+		cf.evaluate(it, libIdx, seenHashes, seenEpisodes, failedEpisodes, &s.shareCache)
 		if it.Parsed.Group != "" {
 			groupFreq[it.Parsed.Group]++
 		}
@@ -1476,9 +1632,12 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		items = append(items, *it)
 	}
 
-	// Sort newest first; items without pubDate stay in feed order after dated ones (or by episode desc).
+	// Keep older adaptations at the bottom, even if they were just re-uploaded.
 	sort.SliceStable(items, func(i, j int) bool {
 		a, b := items[i], items[j]
+		if a.YearMismatch != b.YearMismatch {
+			return !a.YearMismatch
+		}
 		if a.PubDate != nil && b.PubDate != nil {
 			if !a.PubDate.Equal(*b.PubDate) {
 				return a.PubDate.After(*b.PubDate)
@@ -1514,13 +1673,14 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	}
 
 	out := &SearchResult{
-		Items:         items,
-		Groups:        groups,
-		Stats:         stats,
-		SourceResults: sourceStatuses,
-		MatchedTMDB:   matchedTMDB,
-		AutoAlign:     autoAlign,
-		TMDBSeasons:   tmdbSeasons,
+		Items:          items,
+		Groups:         groups,
+		Stats:          stats,
+		SourceResults:  sourceStatuses,
+		MatchedTMDB:    meta.matched,
+		TMDBCandidates: meta.candidates,
+		AutoAlign:      autoAlign,
+		TMDBSeasons:    tmdbSeasons,
 	}
 	if libIdx != nil {
 		out.LibrarySummary = libIdx.Summary()
@@ -1804,7 +1964,7 @@ func (s *Service) seedInitialSubscription(ctx context.Context, sub *store.RSSSub
 	// Try the best batch pack covering missing early episodes (e.g. "1-18"); if it is expired/cancelled,
 	// immediately record it as failed and fall back to the next pack (e.g. "1-14") or singles/magnets!
 	triedGapHashes := map[string]bool{}
-	if seedMode == "download_all" && sub.ExcludeBatch {
+	if seedMode == "download_all" && sub.ExcludeBatch && sub.TMDBKind != "movie" {
 		libCovered := map[string]bool{}
 		if sub.SkipInLibrary && searchRes.LibrarySummary != nil {
 			for _, sd := range searchRes.LibrarySummary.Seasons {
@@ -2379,6 +2539,31 @@ func (s *Service) SubmitDirectOffline(ctx context.Context, req DirectOfflineRequ
 	return out, nil
 }
 
+func (s *Service) torrentForQB(ctx context.Context, key, rawURL string) ([]byte, string, int64, error) {
+	if cached := s.inspections.forQB(key, rawURL); cached != nil {
+		return append([]byte(nil), cached.data...), cached.result.InfoHash, cached.result.TotalSizeBytes, nil
+	}
+	client := s.HTTP
+	if client == nil {
+		client = http.DefaultClient
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	data, err := fetchTorrentBytes(reqCtx, client, rawURL)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("拉取 PT 种子失败：%w", err)
+	}
+	hash, size, _, err := ParseTorrentInfoHash(data)
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("解析 PT 种子 InfoHash 失败：%w", err)
+	}
+	if strings.HasPrefix(key, "torrent:") {
+		s.saveResolvedTorrentHash(ctx, key, hash)
+		s.rememberResolvedTorrentURL(ctx, hash, rawURL)
+	}
+	return data, hash, size, nil
+}
+
 // SubmitDirectQB sends selected search items (PT .torrent bytes with private tracker intact,
 // or magnet links) directly to qBittorrent tagged with the configured 115-direct tag.
 func (s *Service) SubmitDirectQB(ctx context.Context, req DirectOfflineRequest) ([]store.QBTask, error) {
@@ -2390,10 +2575,6 @@ func (s *Service) SubmitDirectQB(ctx context.Context, req DirectOfflineRequest) 
 	}
 	if len(req.Items) > 20 {
 		return nil, fmt.Errorf("单次最多提交 20 条 qB 下载任务")
-	}
-	client := s.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
 	}
 	out := make([]store.QBTask, 0, len(req.Items))
 	for _, raw := range req.Items {
@@ -2407,57 +2588,27 @@ func (s *Service) SubmitDirectQB(ctx context.Context, req DirectOfflineRequest) 
 		}
 		source := nonEmpty(raw.Source, "manual")
 		rawHash := strings.ToLower(strings.TrimSpace(raw.InfoHash))
-		if strings.HasPrefix(rawHash, "torrent:") {
-			ref, ok := s.lookupTorrentURL(rawHash)
-			if !ok || strings.TrimSpace(ref.URL) == "" {
-				return out, fmt.Errorf("种子临时缓存已过期，请重新搜索后再提交给 qBittorrent")
-			}
-			reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			rawBytes, err := fetchTorrentBytes(reqCtx, client, ref.URL)
-			cancel()
+		hash := CanonicalInfoHash(rawHash)
+		deferred := strings.HasPrefix(rawHash, "torrent:")
+		if deferred {
+			hash = rawHash
+		} else if hash == "" && magnet != "" {
+			magnet, hash = ExtractMagnetAndHash(raw.Title, "", magnet)
+		}
+		if rawURL := s.lookupResolvedTorrentURL(ctx, hash); rawURL != "" {
+			data, resolved, size, err := s.torrentForQB(ctx, hash, rawURL)
 			if err != nil {
-				return out, fmt.Errorf("拉取 PT 种子失败：%w", err)
+				return out, err
 			}
-			hash, totalSize, _, err := ParseTorrentInfoHash(rawBytes)
-			if err != nil {
-				return out, fmt.Errorf("解析 PT 种子 InfoHash 失败：%w", err)
-			}
-			s.saveResolvedTorrentHash(ctx, rawHash, hash)
-			s.rememberResolvedTorrentURL(ctx, hash, ref.URL)
-			qt, err := s.QB.SubmitTorrentBytes(ctx, raw.Title, safeTorrentFilename(raw.Title, hash), rawBytes, hash, totalSize, source, "manual", req.TargetCID)
+			qt, err := s.QB.SubmitTorrentBytes(ctx, raw.Title, safeTorrentFilename(raw.Title, resolved), data, resolved, size, source, "manual", req.TargetCID)
 			if err != nil {
 				return out, err
 			}
 			out = append(out, *qt)
 			continue
 		}
-
-		// Also check if we remember the original PT .torrent URL for an already-resolved hash.
-		hash := CanonicalInfoHash(rawHash)
-		if hash == "" && magnet != "" {
-			magnet, hash = ExtractMagnetAndHash(raw.Title, "", magnet)
-		}
-		if hash != "" {
-			if origURL := s.lookupResolvedTorrentURL(ctx, hash); origURL != "" {
-				reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				rawBytes, err := fetchTorrentBytes(reqCtx, client, origURL)
-				cancel()
-				if err != nil {
-					return out, fmt.Errorf("拉取 PT 种子文件失败（请重新点击「搜索」刷新链接后重试）：%w", err)
-				}
-				if len(rawBytes) > 0 {
-					parsedHash, totalSize, _, pErr := ParseTorrentInfoHash(rawBytes)
-					if pErr == nil && parsedHash != "" {
-						hash = parsedHash
-					}
-					qt, err := s.QB.SubmitTorrentBytes(ctx, raw.Title, safeTorrentFilename(raw.Title, hash), rawBytes, hash, totalSize, source, "manual", req.TargetCID)
-					if err != nil {
-						return out, err
-					}
-					out = append(out, *qt)
-					continue
-				}
-			}
+		if deferred {
+			return out, fmt.Errorf("种子临时缓存已过期，请重新搜索后再提交给 qBittorrent")
 		}
 		// Never submit a trackerless magnet for a custom/PT RSS item (private PT torrents
 		// with DHT disabled will hang forever on "Downloading metadata / metaDL").
@@ -2484,9 +2635,6 @@ func (s *Service) SubmitDirectQB(ctx context.Context, req DirectOfflineRequest) 
 
 func (s *Service) recordFailedRSSItem(ctx context.Context, subID string, item SearchItem, errMsg string) {
 	if item.Kind == "share115" && item.InfoHash != "" && deadShareErrRE.MatchString(errMsg) {
-		if s.shareCache == nil {
-			s.shareCache = newShareCheckCache()
-		}
 		s.shareCache.put(ShareCheckStatus{
 			InfoHash:  item.InfoHash,
 			Alive:     false,
@@ -3005,9 +3153,6 @@ func (s *Service) syncOfflineTasksLocked(ctx context.Context, events offlineNoti
 			it.Error = job.Error
 			_ = s.Store.PutRSSItem(ctx, it)
 			if strings.HasPrefix(strings.ToLower(it.InfoHash), "115:") && deadShareErrRE.MatchString(job.Error) {
-				if s.shareCache == nil {
-					s.shareCache = newShareCheckCache()
-				}
 				s.shareCache.put(ShareCheckStatus{
 					InfoHash:  it.InfoHash,
 					Alive:     false,
@@ -3095,19 +3240,8 @@ func (s *Service) syncOfflineTasksLocked(ctx context.Context, events offlineNoti
 			if s.QB != nil && task.Percent <= 0.01 && task.Size == 0 && task.RateDownload <= 0 {
 				if fbEnabled, fbMin := s.QB.FallbackPolicy(ctx); fbEnabled && time.Since(it.CreatedAt) >= time.Duration(fbMin)*time.Minute {
 					if origURL := s.lookupResolvedTorrentURL(ctx, it.InfoHash); origURL != "" {
-						httpClient := s.HTTP
-						if httpClient == nil {
-							httpClient = &http.Client{Timeout: 20 * time.Second}
-						}
-						reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-						rawBytes, fErr := fetchTorrentBytes(reqCtx, httpClient, origURL)
-						cancel()
-						if fErr == nil && len(rawBytes) > 0 {
-							parsedHash, totalSize, _, pErr := ParseTorrentInfoHash(rawBytes)
-							qbHash := it.InfoHash
-							if pErr == nil && parsedHash != "" {
-								qbHash = parsedHash
-							}
+						rawBytes, qbHash, totalSize, fErr := s.torrentForQB(ctx, it.InfoHash, origURL)
+						if fErr == nil {
 							if _, qErr := s.QB.SubmitTorrentBytes(ctx, it.Title, safeTorrentFilename(it.Title, qbHash), rawBytes, qbHash, totalSize, it.Source, it.SubscriptionID, ""); qErr == nil {
 								_ = offlineProvider.DeleteOfflineTasks(ctx, []string{task.InfoHash}, false)
 								it.Status = "qb_handed_off"
@@ -3263,6 +3397,7 @@ func (s *Service) syncOfflineTasksLocked(ctx context.Context, events offlineNoti
 	return sum, failedSubs, nil
 }
 
+// Seed, scheduled checks and backfills all resolve the bound movie year in Search.
 func searchReqFromSub(sub *store.RSSSubscription) SearchRequest {
 	skipWatched := sub.SkipWatchedUpgrade
 	return SearchRequest{
@@ -3278,6 +3413,7 @@ func searchReqFromSub(sub *store.RSSSubscription) SearchRequest {
 		ExcludeRegex:       sub.ExcludeRegex,
 		TMDBKind:           sub.TMDBKind,
 		TMDBID:             sub.TMDBID,
+		StrictYear:         sub.TMDBKind == "movie" && sub.TMDBID > 0,
 		SourceSeason:       sub.SourceSeason,
 		Season:             sub.Season,
 		EpisodeOffset:      sub.EpisodeOffset,

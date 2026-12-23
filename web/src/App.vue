@@ -11,11 +11,13 @@ import { route } from './router'
 import { appStore, refreshGlobalSummary, restoreSession } from './stores/app'
 import DashboardView from './views/DashboardView.vue'
 import DesignDemoView from './views/DesignDemoView.vue'
+import DiscoverView from './views/DiscoverView.vue'
 import IngestView from './views/IngestView.vue'
 import LibraryView from './views/LibraryView.vue'
 import LoginView from './views/LoginView.vue'
 import ObservabilityView from './views/ObservabilityView.vue'
 import PoliciesView from './views/PoliciesView.vue'
+import SearchView from './views/SearchView.vue'
 import SettingsView from './views/SettingsView.vue'
 
 let pollTimer = 0
@@ -49,6 +51,8 @@ onBeforeUnmount(() => {
 
   <AppShell v-else>
     <DashboardView v-if="route.section === 'dashboard'" />
+    <DiscoverView v-else-if="route.section === 'discover'" />
+    <SearchView v-else-if="route.section === 'search'" />
     <IngestView v-else-if="route.section === 'ingest'" />
     <LibraryView v-else-if="route.section === 'library'" />
     <PoliciesView v-else-if="route.section === 'policies'" />

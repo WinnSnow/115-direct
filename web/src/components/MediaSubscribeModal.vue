@@ -7,22 +7,28 @@ import {
   Film,
   Plus,
   RefreshCw,
+  Rss,
   Search,
-  Sparkles,
   Star,
   Tv,
   X,
 } from 'lucide-vue-next'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { rssApi } from '../api/endpoints'
-import type { DiscoverMediaDetail, DiscoverMediaItem, RSSSearchResult, RSSSubscription } from '../api/types'
+import type { DiscoverMediaDetail, DiscoverMediaItem, RSSSourceMeta, RSSSubscription } from '../api/types'
 import { pushToast, reportError } from '../stores/app'
+import MediaResourceExplorer from './MediaResourceExplorer.vue'
 
-const props = defineProps<{
-  target: DiscoverMediaItem | null
-  cmsEnabled: boolean
-  canWrite: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    target: DiscoverMediaItem | null
+    canWrite: boolean
+    initialTab?: 'resources' | 'subscribe' | ''
+  }>(),
+  {
+    initialTab: '',
+  },
+)
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -36,9 +42,35 @@ const detail = ref<DiscoverMediaDetail | null>(null)
 const loadErr = ref('')
 const submitting = ref(false)
 const showAdvanced = ref(false)
-const previewBusy = ref(false)
-const previewResult = ref<RSSSearchResult | null>(null)
 const brokenPoster = ref(false)
+const activeTab = ref<'resources' | 'subscribe'>('resources')
+const visitedResources = ref(false)
+const resourceTray = ref<'filters' | 'sources' | ''>('')
+const resourceHitCount = ref<number | null>(null)
+
+// Both tabs use the same source settings. Load them only when a work is opened,
+// sharing pending/short-lived results within this grid, never across sessions.
+const sources = shallowRef<RSSSourceMeta[]>([])
+const cmsEnabled = ref(false)
+let sourcesLoadedAt = 0
+let loadingSources: Promise<void> | undefined
+
+function ensureSources() {
+  if (Date.now() - sourcesLoadedAt < 60_000) return
+  if (!loadingSources) {
+    loadingSources = rssApi.sources().then(res => {
+      sources.value = res.sources || []
+      const ext = res.external
+      cmsEnabled.value = Boolean(ext?.cms_enabled && (ext.cms_forward_url || ext.cms_url))
+      sourcesLoadedAt = Date.now()
+    }).catch(() => {
+      // The server can still search its defaults if source settings are unavailable.
+      sources.value = []
+      cmsEnabled.value = false
+    }).finally(() => { loadingSources = undefined })
+  }
+  return loadingSources
+}
 
 const STORAGE_TARGET_KEY = 'direct115.sub.delivery_target'
 const STORAGE_RES_KEY = 'direct115.sub.min_resolution'
@@ -46,7 +78,7 @@ const STORAGE_RES_KEY = 'direct115.sub.min_resolution'
 function readSavedTarget(): '115' | 'both' | 'cms' {
   try {
     const v = localStorage.getItem(STORAGE_TARGET_KEY)
-    if ((v === 'cms' || v === 'both') && props.cmsEnabled) return v
+    if ((v === 'cms' || v === 'both') && cmsEnabled.value) return v
   } catch {
     // ignore storage failures
   }
@@ -74,6 +106,8 @@ const form = reactive({
   include_text: '',
   exclude_text: '',
 })
+
+watch(cmsEnabled, () => { form.delivery_target = readSavedTarget() })
 
 const washChoices: Array<{ value: 'none' | 'unwatched' | 'always'; label: string; hint: string }> = [
   { value: 'none', label: '不洗版（默认）', hint: '已有资源不覆盖，遵循全局版本策略（电影多版本共存 / 剧集同集跳过）' },
@@ -105,6 +139,10 @@ const posterURL = computed(() => {
 
 const displayTitle = computed(() => detail.value?.title || props.target?.title || '')
 const displayKind = computed<'tv' | 'movie'>(() => detail.value?.kind || props.target?.kind || 'tv')
+const displayYear = computed(() => detail.value?.year || props.target?.year || 0)
+const effectiveTmdbId = computed(() =>
+  detail.value?.tmdb_resolved ? detail.value.tmdb_id || 0 : props.target?.tmdb_id || 0,
+)
 
 const tmdbStatusLabel = computed(() => {
   const d = detail.value
@@ -161,7 +199,6 @@ function pickSmartSeedMode() {
     form.seed_mode = d.library_in_lib ? 'skip_existing' : 'download_all'
     return
   }
-  // For TV: if selected season is missing episodes or empty in library -> auto backfill all!
   const libCnt = form.season > 0 ? seasonLibCount(form.season) : d.library_total_episodes || 0
   const seasonMeta = (d.seasons || []).find(s => s.season_number === form.season)
   const expected = seasonMeta?.episode_count || d.episode_count || 0
@@ -174,6 +211,14 @@ function pickSmartSeedMode() {
   }
 }
 
+function switchTab(tab: 'resources' | 'subscribe') {
+  activeTab.value = tab
+  if (tab !== 'resources') resourceTray.value = ''
+  if (tab === 'resources') {
+    visitedResources.value = true
+  }
+}
+
 let loadSeq = 0
 
 watch(
@@ -182,13 +227,26 @@ watch(
     const seq = ++loadSeq
     detail.value = null
     loadErr.value = ''
-    previewResult.value = null
     showAdvanced.value = false
     brokenPoster.value = false
+    resourceTray.value = ''
+    resourceHitCount.value = null
     if (!item) {
       loading.value = false
+      visitedResources.value = false
       return
     }
+
+    // Decide default tab: explicit initialTab wins; else movies & in-library works open Resources first,
+    // while uncollected TV series open Subscribe or Resources seamlessly.
+    const defaultTab: 'resources' | 'subscribe' =
+      props.initialTab === 'resources' || props.initialTab === 'subscribe'
+        ? props.initialTab
+        : item.kind === 'movie' || item.library_in_lib
+          ? 'resources'
+          : 'subscribe'
+    activeTab.value = defaultTab
+    visitedResources.value = defaultTab === 'resources'
 
     form.min_resolution = readSavedRes()
     form.delivery_target = readSavedTarget()
@@ -202,14 +260,19 @@ watch(
 
     loading.value = true
     try {
-      const res = await rssApi.discoverDetail({
-        kind: item.kind,
-        id: item.tmdb_id,
-        douban_id: item.douban_id,
-        title: item.title,
-        year: item.year,
-      })
+      const [metadata] = await Promise.allSettled([
+        rssApi.discoverDetail({
+          kind: item.kind,
+          id: item.tmdb_id,
+          douban_id: item.douban_id,
+          title: item.title,
+          year: item.year,
+        }),
+        ensureSources(),
+      ])
       if (seq !== loadSeq) return
+      if (metadata.status === 'rejected') throw metadata.reason
+      const res = metadata.value
       detail.value = res
       form.query = res.suggested_query || res.title || item.title
       if (res.kind === 'tv') {
@@ -240,7 +303,6 @@ watch(
 watch(
   () => form.season,
   () => {
-    previewResult.value = null
     pickSmartSeedMode()
   },
 )
@@ -251,35 +313,6 @@ function splitKw(text: string): string[] {
     .map(s => s.trim())
     .filter(Boolean)
 }
-
-async function runQuickPreview() {
-  const q = form.query.trim() || displayTitle.value
-  if (!q) return
-  previewBusy.value = true
-  try {
-    const d = detail.value
-    previewResult.value = await rssApi.search({
-      query: q,
-      min_resolution: form.min_resolution,
-      exclude_batch: true,
-      include_keywords: splitKw(form.include_text),
-      exclude_keywords: splitKw(form.exclude_text),
-      tmdb_kind: d?.tmdb_resolved ? d.kind : undefined,
-      tmdb_id: d?.tmdb_resolved ? d.tmdb_id : undefined,
-      season: d?.kind === 'tv' ? form.season : 0,
-      skip_in_library: true,
-      allow_upgrade: form.wash_mode !== 'none',
-      skip_watched_upgrade: form.wash_mode !== 'always',
-    })
-  } catch (err) {
-    reportError(err, '试搜可用资源失败')
-  } finally {
-    previewBusy.value = false
-  }
-}
-
-const previewShareCount = computed(() => (previewResult.value?.items || []).filter(i => i.matched && i.kind === 'share115').length)
-const previewMagnetCount = computed(() => (previewResult.value?.items || []).filter(i => i.matched && i.kind !== 'share115').length)
 
 async function submitSubscribe() {
   const d = detail.value
@@ -317,12 +350,13 @@ async function submitSubscribe() {
       tmdb_kind: d?.tmdb_resolved ? d.kind : item.tmdb_id ? item.kind : '',
       tmdb_id: d?.tmdb_resolved ? d.tmdb_id : item.tmdb_id || 0,
       tmdb_title: d?.title || item.title,
+      source_season: displayKind.value === 'tv' && form.season > 0 && (d?.seasons?.length || 0) > 1 ? form.season : 0,
       season: displayKind.value === 'tv' ? form.season : 0,
       skip_in_library: true,
       allow_upgrade: form.wash_mode !== 'none',
       skip_watched_upgrade: form.wash_mode !== 'always',
       auto_organize: true,
-      delivery_target: props.cmsEnabled ? form.delivery_target : '115',
+      delivery_target: cmsEnabled.value ? form.delivery_target : '115',
       interval_minutes: form.interval_minutes,
       enabled: true,
       seed_mode: form.seed_mode,
@@ -339,31 +373,28 @@ async function submitSubscribe() {
   }
 }
 
-function openManualSearch() {
-  const d = detail.value
-  const item = props.target
-  if (!item) return
-  emit('open-manual-search', {
-    query: form.query.trim() || d?.title || item.title,
-    kind: displayKind.value,
-    tmdbId: d?.tmdb_resolved ? d.tmdb_id || 0 : item.tmdb_id || 0,
-    title: d?.title || item.title,
-    season: displayKind.value === 'tv' ? form.season : 0,
-  })
+function handleOpenRawSearch(payload: { query: string; kind: 'tv' | 'movie'; tmdbId: number; title: string; season: number }) {
+  emit('open-manual-search', payload)
 }
 </script>
 
 <template>
   <Teleport to="body">
-    <div v-if="target" class="modal-backdrop" @click.self="emit('close')">
-      <div class="modal-panel media-sub-modal" role="dialog" aria-modal="true" :aria-label="displayTitle">
-        <!-- Hero Banner with Optional Backdrop -->
+    <div v-if="target" class="modal-backdrop media-work-backdrop" @click.self="emit('close')">
+      <div
+        class="modal-panel media-work-modal"
+        :class="{ 'has-resource-tray': resourceTray }"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="displayTitle"
+      >
+        <!-- Hero Banner -->
         <div
           class="msm-hero"
-          :style="detail?.backdrop_url ? { backgroundImage: `linear-gradient(180deg, rgba(15,23,42,0.58) 0%, rgba(15,23,42,0.88) 100%), url(${detail.backdrop_url})` } : {}"
+          :style="detail?.backdrop_url ? { backgroundImage: `linear-gradient(180deg, rgba(15,23,42,0.62) 0%, rgba(15,23,42,0.92) 100%), url(${detail.backdrop_url})` } : {}"
           :class="{ 'has-backdrop': Boolean(detail?.backdrop_url) }"
         >
-          <button type="button" class="btn btn-ghost btn-sm btn-icon msm-close" @click="emit('close')">
+          <button type="button" class="btn btn-ghost btn-sm btn-icon msm-close" aria-label="关闭窗口" @click="emit('close')">
             <X :size="16" />
           </button>
 
@@ -384,10 +415,10 @@ function openManualSearch() {
             <div class="msm-meta">
               <div class="msm-title-row">
                 <strong class="msm-title">{{ displayTitle }}</strong>
-                <span v-if="detail?.year || target.year" class="msm-year mono">{{ detail?.year || target.year }}</span>
+                <span v-if="displayYear" class="msm-year-badge mono">{{ displayYear }}</span>
               </div>
-              <div v-if="detail?.original_title && detail.original_title !== displayTitle" class="msm-orig">
-                {{ detail.original_title }}
+              <div v-if="(detail?.original_title || target.original_title) && (detail?.original_title || target.original_title) !== displayTitle" class="msm-orig">
+                {{ detail?.original_title || target.original_title }}
               </div>
 
               <div class="msm-badges">
@@ -418,35 +449,94 @@ function openManualSearch() {
                       : `本地库已有 ${detail?.library_total_episodes ?? target.library_episodes ?? 0} 集`
                   }}
                 </span>
+                <button
+                  v-if="currentExistingSub"
+                  type="button"
+                  class="msm-pill subbed"
+                  @click="emit('open-existing', currentExistingSub.id)"
+                >
+                  <Check :size="10" /> 已订阅 · 查看详情
+                </button>
               </div>
 
-              <div v-if="detail?.genres?.length" class="msm-genres">
-                {{ detail.genres.slice(0, 5).join(' · ') }}
-                <template v-if="detail.tmdb_resolved"> · TMDB #{{ detail.tmdb_id }}</template>
-              </div>
+              <p v-if="detail?.overview || target.overview" class="msm-hero-overview">
+                {{ detail?.overview || target.overview }}
+              </p>
             </div>
+          </div>
+
+          <!-- Dual-Tab Bar integrated into Hero bottom -->
+          <div class="msm-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              class="msm-tab-btn"
+              :class="{ active: activeTab === 'resources' }"
+              :aria-selected="activeTab === 'resources'"
+              @click="switchTab('resources')"
+            >
+              <Search :size="14" />
+              <span>找资源（聚合搜索）</span>
+              <span v-if="resourceHitCount !== null" class="msm-tab-cnt num">{{ resourceHitCount }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="msm-tab-btn"
+              :class="{ active: activeTab === 'subscribe' }"
+              :aria-selected="activeTab === 'subscribe'"
+              @click="switchTab('subscribe')"
+            >
+              <Rss :size="14" />
+              <span>订阅追更（自动巡检）</span>
+              <span v-if="currentExistingSub" class="msm-tab-cnt done">已订</span>
+            </button>
           </div>
         </div>
 
-        <!-- Body (progressive render: options are immediately interactive while TMDB/Douban seasons sync) -->
-        <div class="msm-body">
-          <div v-if="loading" class="msm-sync-strip">
-            <RefreshCw :size="13" class="spin" />
-            <span>正在同步 TMDB 分季与本地库状态…（下方偏好可直接先选）</span>
-          </div>
-          <div v-else-if="loadErr" class="msm-warn-banner">
-            {{ loadErr }}（仍可按片名直接创建订阅）
-          </div>
-          <div v-else-if="detail && !detail.tmdb_resolved" class="msm-warn-banner">
-            暂未自动匹配到 TMDB 条目（可能是超新待播剧），将按片名「{{ form.query }}」直接开启全网追更，后续可随时绑定 TMDB。
-          </div>
+        <!-- TAB 1: Aggregated Resource Explorer (kept alive via v-show once visited) -->
+        <div v-if="visitedResources" v-show="activeTab === 'resources'" class="msm-body msm-resources-pane">
+          <MediaResourceExplorer
+            v-model:tray="resourceTray"
+            v-model:selected-season="form.season"
+            :tmdb-kind="displayKind"
+            :tmdb-id="effectiveTmdbId"
+            :title="displayTitle"
+            :suggested-query="detail?.suggested_query || displayTitle"
+            :original-title="detail?.original_title || target.original_title || ''"
+            :aka="detail?.aka || []"
+            :year="displayYear"
+            :imdb-id="detail?.imdb_id || target.imdb_id || ''"
+            :seasons="detail?.seasons || []"
+            :library-in-lib="Boolean(detail?.library_in_lib || target.library_in_lib)"
+            :library-total-episodes="detail?.library_total_episodes ?? target.library_episodes ?? 0"
+            :library-by-season="detail?.library_by_season || {}"
+            :can-write="canWrite"
+            :sources="sources"
+            :cms-enabled="cmsEnabled"
+            :detail-loading="loading"
+            @switch-to-subscribe="switchTab('subscribe')"
+            @open-raw-search="handleOpenRawSearch"
+            @result-count="c => { resourceHitCount = c }"
+          />
+        </div>
 
-          <p v-if="detail?.overview || target.overview" class="msm-overview">
-            {{ detail?.overview || target.overview }}
-          </p>
+        <!-- TAB 2: Clean Focused Subscription Form -->
+        <template v-if="activeTab === 'subscribe'">
+          <div class="msm-body">
+            <div v-if="loading" class="msm-sync-strip">
+              <RefreshCw :size="13" class="spin" />
+              <span>正在同步 TMDB 分季与本地库状态…（下方偏好可直接先选）</span>
+            </div>
+            <div v-else-if="loadErr" class="msm-warn-banner">
+              {{ loadErr }}（仍可按片名直接创建订阅）
+            </div>
+            <div v-else-if="detail && !detail.tmdb_resolved" class="msm-warn-banner">
+              暂未自动匹配到 TMDB 条目（可能是超新待播剧），将按片名「{{ form.query }}」直接开启全网追更，后续可随时绑定 TMDB。
+            </div>
 
-          <!-- Season Picker (TV shows) -->
-          <div v-if="displayKind === 'tv' && (detail?.seasons?.length || 0) > 0" class="msm-section">
+            <!-- Season Picker (TV shows) -->
+            <div v-if="displayKind === 'tv' && (detail?.seasons?.length || 0) > 0" class="msm-section">
               <div class="msm-sec-label">选择订阅季</div>
               <div class="msm-season-grid">
                 <button
@@ -528,7 +618,7 @@ function openManualSearch() {
               </div>
             </div>
 
-            <!-- Per-Subscription Wash / Upgrade Policy (Movies & TV, default: no overwrite) -->
+            <!-- Wash Policy -->
             <div class="msm-section">
               <div class="msm-sec-label">洗版策略（默认不覆盖）</div>
               <div class="pill-group">
@@ -543,7 +633,7 @@ function openManualSearch() {
                   {{ opt.label }}
                 </button>
               </div>
-              <div class="muted-hint" style="font-size: 12px; margin-top: 6px">{{ currentWashHint }}</div>
+              <div class="muted-hint" style="font-size: 12px; margin-top: 4px">{{ currentWashHint }}</div>
             </div>
 
             <!-- Initial Catch-up Strategy -->
@@ -574,25 +664,6 @@ function openManualSearch() {
               </div>
             </div>
 
-            <!-- Optional Resource Preview Result -->
-            <div v-if="previewResult" class="msm-preview-box">
-              <div class="msm-preview-head">
-                <Sparkles :size="13" style="color: var(--accent)" />
-                <strong>
-                  当前全网命中 {{ previewResult.stats.matched }} 条匹配资源
-                  <template v-if="previewResult.stats.matched > 0">
-                    （115 分享 {{ previewShareCount }} 条 · 磁力/ed2k {{ previewMagnetCount }} 条）
-                  </template>
-                </strong>
-                <button type="button" class="btn btn-ghost btn-sm" style="margin-left: auto" @click="openManualSearch">
-                  去资源直搜查看全部
-                </button>
-              </div>
-              <div v-if="previewResult.stats.matched === 0" class="muted-hint" style="font-size: 12px">
-                暂未搜到完全匹配当前清晰度条件的资源——可直接先保存订阅，新资源发布后后台将自动巡检抓回。
-              </div>
-            </div>
-
             <!-- Collapsible Advanced Options -->
             <div class="msm-adv-wrap">
               <button type="button" class="msm-adv-toggle" @click="showAdvanced = !showAdvanced">
@@ -603,7 +674,7 @@ function openManualSearch() {
               <div v-if="showAdvanced" class="msm-adv-grid">
                 <label class="field">
                   <span class="field-label">全网搜索关键词（默认 TMDB 中文名）</span>
-                  <input v-model="form.query" class="input" placeholder="例如：小城良方" />
+                  <input v-model="form.query" class="input" placeholder="例如：怒火救援" />
                 </label>
                 <label class="field">
                   <span class="field-label">后台自动巡检周期</span>
@@ -621,58 +692,53 @@ function openManualSearch() {
                 </label>
               </div>
             </div>
-        </div>
+          </div>
 
-        <!-- Footer -->
-        <div class="modal-footer msm-foot">
-          <div class="msm-foot-left">
-            <button
-              type="button"
-              class="btn btn-sm"
-              :disabled="previewBusy"
-              title="可选：订阅前先快速看一眼当前网上有多少可抓资源"
-              @click="runQuickPreview"
-            >
-              <RefreshCw v-if="previewBusy" :size="13" class="spin" />
-              <Search v-else :size="13" />
-              {{ previewBusy ? '试搜中…' : '试搜可用资源' }}
-            </button>
-            <button type="button" class="btn btn-ghost btn-sm" @click="openManualSearch">
-              去资源直搜
-            </button>
+          <div class="modal-footer msm-foot">
+            <div class="msm-foot-left">
+              <button type="button" class="btn btn-sm" @click="switchTab('resources')">
+                <Search :size="13" /> 先看当前聚合资源
+              </button>
+            </div>
+            <div class="msm-foot-right">
+              <button type="button" class="btn btn-sm" @click="emit('close')">关闭</button>
+              <button
+                v-if="currentExistingSub"
+                type="button"
+                class="btn btn-primary btn-sm"
+                @click="emit('open-existing', currentExistingSub.id)"
+              >
+                <Check :size="14" /> 已订阅 · 查看追更详情
+              </button>
+              <button
+                v-else
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="!canWrite || loading || submitting"
+                @click="submitSubscribe"
+              >
+                <RefreshCw v-if="submitting || loading" :size="14" class="spin" />
+                <Plus v-else :size="14" />
+                {{ submitting ? '提交中…' : loading ? '同步详情中…' : '确认订阅并后台搜源' }}
+              </button>
+            </div>
           </div>
-          <div class="msm-foot-right">
-            <button type="button" class="btn btn-sm" @click="emit('close')">取消</button>
-            <button
-              v-if="currentExistingSub"
-              type="button"
-              class="btn btn-primary btn-sm"
-              @click="emit('open-existing', currentExistingSub.id)"
-            >
-              <Check :size="14" /> 已订阅 · 查看追更详情
-            </button>
-            <button
-              v-else
-              type="button"
-              class="btn btn-primary btn-sm"
-              :disabled="!canWrite || loading || submitting"
-              @click="submitSubscribe"
-            >
-              <RefreshCw v-if="submitting || loading" :size="14" class="spin" />
-              <Plus v-else :size="14" />
-              {{ submitting ? '提交中…' : loading ? '同步详情中…' : '确认订阅并后台搜源' }}
-            </button>
-          </div>
-        </div>
+        </template>
       </div>
     </div>
   </Teleport>
 </template>
 
 <style scoped>
-.media-sub-modal {
-  width: min(680px, 95vw);
-  max-height: 90vh;
+:global(html:has(.media-work-backdrop)) {
+  overflow: hidden;
+}
+
+.media-work-modal {
+  width: min(980px, 96vw);
+  height: min(88vh, 860px);
+  height: min(88dvh, 860px);
+  max-height: calc(100dvh - 36px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -680,13 +746,22 @@ function openManualSearch() {
   border-radius: var(--radius-lg);
   background: var(--bg-surface-solid, var(--bg-surface));
   border: 1px solid var(--border-subtle);
-  box-shadow: 0 24px 60px rgba(8, 15, 30, 0.42);
+  box-shadow: 0 24px 64px rgba(8, 15, 30, 0.46);
+}
+
+/* Add room beside the list, never take it from the list's height. */
+@media (min-width: 1160px) {
+  .media-work-modal.has-resource-tray {
+    --tray-width: clamp(292px, 24vw, 328px);
+    --tray-space: calc(var(--tray-width) + 12px);
+    width: min(calc(980px + var(--tray-space)), 96vw);
+  }
 }
 
 .msm-hero {
   position: relative;
   flex-shrink: 0;
-  padding: 18px 20px;
+  padding: 16px 20px 0;
   background: var(--bg-elevated);
   background-size: cover;
   background-position: center 25%;
@@ -706,19 +781,20 @@ function openManualSearch() {
 
 .msm-hero.has-backdrop .msm-close {
   color: #f8fafc;
-  background: rgba(15, 23, 42, 0.45);
+  background: rgba(15, 23, 42, 0.48);
 }
 
 .msm-hero-inner {
   display: flex;
-  gap: 16px;
+  gap: 15px;
   align-items: flex-start;
-  padding-right: 28px;
+  padding-right: 30px;
+  padding-bottom: 12px;
 }
 
 .msm-poster-box {
-  width: 90px;
-  height: 132px;
+  width: 78px;
+  height: 114px;
   border-radius: 8px;
   overflow: hidden;
   flex-shrink: 0;
@@ -742,7 +818,7 @@ function openManualSearch() {
   justify-content: center;
   background: linear-gradient(155deg, #2563eb 0%, #0f172a 100%);
   color: #fff;
-  font-size: 22px;
+  font-size: 20px;
   font-weight: 700;
 }
 
@@ -751,12 +827,12 @@ function openManualSearch() {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
 }
 
 .msm-title-row {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
@@ -767,9 +843,18 @@ function openManualSearch() {
   line-height: 1.25;
 }
 
-.msm-year {
-  font-size: 13px;
-  opacity: 0.78;
+.msm-year-badge {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(59, 130, 246, 0.24);
+  color: #60a5fa;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.msm-hero:not(.has-backdrop) .msm-year-badge {
+  background: rgba(59, 130, 246, 0.14);
+  color: var(--accent);
 }
 
 .msm-orig {
@@ -790,9 +875,10 @@ function openManualSearch() {
   gap: 4px;
   padding: 2px 8px;
   border-radius: 999px;
+  border: 0;
   font-size: 11px;
   font-weight: 600;
-  background: rgba(148, 163, 184, 0.18);
+  background: rgba(148, 163, 184, 0.2);
   color: inherit;
   text-decoration: none;
 }
@@ -817,26 +903,93 @@ function openManualSearch() {
   color: #34d399;
 }
 
+.msm-pill.subbed {
+  background: rgba(16, 185, 129, 0.28);
+  color: #34d399;
+  cursor: pointer;
+}
+
 .msm-hero:not(.has-backdrop) .msm-pill.status {
   color: #2563eb;
 }
 
-.msm-hero:not(.has-backdrop) .msm-pill.lib {
+.msm-hero:not(.has-backdrop) .msm-pill.lib,
+.msm-hero:not(.has-backdrop) .msm-pill.subbed {
   color: #059669;
 }
 
-.msm-genres {
-  font-size: 11.5px;
-  opacity: 0.8;
+.msm-hero-overview {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: 0.84;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Dual Tab Bar */
+.msm-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.msm-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 16px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.msm-tab-btn:hover {
+  opacity: 0.95;
+}
+
+.msm-tab-btn.active {
+  opacity: 1;
+  border-bottom-color: #3b82f6;
+}
+
+.msm-tab-cnt {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.25);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.msm-tab-cnt.done {
+  background: rgba(16, 185, 129, 0.26);
+  color: #34d399;
 }
 
 .msm-body {
   flex: 1;
   overflow-y: auto;
-  padding: 16px 20px;
+  padding: 14px 18px;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.msm-resources-pane {
+  position: relative;
+  margin: 12px 16px;
+  padding: 0;
+  gap: 8px;
+  overflow: hidden;
+  min-height: 0;
 }
 
 .msm-sync-strip {
@@ -858,17 +1011,6 @@ function openManualSearch() {
   border: 1px solid rgba(245, 158, 11, 0.3);
   color: #d97706;
   font-size: 12px;
-}
-
-.msm-overview {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.6;
-  color: var(--text-secondary);
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 
 .msm-section {
@@ -902,7 +1044,7 @@ function openManualSearch() {
   font-weight: 600;
   cursor: pointer;
   user-select: none;
-  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 
 .filter-pill:hover {
@@ -914,16 +1056,6 @@ function openManualSearch() {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
-  box-shadow: 0 2px 8px rgba(59, 130, 246, 0.28);
-}
-
-.check-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  color: var(--text-secondary);
-  cursor: pointer;
 }
 
 .muted-hint {
@@ -948,11 +1080,6 @@ function openManualSearch() {
   color: var(--text-primary);
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease;
-}
-
-.msm-season-card:hover {
-  border-color: var(--accent);
 }
 
 .msm-season-card.active {
@@ -1011,7 +1138,6 @@ function openManualSearch() {
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
   cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease;
 }
 
 .msm-strategy-opt.active {
@@ -1039,24 +1165,6 @@ function openManualSearch() {
   color: var(--text-secondary);
 }
 
-.msm-preview-box {
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid rgba(59, 130, 246, 0.3);
-  background: rgba(59, 130, 246, 0.06);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.msm-preview-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: 12.5px;
-}
-
 .msm-adv-wrap {
   border-top: 1px dashed var(--border-subtle);
   padding-top: 10px;
@@ -1074,10 +1182,6 @@ function openManualSearch() {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-}
-
-.msm-adv-toggle:hover {
-  color: var(--text-primary);
 }
 
 .msm-adv-grid {
@@ -1108,15 +1212,42 @@ function openManualSearch() {
 }
 
 @media (max-width: 640px) {
+  .media-work-modal {
+    height: 94vh;
+    height: 94dvh;
+  }
+  .media-work-backdrop {
+    padding: 10px;
+  }
+  .msm-resources-pane {
+    margin: 10px;
+  }
+  .msm-hero {
+    padding: 12px 12px 0;
+  }
   .msm-hero-inner {
-    flex-direction: column;
+    gap: 10px;
+    padding-bottom: 8px;
+  }
+  .msm-tab-btn {
+    flex: 1;
+    justify-content: center;
+    gap: 4px;
+    padding-inline: 4px;
+    font-size: 12px;
   }
   .msm-poster-box {
-    width: 72px;
-    height: 104px;
+    width: 64px;
+    height: 94px;
   }
   .msm-adv-grid {
     grid-template-columns: 1fr;
   }
+}
+
+@media (max-height: 600px) {
+  .msm-hero-inner { padding-bottom: 6px; }
+  .msm-poster-box { width: 44px; height: 64px; }
+  .msm-hero-overview, .msm-orig { display: none; }
 }
 </style>

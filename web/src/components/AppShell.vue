@@ -12,6 +12,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Cloud,
+  Compass,
   FolderTree,
   KeyRound,
   LayoutDashboard,
@@ -52,6 +53,13 @@ const navGroups: Array<{ title: string; items: NavItem[] }> = [
   {
     title: '媒体链路',
     items: [
+      { id: 'discover', label: '发现', shortLabel: '发现', group: '媒体链路' },
+      {
+        id: 'search',
+        label: '搜片与找源',
+        shortLabel: '搜片',
+        group: '媒体链路',
+      },
       {
         id: 'ingest',
         label: '入库与追更',
@@ -80,7 +88,8 @@ const navGroups: Array<{ title: string; items: NavItem[] }> = [
   },
 ]
 
-const mobileTabIds: RouteSection[] = ['dashboard', 'ingest', 'library', 'observability']
+const mobileTabIds: RouteSection[] = ['dashboard', 'discover', 'search', 'ingest', 'library', 'observability']
+const mobileTabs = navGroups.flatMap(group => group.items).filter(item => mobileTabIds.includes(item.id))
 const mobileDrawerOpen = ref(false)
 const userMenuOpen = ref(false)
 
@@ -105,6 +114,8 @@ const userInitials = computed(() => (appStore.session.username || 'AD').slice(0,
 function iconFor(id: RouteSection) {
   const map = {
     dashboard: LayoutDashboard,
+    discover: Compass,
+    search: Search,
     ingest: ArrowDownToLine,
     library: FolderTree,
     policies: SlidersHorizontal,
@@ -234,6 +245,7 @@ onBeforeUnmount(() => {
             type="button"
             class="nav-item"
             :class="{ active: route.section === item.id }"
+            :aria-current="route.section === item.id ? 'page' : undefined"
             :title="appStore.sidebarCollapsed ? item.label : undefined"
             @click="go(item.id)"
           >
@@ -314,6 +326,7 @@ onBeforeUnmount(() => {
               type="button"
               class="nav-item"
               :class="{ active: route.section === item.id }"
+              :aria-current="route.section === item.id ? 'page' : undefined"
               @click="go(item.id)"
             >
               <component :is="iconFor(item.id)" :size="17" />
@@ -334,15 +347,15 @@ onBeforeUnmount(() => {
           <button type="button" class="btn btn-ghost btn-icon mobile-menu-btn" aria-label="导航" @click="mobileDrawerOpen = true">
             <Menu :size="18" />
           </button>
-          <button type="button" class="command-trigger" @click="appStore.commandOpen = true">
+          <button type="button" class="command-trigger" aria-label="搜片与快捷命令" @click="appStore.commandOpen = true">
             <Search :size="15" />
-            <span>搜索页面或粘贴 115 分享链接…</span>
+            <span>搜影视作品、跳页面，或粘贴 115 链接…</span>
             <kbd>⌘K</kbd>
           </button>
         </div>
 
         <div class="topbar-right">
-          <button type="button" class="status-pill" :class="panStatus.tone" @click="go('settings', 'pan')">
+          <button type="button" class="status-pill" :class="panStatus.tone" :aria-label="panStatus.label" @click="go('settings', 'pan')">
             <span class="badge-dot"></span>
             <span class="pill-text">{{ panStatus.label }}</span>
           </button>
@@ -551,15 +564,16 @@ onBeforeUnmount(() => {
     <!-- Mobile Bottom Bar -->
     <nav class="mobile-bottom-nav" aria-label="快捷导航">
       <button
-        v-for="id in mobileTabIds"
-        :key="id"
+        v-for="item in mobileTabs"
+        :key="item.id"
         type="button"
         class="mobile-tab"
-        :class="{ active: route.section === id }"
-        @click="go(id)"
+        :class="{ active: route.section === item.id }"
+        :aria-current="route.section === item.id ? 'page' : undefined"
+        @click="go(item.id)"
       >
-        <component :is="iconFor(id)" :size="18" />
-        <span>{{ id === 'dashboard' ? '总览' : id === 'ingest' ? '入库' : id === 'library' ? '媒体库' : '诊断' }}</span>
+        <component :is="iconFor(item.id)" :size="18" />
+        <span>{{ item.shortLabel }}</span>
       </button>
     </nav>
   </div>
@@ -1315,7 +1329,8 @@ onBeforeUnmount(() => {
     z-index: 40;
     height: 58px;
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     border-radius: 18px;
     border: 1px solid var(--border-glass);
     background: var(--bg-glass);
@@ -1326,6 +1341,8 @@ onBeforeUnmount(() => {
 
   .mobile-tab {
     display: flex;
+    min-width: 0;
+    padding: 0;
     flex-direction: column;
     align-items: center;
     justify-content: center;
@@ -1341,6 +1358,42 @@ onBeforeUnmount(() => {
   .mobile-tab.active {
     background: var(--accent-soft);
     color: var(--accent);
+  }
+}
+
+@media (max-width: 420px) {
+  .frost-topbar {
+    gap: 4px;
+    padding: 0 7px;
+  }
+
+  .topbar-left,
+  .topbar-right {
+    gap: 4px;
+  }
+
+  .command-trigger,
+  .status-pill {
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+  }
+
+  .user-trigger {
+    padding: 0 5px;
+    gap: 3px;
+  }
+}
+
+@media (max-width: 360px) {
+  .topbar-left,
+  .topbar-right {
+    gap: 2px;
+  }
+
+  .user-trigger > svg {
+    display: none;
   }
 }
 </style>

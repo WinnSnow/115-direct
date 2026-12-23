@@ -4,47 +4,153 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"math"
+	"slices"
 	"strconv"
+	"strings"
 )
 
 const maxBencodeDepth = 64
 
-// ParseTorrentInfoHash parses a BitTorrent (.torrent) bencoded payload and computes
-// the canonical lowercase 40-char hex v1 infoHash strictly from the raw bytes of the
-// top-level "info" dictionary, while ignoring/discarding any private announce/passkey URLs.
-// It also returns the total content byte size (if present) and whether info.private == 1.
-func ParseTorrentInfoHash(data []byte) (infoHash string, totalSize int64, isPrivate bool, err error) {
-	if len(data) < 2 || data[0] != 'd' {
-		return "", 0, false, fmt.Errorf("无效的种子文件（非 Bencode 字典）")
-	}
-	pos := 1
-	foundInfo := false
-	var infoStart, infoEnd int
+type TorrentFileEntry struct {
+	Path      string
+	Name      string
+	SizeBytes int64
+}
 
+// ParseTorrentInfoHash hashes the exact bencoded "info" dictionary. The fast
+// path doesn't materialize filenames and keeps the original size semantics.
+func ParseTorrentInfoHash(data []byte) (infoHash string, totalSize int64, isPrivate bool, err error) {
+	infoHash, _, _, totalSize, isPrivate, err = parseTorrent(data, false)
+	return
+}
+
+// ParseTorrentFiles returns content paths relative to the torrent root. Padding
+// is excluded from both the preview and its byte total, never from the hash.
+func ParseTorrentFiles(data []byte) (infoHash string, rootName string, files []TorrentFileEntry, totalSize int64, isPrivate bool, err error) {
+	return parseTorrent(data, true)
+}
+
+func parseTorrent(data []byte, withFiles bool) (infoHash string, rootName string, files []TorrentFileEntry, totalSize int64, isPrivate bool, err error) {
+	top, _, err := readBencodeDict(data, 0, "info")
+	if err != nil {
+		return "", "", nil, 0, false, fmt.Errorf("无效的种子文件: %w", err)
+	}
+	rawInfo := top["info"]
+	info, _, err := readBencodeDict(rawInfo, 0, "length", "files", "private", "name", "name.utf-8")
+	if err != nil {
+		return "", "", nil, 0, false, fmt.Errorf("种子文件缺少有效的 info 字典")
+	}
+	sum := sha1.Sum(rawInfo)
+	infoHash = hex.EncodeToString(sum[:])
+	flag, _, _ := readBencodeInt(info["private"], 0)
+	isPrivate = flag == 1
+	if withFiles {
+		rootName = nonEmpty(bencodeText(info["name.utf-8"]), bencodeText(info["name"]))
+	}
+	list := info["files"]
+	if list == nil {
+		if info["length"] == nil && !withFiles {
+			return infoHash, "", nil, 0, isPrivate, nil
+		}
+		totalSize, _, err = readBencodeInt(info["length"], 0)
+		if err != nil || totalSize < 0 || (withFiles && rootName == "") {
+			return "", "", nil, 0, false, fmt.Errorf("种子文件缺少有效的文件名或长度")
+		}
+		if withFiles {
+			files = []TorrentFileEntry{{Path: rootName, Name: rootName, SizeBytes: totalSize}}
+		}
+		return
+	}
+	if len(list) < 2 || list[0] != 'l' {
+		return "", "", nil, 0, false, fmt.Errorf("无效的种子文件列表")
+	}
+	for pos := 1; pos < len(list)-1; {
+		file, next, e := readBencodeDict(list, pos, "length", "path", "path.utf-8", "attr")
+		if e != nil {
+			return "", "", nil, 0, false, fmt.Errorf("种子文件条目无效: %w", e)
+		}
+		pos = next
+		size, _, e := readBencodeInt(file["length"], 0)
+		if e != nil || size < 0 {
+			return "", "", nil, 0, false, fmt.Errorf("种子文件长度无效")
+		}
+		if withFiles {
+			parts := bencodePath(file["path.utf-8"])
+			if len(parts) == 0 {
+				parts = bencodePath(file["path"])
+			}
+			if len(parts) == 0 {
+				return "", "", nil, 0, false, fmt.Errorf("种子文件路径无效")
+			}
+			path, name := strings.Join(parts, "/"), parts[len(parts)-1]
+			if strings.HasPrefix(name, "_____padding_file_") || strings.Contains("/"+path, "/.pad/") ||
+				strings.Contains(bencodeText(file["attr"]), "p") {
+				continue
+			}
+			files = append(files, TorrentFileEntry{Path: path, Name: name, SizeBytes: size})
+		}
+		if size > math.MaxInt64-totalSize {
+			return "", "", nil, 0, false, fmt.Errorf("种子文件总大小超出范围")
+		}
+		totalSize += size
+	}
+	return
+}
+
+// Keep only the requested raw value slices. In particular, tracker URLs and
+// pieces are never decoded into response data or included in parse errors.
+func readBencodeDict(data []byte, pos int, keys ...string) (map[string][]byte, int, error) {
+	if pos >= len(data) || data[pos] != 'd' {
+		return nil, pos, fmt.Errorf("expected dictionary at %d", pos)
+	}
+	fields := make(map[string][]byte, len(keys))
+	pos++
 	for pos < len(data) && data[pos] != 'e' {
-		key, next, kErr := readBencodeBytes(data, pos)
-		if kErr != nil {
-			return "", 0, false, fmt.Errorf("解析种子字典键失败: %w", kErr)
+		key, start, err := readBencodeBytes(data, pos)
+		if err != nil {
+			return nil, pos, err
 		}
-		valStart := next
-		valEnd, vErr := skipBencodeValue(data, valStart, 0)
-		if vErr != nil {
-			return "", 0, false, fmt.Errorf("解析种子字典值失败: %w", vErr)
+		end, err := skipBencodeValue(data, start, 0)
+		if err != nil {
+			return nil, pos, err
 		}
-		if string(key) == "info" {
-			foundInfo = true
-			infoStart = valStart
-			infoEnd = valEnd
-			totalSize, isPrivate = inspectInfoDict(data[infoStart:infoEnd])
-			break
+		if slices.Contains(keys, string(key)) {
+			if fields[string(key)] != nil {
+				return nil, pos, fmt.Errorf("duplicate dictionary key at %d", pos)
+			}
+			fields[string(key)] = data[start:end]
 		}
-		pos = valEnd
+		pos = end
 	}
-	if !foundInfo || infoEnd <= infoStart {
-		return "", 0, false, fmt.Errorf("种子文件缺少 info 字典")
+	if pos >= len(data) {
+		return nil, pos, fmt.Errorf("unterminated dictionary")
 	}
-	sum := sha1.Sum(data[infoStart:infoEnd])
-	return hex.EncodeToString(sum[:]), totalSize, isPrivate, nil
+	return fields, pos + 1, nil
+}
+
+func bencodeText(data []byte) string {
+	value, _, err := readBencodeBytes(data, 0)
+	if err != nil {
+		return ""
+	}
+	return strings.ToValidUTF8(string(value), "�")
+}
+
+func bencodePath(data []byte) []string {
+	if len(data) < 2 || data[0] != 'l' {
+		return nil
+	}
+	var parts []string
+	for pos := 1; pos < len(data)-1; {
+		value, next, err := readBencodeBytes(data, pos)
+		if err != nil || len(value) == 0 {
+			return nil
+		}
+		parts = append(parts, strings.ToValidUTF8(string(value), "�"))
+		pos = next
+	}
+	return parts
 }
 
 func readBencodeBytes(data []byte, pos int) ([]byte, int, error) {
@@ -83,7 +189,7 @@ func readBencodeInt(data []byte, pos int) (int64, int, error) {
 	}
 	v, err := strconv.ParseInt(string(data[pos+1:end]), 10, 64)
 	if err != nil {
-		return 0, pos, fmt.Errorf("invalid integer at %d: %w", pos, err)
+		return 0, pos, fmt.Errorf("invalid integer at %d", pos)
 	}
 	return v, end + 1, nil
 }
@@ -133,89 +239,6 @@ func skipBencodeValue(data []byte, pos, depth int) (int, error) {
 			_, next, err := readBencodeBytes(data, pos)
 			return next, err
 		}
-		return pos, fmt.Errorf("unexpected bencode token %q at %d", data[pos], pos)
+		return pos, fmt.Errorf("unexpected bencode token at %d", pos)
 	}
-}
-
-func inspectInfoDict(info []byte) (totalSize int64, isPrivate bool) {
-	if len(info) < 2 || info[0] != 'd' {
-		return 0, false
-	}
-	pos := 1
-	for pos < len(info) && info[pos] != 'e' {
-		key, next, err := readBencodeBytes(info, pos)
-		if err != nil {
-			return totalSize, isPrivate
-		}
-		switch string(key) {
-		case "length":
-			if v, n, iErr := readBencodeInt(info, next); iErr == nil {
-				if v > 0 {
-					totalSize = v
-				}
-				pos = n
-				continue
-			}
-		case "private":
-			if v, n, iErr := readBencodeInt(info, next); iErr == nil {
-				isPrivate = v == 1
-				pos = n
-				continue
-			}
-		case "files":
-			if next < len(info) && info[next] == 'l' {
-				p := next + 1
-				var sum int64
-				for p < len(info) && info[p] != 'e' {
-					if info[p] != 'd' {
-						var sErr error
-						p, sErr = skipBencodeValue(info, p, 1)
-						if sErr != nil {
-							return totalSize, isPrivate
-						}
-						continue
-					}
-					fp := p + 1
-					for fp < len(info) && info[fp] != 'e' {
-						fk, fnext, fErr := readBencodeBytes(info, fp)
-						if fErr != nil {
-							return totalSize, isPrivate
-						}
-						if string(fk) == "length" {
-							if fv, fn, fiErr := readBencodeInt(info, fnext); fiErr == nil {
-								if fv > 0 {
-									sum += fv
-								}
-								fp = fn
-								continue
-							}
-						}
-						var sErr error
-						fp, sErr = skipBencodeValue(info, fnext, 2)
-						if sErr != nil {
-							return totalSize, isPrivate
-						}
-					}
-					if fp < len(info) && info[fp] == 'e' {
-						p = fp + 1
-					} else {
-						break
-					}
-				}
-				if sum > 0 && totalSize == 0 {
-					totalSize = sum
-				}
-				if p < len(info) && info[p] == 'e' {
-					pos = p + 1
-					continue
-				}
-			}
-		}
-		var sErr error
-		pos, sErr = skipBencodeValue(info, next, 1)
-		if sErr != nil {
-			return totalSize, isPrivate
-		}
-	}
-	return totalSize, isPrivate
 }

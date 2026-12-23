@@ -16,7 +16,7 @@ func (s *Service) notifyOrganized(ctx context.Context, job *store.TransferJob, d
 	if len(media) > 0 && s.OnOrganized != nil {
 		s.OnOrganized(ctx, job, details, media)
 	}
-	if s.Notify == nil && s.Alert == nil {
+	if (s.Notify == nil && s.Alert == nil) || s.groupQBIngestNotice(job) {
 		return
 	}
 	if len(media) == 0 {
@@ -49,7 +49,7 @@ func (s *Service) notifyProblem(job *store.TransferJob, prefix, title, body stri
 }
 
 func (s *Service) notifyFailure(job *store.TransferJob) {
-	if s.Alert == nil && s.Notify == nil {
+	if (s.Alert == nil && s.Notify == nil) || s.groupQBIngestNotice(job) {
 		return
 	}
 	text := "请到「入库与追更 → 分享转存」查看任务详情并重试。"
@@ -71,7 +71,7 @@ func (s *Service) notifyFailure(job *store.TransferJob) {
 }
 
 func (s *Service) notifyWaitingMatch(ctx context.Context, job *store.TransferJob, candidates []tmdb.Candidate) {
-	if s.Notify == nil && s.Alert == nil {
+	if (s.Notify == nil && s.Alert == nil) || s.groupQBIngestNotice(job) {
 		return
 	}
 	if len(candidates) == 0 {

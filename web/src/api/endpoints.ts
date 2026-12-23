@@ -1,4 +1,4 @@
-import { apiRequest, rawFetch } from './client'
+import { ApiError, apiRequest, rawFetch } from './client'
 import type {
   AuditLog,
   BackupSnapshot,
@@ -55,6 +55,7 @@ import type {
   RSSCheckSummary,
   RSSCustomFeedHealth,
   RSSExternalSourcesConfig,
+  RSSInspectResult,
   RSSItemRecord,
   RSSOfflineSyncSummary,
   RSSSearchResult,
@@ -567,11 +568,34 @@ function fetchDiscoverDetailCached(params: DiscoverDetailParams, force = false):
   return req
 }
 
+let mediaSearchEndpointFallbackUntil = 0
+
 export const rssApi = {
   sources: () => apiRequest<{ sources: RSSSourceMeta[]; external?: RSSExternalSourcesConfig }>('/api/v1/rss/sources'),
-  discover: (params: { source?: string; q?: string; kind?: string; page?: number }) =>
+  searchMedia: async (params: { q: string; kind?: string; page?: number }, signal?: AbortSignal): Promise<DiscoverMediaResponse> => {
+    if (Date.now() >= mediaSearchEndpointFallbackUntil) {
+      try {
+        return await apiRequest<DiscoverMediaResponse>(
+          `/api/v1/search/media${qs({ q: params.q, kind: params.kind, page: params.page })}`,
+          { signal },
+        )
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          mediaSearchEndpointFallbackUntil = Date.now() + 60_000
+        } else {
+          throw err
+        }
+      }
+    }
+    return apiRequest<DiscoverMediaResponse>(
+      `/api/v1/rss/discover${qs({ q: params.q, kind: params.kind, page: params.page })}`,
+      { signal },
+    )
+  },
+  discover: (params: { source?: string; kind?: string; page?: number }, signal?: AbortSignal) =>
     apiRequest<DiscoverMediaResponse>(
-      `/api/v1/rss/discover${qs({ source: params.source, q: params.q, kind: params.kind, page: params.page })}`,
+      `/api/v1/rss/discover${qs({ source: params.source, kind: params.kind, page: params.page })}`,
+      { signal },
     ),
   discoverDetail: (params: DiscoverDetailParams, opts?: { force?: boolean }) =>
     fetchDiscoverDetailCached(params, Boolean(opts?.force)),
@@ -638,6 +662,10 @@ export const rssApi = {
     exclude_regex?: string
     tmdb_kind?: string
     tmdb_id?: number
+    expected_year?: number
+    imdb_id?: string
+    original_title?: string
+    strict_year?: boolean
     source_season?: number
     season?: number
     episode_offset?: number
@@ -646,16 +674,74 @@ export const rssApi = {
     skip_watched_upgrade?: boolean
     auto_match_tmdb?: boolean
     subscription_id?: string
-  }) =>
+  }, signal?: AbortSignal) =>
     apiRequest<RSSSearchResult>('/api/v1/rss/search', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     }),
   checkShares: (items: Array<{ info_hash?: string; share_url: string; share_code?: string }>) =>
     apiRequest<{ results: Record<string, RSSShareCheckStatus> }>('/api/v1/rss/check-shares', {
       method: 'POST',
       body: JSON.stringify({ items }),
     }),
+  inspectItem: async (payload: {
+    kind?: 'magnet' | 'share115'
+    info_hash: string
+    share_url?: string
+    share_code?: string
+    season_hint?: number
+  }): Promise<RSSInspectResult> => {
+    try {
+      return await apiRequest<RSSInspectResult>('/api/v1/rss/inspect', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    } catch (err) {
+      // Graceful fallback for 115 shares before backend /api/v1/rss/inspect is deployed
+      if (err instanceof ApiError && err.status === 404 && payload.kind === 'share115' && payload.share_url) {
+        const res = await apiRequest<{ results: Record<string, RSSShareCheckStatus> }>('/api/v1/rss/check-shares', {
+          method: 'POST',
+          body: JSON.stringify({
+            items: [{ info_hash: payload.info_hash, share_url: payload.share_url, share_code: payload.share_code || '' }],
+          }),
+        })
+        const st = res.results?.[payload.info_hash] || Object.values(res.results || {})[0]
+        if (!st) throw err
+        const rawNames = (st.child_names && st.child_names.length ? st.child_names : st.top_names) || []
+        const videoExtRE = /\.(?:mkv|mp4|avi|ts|m2ts|mov|wmv|flv|webm|iso)$/i
+        const files = rawNames.map(name => ({
+          path: name,
+          name,
+          is_video: videoExtRE.test(name),
+        }))
+        const eps = st.probed_episodes || []
+        let summary = ''
+        if (eps.length > 0) {
+          const s = String(eps[0].season || 1).padStart(2, '0')
+          const minE = Math.min(...eps.map(x => x.episode))
+          const maxE = Math.max(...eps.map(x => x.episode))
+          summary = minE === maxE ? `S${s}E${String(minE).padStart(2, '0')}` : `S${s}E${String(minE).padStart(2, '0')}-E${String(maxE).padStart(2, '0')}`
+        }
+        return {
+          info_hash: payload.info_hash,
+          kind: 'share115',
+          alive: st.alive,
+          reason: st.reason,
+          root_name: st.title,
+          total_files: files.length,
+          video_files: files.filter(f => f.is_video).length || eps.length,
+          episode_summary: summary || undefined,
+          episode_count: eps.length || undefined,
+          probed_episodes: st.probed_episodes,
+          probed_episodes_complete: st.probed_episodes_complete,
+          detected_resolution: st.detected_resolution,
+          files,
+        }
+      }
+      throw err
+    }
+  },
   offline: (payload: {
     items: Array<{
       kind?: 'magnet' | 'share115'

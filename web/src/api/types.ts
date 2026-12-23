@@ -942,12 +942,14 @@ export interface RSSParsedRelease {
   season_end?: number
   episode?: number
   episode_end?: number
+  episode_count?: number
   mapped?: boolean
   has_episode: boolean
   is_batch: boolean
   is_season_pack?: boolean
   is_non_video?: boolean
   episode_label?: string
+  detected_year?: number
   quality: MediaQuality
   quality_label?: string
 }
@@ -1058,12 +1060,45 @@ export interface RSSShareCheckStatus {
   checked_at: string
 }
 
+export interface RSSInspectFile {
+  path: string
+  name: string
+  size_bytes?: number
+  is_video: boolean
+  season?: number
+  episode?: number
+  episode_end?: number
+}
+
+export interface RSSInspectResult {
+  info_hash: string
+  kind: 'magnet' | 'share115'
+  alive?: boolean
+  reason?: string
+  root_name?: string
+  total_files: number
+  video_files: number
+  total_size_bytes?: number
+  episode_summary?: string
+  episode_count?: number
+  probed_episodes?: Array<{ season: number; episode: number }>
+  probed_episodes_complete?: boolean
+  detected_resolution?: number
+  files: RSSInspectFile[]
+  truncated?: boolean
+}
+
 export interface RSSSearchItem {
   kind?: 'magnet' | 'share115'
   info_hash: string
   title: string
+  subtitle?: string
+  indexer?: string
+  detail_url?: string
   magnet?: string
   deferred_torrent?: boolean
+  is_private_torrent?: boolean
+  can_inspect_files?: boolean
   share_url?: string
   share_code?: string
   link?: string
@@ -1071,9 +1106,16 @@ export interface RSSSearchItem {
   source_names: string[]
   pub_date?: string
   size_bytes?: number
+  seeders?: number
+  peers?: number
+  leechers?: number
+  grabs?: number
+  download_volume_factor?: number
+  upload_volume_factor?: number
   tmdb_hint_kind?: string
   tmdb_hint_id?: number
   parsed: RSSParsedRelease
+  year_mismatch?: boolean
   matched: boolean
   filter_reason?: string
   library_status: 'new' | 'in_library' | 'upgrade' | 'seen_hash'
@@ -1132,6 +1174,7 @@ export interface RSSSearchResult {
   source_results: RSSSourceStatus[]
   library_summary?: RSSLibrarySummary
   matched_tmdb?: TMDBCandidate
+  tmdb_candidates?: TMDBCandidate[]
   auto_align?: RSSAutoAlignMapping[]
   tmdb_seasons?: number[]
 }
@@ -1298,7 +1341,7 @@ export interface RSSOfflineSyncSummary {
 
 export type DiscoverSourceId =
   | 'tmdb_cn_tv'
-  | 'tmdb_on_air'
+  | 'tmdb_on_the_air'
   | 'tmdb_trending_tv'
   | 'tmdb_us_tv'
   | 'tmdb_jpkr_tv'
@@ -1315,6 +1358,7 @@ export interface DiscoverMediaItem {
   kind: 'tv' | 'movie'
   tmdb_id?: number
   douban_id?: string
+  imdb_id?: string
   title: string
   original_title?: string
   year?: number
@@ -1374,6 +1418,7 @@ export interface DiscoverMediaDetail {
   kind: 'tv' | 'movie'
   tmdb_id?: number
   douban_id?: string
+  imdb_id?: string
   douban_url?: string
   douban_rating?: number
   title: string

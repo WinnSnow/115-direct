@@ -18,6 +18,7 @@ import {
   Magnet,
   Play,
   RefreshCw,
+  Search,
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
@@ -125,6 +126,19 @@ const pendingReviews = computed(() => reviews.value.filter(r => r.status === 'pe
 const attentionTotal = computed(() => waitingJobs.value.length + pendingReviews.value.length + failedExecutions.value.length)
 
 const isOfflineInput = computed(() => /(?:^|\s)(magnet:\?|ed2k:\/\/)/i.test(quickForm.url.trim()))
+const isShareInput = computed(() => {
+  const raw = quickForm.url.trim()
+  if (!raw || isOfflineInput.value) return false
+  if (/https?:\/\/[^\s]*(?:douban\.com\/(?:(?:movie|tv)\/)?subject\/|imdb\.com\/title\/)/i.test(raw)) {
+    return false
+  }
+  return /(?:115\.com|115cdn\.com|anxia\.com)\/s\/|^115:\/\/|^https?:\/\//i.test(raw)
+})
+const spotlightMode = computed<'offline' | 'share' | 'search'>(() => {
+  if (isOfflineInput.value) return 'offline'
+  if (isShareInput.value) return 'share'
+  return 'search'
+})
 
 const inCooldown = computed(() => Boolean(rateLimit.value?.in_cooldown))
 const cooldownHint = computed(() => {
@@ -389,7 +403,12 @@ function handleVisibilityChange() {
 async function submitQuickInput() {
   const raw = quickForm.url.trim()
   if (!raw) {
-    pushToast('请输入 115 分享链接，或磁力 / ED2K 链接', 'warn')
+    navigateTo('search')
+    return
+  }
+  if (spotlightMode.value === 'search') {
+    quickForm.url = ''
+    navigateTo('search', '', { q: raw })
     return
   }
   submitting.value = true
@@ -639,23 +658,24 @@ onBeforeUnmount(() => {
         </div>
 
         <form class="spotlight-form" @submit.prevent="submitQuickInput">
-          <div class="spotlight-bar" :class="{ offline: isOfflineInput }">
-            <span class="spotlight-mode" :class="{ offline: isOfflineInput }">
-              <Magnet v-if="isOfflineInput" :size="14" />
-              <Link2 v-else :size="14" />
-              <span>{{ isOfflineInput ? '115 离线' : '分享转存' }}</span>
+          <div class="spotlight-bar" :class="{ offline: spotlightMode === 'offline' }">
+            <span class="spotlight-mode" :class="{ offline: spotlightMode === 'offline' }">
+              <Magnet v-if="spotlightMode === 'offline'" :size="14" />
+              <Link2 v-else-if="spotlightMode === 'share'" :size="14" />
+              <Search v-else :size="14" />
+              <span>{{ spotlightMode === 'offline' ? '115 离线' : spotlightMode === 'share' ? '分享转存' : '搜片找源' }}</span>
             </span>
 
             <input
               v-model="quickForm.url"
               type="text"
               class="spotlight-input"
-              placeholder="粘贴 115 分享链接，或磁力（magnet:）/ ED2K 链接，一键入库…"
-              :disabled="!canWrite || submitting"
+              placeholder="输入片名/剧名聚合找源（如：怒火救援），或粘贴 115 分享 / 磁力链接一键入库…"
+              :disabled="(spotlightMode !== 'search' && !canWrite) || submitting"
             />
 
             <input
-              v-if="!isOfflineInput"
+              v-if="spotlightMode === 'share'"
               v-model="quickForm.code"
               type="text"
               class="spotlight-code"
@@ -665,7 +685,7 @@ onBeforeUnmount(() => {
             />
 
             <button
-              v-if="!isOfflineInput"
+              v-if="spotlightMode === 'share'"
               type="button"
               class="spotlight-opt-btn"
               :class="{ active: quickForm.showAdvanced }"
@@ -675,14 +695,19 @@ onBeforeUnmount(() => {
               TMDB
             </button>
 
-            <button type="submit" class="btn btn-primary spotlight-submit" :disabled="!canWrite || submitting">
+            <button
+              type="submit"
+              class="btn btn-primary spotlight-submit"
+              :disabled="(spotlightMode !== 'search' && !canWrite) || submitting"
+            >
               <LoaderCircle v-if="submitting" :size="14" class="spin" />
+              <Search v-else-if="spotlightMode === 'search'" :size="14" />
               <ArrowDownToLine v-else :size="14" />
-              {{ isOfflineInput ? '提交离线' : '转存入库' }}
+              {{ spotlightMode === 'offline' ? '提交离线' : spotlightMode === 'share' ? '转存入库' : '搜片找源' }}
             </button>
           </div>
 
-          <div v-if="quickForm.showAdvanced && !isOfflineInput" class="spotlight-advanced">
+          <div v-if="quickForm.showAdvanced && spotlightMode === 'share'" class="spotlight-advanced">
             <select v-model="quickForm.tmdbKind" class="select adv-select">
               <option value="">自动识别类型</option>
               <option value="movie">电影 (Movie)</option>

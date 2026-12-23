@@ -89,7 +89,7 @@ try {
     await page.reload()
     await card.getByText('详情', { exact: true }).click()
     const drawer = page.locator('.sub-detail-drawer')
-    await drawer.getByText(/Jackett 全站搜索/).waitFor()
+    await drawer.locator('.sd-source-text').filter({ hasText: 'Jackett 全站搜索' }).waitFor()
     await drawer.getByText('编辑检索源').click()
     assert.ok(await jackett.isChecked())
     await page.keyboard.press('Escape')

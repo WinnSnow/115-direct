@@ -49,10 +49,6 @@ type shareCheckCache struct {
 	items map[string]ShareCheckStatus
 }
 
-func newShareCheckCache() *shareCheckCache {
-	return &shareCheckCache{items: map[string]ShareCheckStatus{}}
-}
-
 func (c *shareCheckCache) get(hash string) (ShareCheckStatus, bool) {
 	if c == nil {
 		return ShareCheckStatus{}, false
@@ -85,7 +81,7 @@ func (c *shareCheckCache) put(st ShareCheckStatus) {
 		st.CheckedAt = time.Now()
 	}
 	c.mu.Lock()
-	if len(c.items) > 1000 {
+	if c.items == nil || len(c.items) > 1000 {
 		c.items = map[string]ShareCheckStatus{}
 	}
 	c.items[key] = st
@@ -208,7 +204,7 @@ func formatProbedEpisodesSummary(eps []ProbedEpisode) string {
 	for _, s := range seasons {
 		rng := formatEpisodeRanges(bySeason[s])
 		if rng != "" {
-			parts = append(parts, fmt.Sprintf("S%02d %s", s, rng))
+			parts = append(parts, fmt.Sprintf("S%02d%s", s, rng))
 		}
 	}
 	return strings.Join(parts, " · ")
@@ -272,8 +268,9 @@ func CheckPublic115Share(ctx context.Context, client *http.Client, rawURL, fallb
 		return ShareCheckStatus{InfoHash: key, Alive: true, CheckedAt: time.Now()}, true
 	}
 	now := time.Now()
+	doc.Data.ShareInfo.Title = publicRSSText(doc.Data.ShareInfo.Title)
 	if !doc.State {
-		reason := strings.TrimSpace(doc.Error)
+		reason := publicRSSText(doc.Error)
 		if reason == "" {
 			reason = fmt.Sprintf("分享已失效 (errno=%d)", doc.Errno)
 		}
@@ -306,7 +303,7 @@ func CheckPublic115Share(ctx context.Context, client *http.Client, rawURL, fallb
 			FID  flexString `json:"fid"`
 		}
 		if json.Unmarshal(rawItem, &entry) == nil {
-			if name := strings.TrimSpace(entry.Name); name != "" {
+			if name := publicRSSText(entry.Name); name != "" {
 				topNames = append(topNames, name)
 			}
 			// In 115 /share/snap responses, directories carry non-empty "cid" and null/empty "fid",
@@ -394,7 +391,7 @@ func fetch115ShareDirEntries(ctx context.Context, client *http.Client, shareCode
 			FID  flexString `json:"fid"`
 		}
 		if json.Unmarshal(rawItem, &entry) == nil {
-			if name := strings.TrimSpace(entry.Name); name != "" {
+			if name := publicRSSText(entry.Name); name != "" {
 				names = append(names, name)
 			}
 			cid := strings.TrimSpace(string(entry.CID))
@@ -502,9 +499,6 @@ type ShareCheckInput struct {
 // CheckSharesBatch validates a batch of 115 share links concurrently (3 workers, cached)
 // for instant UI dead-link filtering.
 func (s *Service) CheckSharesBatch(ctx context.Context, items []ShareCheckInput) map[string]ShareCheckStatus {
-	if s.shareCache == nil {
-		s.shareCache = newShareCheckCache()
-	}
 	out := make(map[string]ShareCheckStatus, len(items))
 	var mu sync.Mutex
 	toCheck := make([]ShareCheckInput, 0, len(items))
@@ -695,9 +689,6 @@ func (s *Service) probe115ShareBeforeSubmit(ctx context.Context, item SearchItem
 	if item.Kind != "share115" || strings.TrimSpace(item.ShareURL) == "" {
 		return ShareCheckStatus{Alive: true}, nil
 	}
-	if s.shareCache == nil {
-		s.shareCache = newShareCheckCache()
-	}
 	if cached, ok := s.shareCache.get(item.InfoHash); ok {
 		if !cached.Alive {
 			return cached, fmt.Errorf("115 链接已失效：%s", nonEmpty(cached.Reason, "链接已过期"))
@@ -719,7 +710,7 @@ func (s *Service) probe115ShareResolution(ctx context.Context, item SearchItem, 
 		return st
 	}
 	updated := Probe115ShareChildren(ctx, s.HTTP, item.ShareURL, item.ShareCode, st)
-	if updated.ChildrenProbed && s.shareCache != nil {
+	if updated.ChildrenProbed {
 		s.shareCache.put(updated)
 	}
 	return updated

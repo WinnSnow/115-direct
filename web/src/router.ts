@@ -1,6 +1,6 @@
 import { reactive } from 'vue'
 
-export type RouteSection = 'dashboard' | 'ingest' | 'library' | 'policies' | 'observability' | 'settings' | 'demo'
+export type RouteSection = 'dashboard' | 'discover' | 'search' | 'ingest' | 'library' | 'policies' | 'observability' | 'settings' | 'demo'
 export type IngestTab = 'transfers' | 'subscriptions' | 'offline' | 'qbit' | 'uploads' | 'sync'
 export type LibraryTab = 'records' | 'files' | 'attention'
 export type PoliciesTab = 'version' | 'templates' | 'classification' | 'subtitles' | 'scheduler'
@@ -15,6 +15,8 @@ export interface RouteState {
 
 const VALID_TABS: Record<RouteSection, string[]> = {
   dashboard: [''],
+  discover: [''],
+  search: [''],
   ingest: ['transfers', 'subscriptions', 'offline', 'qbit', 'uploads', 'sync'],
   library: ['records', 'files', 'attention'],
   policies: ['version', 'templates', 'classification', 'subtitles', 'scheduler'],
@@ -23,9 +25,15 @@ const VALID_TABS: Record<RouteSection, string[]> = {
   demo: ['subscriptions', 'transfers', 'frost', 'obsidian', 'linear'],
 }
 
-// Map legacy URLs seamlessly onto the consolidated 6-menu IA so bookmarks never 404.
+// Keep bookmarks working when a panel moves to a different section.
 function resolveAlias(rawSection: string, rawSub: string, query: Record<string, string>): RouteState {
   const q = { ...query }
+  const oldDiscovery = rawSection === 'ingest' && (rawSub === 'discover' || (rawSub === 'subscriptions' && q.mode === 'discover'))
+  if (rawSection === 'discover' || oldDiscovery) {
+    delete q.mode
+    // Resolve old keyword bookmarks before mounting the chart view.
+    return { section: q.q?.trim() ? 'search' : 'discover', sub: '', query: q }
+  }
   if (rawSection === 'organize') {
     if (rawSub === 'reviews' || rawSub === 'executions') {
       return { section: 'library', sub: 'attention', query: q }
@@ -78,7 +86,11 @@ function parseLocation(): RouteState {
   if (parts.length === 0 || parts[0] === 'prototype-b' || parts[0] === 'dashboard') {
     return { section: 'dashboard', sub: '', query }
   }
-  return resolveAlias(parts[0], parts[1] || '', query)
+  const resolved = resolveAlias(parts[0], parts[1] || '', query)
+  if (resolved.section === 'search' && parts[0] !== 'search') {
+    window.history.replaceState(window.history.state, '', buildPath('search', '', resolved.query))
+  }
+  return resolved
 }
 
 export const route = reactive<RouteState>(parseLocation())
@@ -114,6 +126,12 @@ export function navigateTo(section: RouteSection | string, sub = '', query?: Rec
     window.history.pushState({ section: resolved.section, sub: resolved.sub }, '', url)
   }
   window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+// Discard a one-shot navigation intent without adding a second history entry.
+export function clearRouteQuery() {
+  route.query = {}
+  window.history.replaceState(window.history.state, '', buildPath(route.section, route.sub))
 }
 
 window.addEventListener('popstate', () => {
