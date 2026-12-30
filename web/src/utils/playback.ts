@@ -46,6 +46,8 @@ export function playbackEventMeta(ev: PlaybackEvent): { label: string; status: s
       return { label: '鉴权失败', status: 'failed' }
     case 'media_not_found':
       return { label: '媒体不存在', status: 'failed' }
+    case 'link_backoff':
+      return { label: '直链暂缓重试', status: 'warn' }
     case 'link_failed':
       return { label: '直链签发失败', status: 'failed' }
     case 'segmented_playback_blocked':
@@ -60,6 +62,8 @@ export function playbackEventMeta(ev: PlaybackEvent): { label: string; status: s
 export function formatPlaybackDetail(ev: PlaybackEvent): string {
   if (ev.error) return ev.error
   const parts: string[] = []
+  if (ev.reason) parts.push(ev.reason)
+  if (ev.retry_after) parts.push(`${ev.retry_after} 秒后重试`)
   if (ev.cdn_host) {
     parts.push(ev.cdn_host)
     if (ev.status) parts.push(`HTTP ${ev.status}`)

@@ -274,7 +274,17 @@ watch(
   },
 )
 
-const transferJobs = computed(() => jobs.value.filter(j => !['local', 'scrape'].includes(j.source)))
+const transferJobs = computed(() => jobs.value.filter(j => !['local', 'scrape', 'rescrape'].includes(j.source)))
+
+const collectionTitles = computed(() => new Map(
+  transferJobs.value.filter(j => j.status === 'split').map(j => [j.id, j.title || j.id]),
+))
+
+function showCollection(id: string) {
+  statusFilter.value = 'all'
+  search.value = id
+  drawerOpen.value = false
+}
 
 const counts = computed(() => {
   const list = transferJobs.value
@@ -309,7 +319,8 @@ const filteredJobs = computed(() => {
     if (statusFilter.value === 'completed' && !isCompletedJobStatus(job.status)) return false
     if (statusFilter.value === 'failed' && job.status !== 'failed') return false
     if (!q) return true
-    return `${job.title || ''} ${job.id} ${job.source} ${job.share_url || ''} ${job.error || ''}`
+    const collection = job.collection_id ? collectionTitles.value.get(job.collection_id) : ''
+    return `${job.title || ''} ${job.id} ${job.collection_id || ''} ${collection || ''} ${job.source} ${job.share_url || ''} ${job.error || ''}`
       .toLowerCase()
       .includes(q)
   })
@@ -976,8 +987,9 @@ function openConfirmOrCorrect(job: TransferJob, correction: boolean) {
     mode: correction ? 'correction' : 'confirm-job',
     title: job.title || job.id,
     jobId: job.id,
-    initialKind: job.tmdb_kind === 'tv' ? 'tv' : 'movie',
+    initialKind: job.tmdb_kind === 'tv' || job.tmdb_kind === 'movie' ? job.tmdb_kind : undefined,
     initialTmdbId: job.tmdb_id || 0,
+    initialCandidates: job.candidates,
   }
 }
 
@@ -1539,11 +1551,13 @@ onBeforeUnmount(() => window.clearInterval(timer))
 
                 <div class="tw-job-sub">
                   <span class="mono">{{ grp.lead.id }}</span>
+                  <span v-if="grp.lead.collection_id">· {{ collectionTitles.get(grp.lead.collection_id) || grp.lead.collection_id }}</span>
                   <span class="num">· {{ formatDateTime(grp.lead.created_at) }}</span>
                 </div>
 
                 <!-- 4-Step Micro Pipeline Track -->
-                <div class="tw-pipeline">
+                <div v-if="grp.lead.status === 'split'" class="tw-job-sub">已按电影拆分，请逐部查看识别和归档结果。</div>
+                <div v-else class="tw-pipeline">
                   <template v-for="(label, idx) in pipelineSteps" :key="label">
                     <span class="tw-step" :class="'st-' + stepStatus(grp.lead, idx)">
                       <Check v-if="stepStatus(grp.lead, idx) === 'done'" :size="10" />
@@ -1756,7 +1770,11 @@ onBeforeUnmount(() => window.clearInterval(timer))
           <button type="button" class="btn btn-sm" @click="loadCloudProjection(selectedJob, true); loadJobLogs(selectedJob, true)">
             <RefreshCw :size="12" :class="{ spin: cloudCache[selectedJob.id]?.loading || jobLogsCache[selectedJob.id]?.loading }" /> 刷新
           </button>
+          <button v-if="selectedJob.status === 'split'" type="button" class="btn btn-sm" @click="showCollection(selectedJob.id)">
+            <Layers :size="12" /> 查看合集影片
+          </button>
           <button
+            v-else
             type="button"
             class="btn btn-sm"
             :disabled="!canWrite"
@@ -1764,7 +1782,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
           >
             <Search :size="12" /> {{ isCompletedJobStatus(selectedJob.status) ? '纠错匹配' : '人工选 TMDB' }}
           </button>
-          <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="retryJob(selectedJob)">
+          <button v-if="selectedJob.status !== 'split'" type="button" class="btn btn-sm" :disabled="!canWrite" @click="retryJob(selectedJob)">
             <RefreshCw :size="12" /> 重新整理
           </button>
           <button
@@ -1907,7 +1925,11 @@ onBeforeUnmount(() => window.clearInterval(timer))
           <button type="button" class="btn btn-sm" @click="loadCloudProjection(selectedJob, true)">
             <RefreshCw :size="12" :class="{ spin: cloudCache[selectedJob.id]?.loading }" /> 刷新路径
           </button>
+          <button v-if="selectedJob.status === 'split'" type="button" class="btn btn-sm" @click="showCollection(selectedJob.id)">
+            <Layers :size="12" /> 查看合集影片
+          </button>
           <button
+            v-else
             type="button"
             class="btn btn-sm"
             :disabled="!canWrite"
@@ -1915,7 +1937,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
           >
             <Search :size="12" /> {{ isCompletedJobStatus(selectedJob.status) ? '纠错匹配' : '人工选 TMDB' }}
           </button>
-          <button type="button" class="btn btn-sm btn-primary" :disabled="!canWrite" @click="retryJob(selectedJob)">
+          <button v-if="selectedJob.status !== 'split'" type="button" class="btn btn-sm btn-primary" :disabled="!canWrite" @click="retryJob(selectedJob)">
             <RefreshCw :size="12" /> 重新整理
           </button>
           <button

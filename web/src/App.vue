@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Cloud, LoaderCircle } from 'lucide-vue-next'
-import { onBeforeUnmount, onMounted } from 'vue'
+import { defineAsyncComponent, onBeforeUnmount, onMounted } from 'vue'
 import AppShell from './components/AppShell.vue'
 import ChangePasswordModal from './components/ChangePasswordModal.vue'
 import CommandPaletteModal from './components/CommandPaletteModal.vue'
@@ -20,6 +20,7 @@ import PoliciesView from './views/PoliciesView.vue'
 import SearchView from './views/SearchView.vue'
 import SettingsView from './views/SettingsView.vue'
 
+const SourcesView = defineAsyncComponent(() => import('./views/SourcesView.vue'))
 let pollTimer = 0
 
 onMounted(() => {
@@ -55,6 +56,7 @@ onBeforeUnmount(() => {
     <SearchView v-else-if="route.section === 'search'" />
     <IngestView v-else-if="route.section === 'ingest'" />
     <LibraryView v-else-if="route.section === 'library'" />
+    <SourcesView v-else-if="route.section === 'sources'" />
     <PoliciesView v-else-if="route.section === 'policies'" />
     <ObservabilityView v-else-if="route.section === 'observability'" />
     <SettingsView v-else-if="route.section === 'settings'" />

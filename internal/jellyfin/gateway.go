@@ -54,7 +54,8 @@ type Gateway struct {
 	lastProbeAt      time.Time
 	probeTraces      []probeTrace
 	nextProbeTrace   int
-	linkFailStreak   int
+	linkBackoffs     map[string]linkBackoff
+	linkIncidents    map[string]linkIncident
 	OnAlert          func(ctx context.Context, category, dedupKey, title, body string)
 	CMS              *CMSBridge
 	CMSLoader        func(context.Context) *CMSBridge
@@ -347,8 +348,7 @@ func (g *Gateway) redirectMedia(w http.ResponseWriter, r *http.Request, id strin
 		timing.link = result
 	}
 	if err != nil {
-		g.recordDelivery(r, id, "link_failed", http.StatusBadGateway, result, probe)
-		http.Error(w, "cannot create direct link", http.StatusBadGateway)
+		g.linkFailure(w, r, id, result, probe)
 		return
 	}
 	location := result.URL

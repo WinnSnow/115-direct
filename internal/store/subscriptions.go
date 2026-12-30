@@ -107,12 +107,10 @@ func (s *Store) ListWaitingMatchJobs(ctx context.Context, sender string, limit i
 		err  error
 	)
 	if sender != "" {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, source, sender, share_url, share_code, status, stage_cid,
-			tmdb_kind, tmdb_id, title, expected, actual, candidates, error, cleanup_at, created_at, updated_at
+		rows, err = s.db.QueryContext(ctx, `SELECT `+jobColumns+`
 			FROM transfer_jobs WHERE status='waiting_match' AND (sender=? OR sender='') ORDER BY CASE WHEN sender=? THEN 0 ELSE 1 END, updated_at DESC LIMIT ?`, sender, sender, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, source, sender, share_url, share_code, status, stage_cid,
-			tmdb_kind, tmdb_id, title, expected, actual, candidates, error, cleanup_at, created_at, updated_at
+		rows, err = s.db.QueryContext(ctx, `SELECT `+jobColumns+`
 			FROM transfer_jobs WHERE status='waiting_match' ORDER BY updated_at DESC LIMIT ?`, limit)
 	}
 	if err != nil {

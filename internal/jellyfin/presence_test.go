@@ -24,6 +24,7 @@ func TestPresenceByTMDBAndCounts(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"Items": []map[string]any{
 					{"ProviderIds": map[string]string{"Tmdb": "1001"}},
+					{"ProviderIds": map[string]string{"Tmdb": "9999"}, "LocationType": "Virtual"},
 				},
 			})
 		case r.URL.Path == "/Users/u1/Items" && r.URL.Query().Get("IncludeItemTypes") == "Series":
@@ -37,6 +38,8 @@ func TestPresenceByTMDBAndCounts(t *testing.T) {
 				"Items": []map[string]any{
 					{"ParentIndexNumber": 1, "IndexNumber": 1},
 					{"ParentIndexNumber": 1, "IndexNumber": 5, "IndexNumberEnd": 7},
+					{"ParentIndexNumber": 1, "IndexNumber": 8, "IsVirtualItem": true},
+					{"ParentIndexNumber": 2, "IndexNumber": 1, "LocationType": "Virtual"},
 				},
 			})
 		default:
@@ -92,5 +95,26 @@ func TestPresenceByTMDBAndCounts(t *testing.T) {
 	fb := fbClient.PresenceByTMDB(ctx, "movie", 42)
 	if !fb.Reachable || !fb.HasMovie {
 		t.Fatalf("expected fallback movie 42 present, got %+v", fb)
+	}
+}
+
+func TestPresenceByTMDBRejectsPartialOrInvalidLibrary(t *testing.T) {
+	for _, body := range []string{`{"message":"Login required"}`, `{"Items":null}`, `{"Items":[],"TotalRecordCount":7}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/Users" {
+				w.Write([]byte("[]"))
+				return
+			}
+			w.Write([]byte(body))
+		}))
+		client := NewClient(func(context.Context) (Config, error) {
+			return Config{URL: srv.URL, APIKey: "k"}, nil
+		})
+		for _, kind := range []string{"movie", "tv"} {
+			if got := client.PresenceByTMDB(t.Context(), kind, 42); got.Reachable || got.Error == "" {
+				t.Errorf("treated invalid %s response as proof of absence: %+v", kind, got)
+			}
+		}
+		srv.Close()
 	}
 }

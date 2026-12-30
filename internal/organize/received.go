@@ -193,12 +193,21 @@ func (s *Service) cleanupReceivedLocked(ctx context.Context) (*ReceivedCleanupRe
 		return nil, err
 	}
 	activeStages := map[string]bool{}
+	collections := map[string][]store.TransferJob{}
+	collectionStages := map[string]bool{}
 	allJobStages := map[string]bool{}
 	for _, job := range jobs {
 		if job.StageCID == "" {
 			continue
 		}
 		allJobStages[job.StageCID] = true
+		if job.CollectionID != "" {
+			collections[job.CollectionID] = append(collections[job.CollectionID], job)
+		}
+		if job.Status == "split" {
+			collectionStages[job.StageCID] = true
+			continue
+		}
 		if job.Status != "completed" && job.Status != "cleaned" && job.Status != "failed" && job.Status != "dismissed" {
 			activeStages[job.StageCID] = true
 		}
@@ -220,7 +229,10 @@ func (s *Service) cleanupReceivedLocked(ctx context.Context) (*ReceivedCleanupRe
 	}
 	failedNonEmptyCutoff := now.Add(-24 * time.Hour)
 	for _, job := range jobs {
-		if job.StageCID == "" || deletedIDs[job.StageCID] || job.Source == "local" || job.Source == "scrape" {
+		if job.StageCID == "" || job.Source == "collection" || deletedIDs[job.StageCID] || job.Source == "local" || job.Source == "scrape" {
+			continue
+		}
+		if collectionStages[job.StageCID] && job.Status != "split" {
 			continue
 		}
 		switch job.Status {
@@ -272,7 +284,7 @@ func (s *Service) cleanupReceivedLocked(ctx context.Context) (*ReceivedCleanupRe
 			}
 			continue
 
-		case "completed":
+		case "completed", "split":
 			if !immediate && job.CreatedAt.After(cutoff) {
 				continue
 			}
@@ -289,17 +301,9 @@ func (s *Service) cleanupReceivedLocked(ctx context.Context) (*ReceivedCleanupRe
 			result.Skipped++
 			continue
 		}
-		var saved placement
-		if err := s.Store.GetSetting(ctx, "placement:"+job.ID, &saved); err != nil || (saved.CID == "" && !saved.AlreadyInLibrary) {
+		if !s.receivedCopiesReady(ctx, job, collections[job.ID]) {
 			result.Skipped++
 			continue
-		}
-		if saved.CID != "" {
-			copied, err := s.walk(ctx, saved.CID, "")
-			if err != nil || len(placementInventory(copied)) == 0 {
-				result.Skipped++
-				continue
-			}
 		}
 		if err := s.Pan.Delete(ctx, entry.ID); err != nil {
 			return nil, err
@@ -373,6 +377,43 @@ func (s *Service) cleanupReceivedLocked(ctx context.Context) (*ReceivedCleanupRe
 		}
 	}
 	return result, nil
+}
+
+// A collection has no placement of its own. Never remove its shared
+// staging tree while any movie is pending or an original has changed.
+func (s *Service) receivedCopiesReady(ctx context.Context, job store.TransferJob, children []store.TransferJob) bool {
+	if job.Status == "split" {
+		if len(children) == 0 {
+			return false
+		}
+		var originals []pan115.Entry
+		for _, child := range children {
+			var files []pan115.Entry
+			if child.Status != "completed" || json.Unmarshal(child.Actual, &files) != nil || len(files) == 0 {
+				return false
+			}
+			originals = append(originals, files...)
+		}
+		files, err := s.walk(ctx, job.StageCID, "")
+		if err != nil || verifyMovieFiles(originals, files) != nil {
+			return false
+		}
+	} else {
+		children = []store.TransferJob{job}
+	}
+	for _, child := range children {
+		var saved placement
+		if err := s.Store.GetSetting(ctx, "placement:"+child.ID, &saved); err != nil || saved.Pending || (saved.CID == "" && !saved.AlreadyInLibrary) {
+			return false
+		}
+		if saved.CID != "" {
+			copied, err := s.walk(ctx, saved.CID, "")
+			if err != nil || len(placementInventory(copied)) == 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (s *Service) receivedCleanupLoop(ctx context.Context) {

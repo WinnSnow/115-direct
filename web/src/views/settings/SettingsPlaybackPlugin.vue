@@ -31,7 +31,7 @@ const reasons: Record<string, string> = {
   backend_origin_mismatch: '来源与 Jellyfin 地址不匹配', backend_origin_unavailable: '查询 Jellyfin 地址失败',
   playback_forbidden: '没有播放权限', login_required: '需要登录', token_rejected: '登录凭据无效',
   user_authorization_unavailable: '查询播放权限失败', service_unavailable: '网关服务暂时不可用',
-  media_lookup: '媒体台账中未找到文件', link_resolve: '获取 115 直链失败', cdn_probe: '直链检测失败',
+  media_lookup: '媒体台账中未找到文件', link_resolve: '获取 115 直链失败', link_backoff: '直链暂缓重试', cdn_probe: '直链检测失败',
   redirect_ready: '已返回直链',
 }
 function describe(code?: string, dns?: string) {

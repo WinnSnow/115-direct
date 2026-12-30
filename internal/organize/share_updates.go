@@ -188,6 +188,8 @@ func (s *Service) findShareBaseline(ctx context.Context, kind string, tmdbID int
 
 func duplicateShareMessage(j *store.TransferJob) string {
 	switch j.Status {
+	case "split":
+		return "这个分享已按电影拆分，请在转存记录中查看各部影片。"
 	case "completed", "cleaned":
 		return "已转存，无需重复发送。"
 	case "failed":
@@ -213,7 +215,7 @@ func (s *Service) SubmitShareMessage(ctx context.Context, sender, link, code, ki
 		return old, nil
 	}
 	if old != nil {
-		if !o.CheckUpdates && !o.Force || old.Status != "completed" && old.Status != "cleaned" {
+		if !o.CheckUpdates && !o.Force || old.Status != "completed" && old.Status != "cleaned" && old.Status != "split" {
 			return duplicate(duplicateShareMessage(old))
 		}
 		var check shareCheck

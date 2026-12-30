@@ -41,6 +41,10 @@ func TestSubscriptionsSchedulerAndWebhookEndpoints(t *testing.T) {
 	}
 	sched := scheduler.New(st)
 	sched.Register(scheduler.JobSpec{
+		ID: "tmdb_recent_metadata", DefaultLookbackDays: 30, DefaultInterval: 360,
+		RunWithLookback: func(context.Context, int) (string, error) { return "ok", nil },
+	})
+	sched.Register(scheduler.JobSpec{
 		ID:              "pan_health_check",
 		Name:            "115 凭证健康巡检",
 		Category:        "health",
@@ -111,6 +115,14 @@ func TestSubscriptionsSchedulerAndWebhookEndpoints(t *testing.T) {
 	}
 
 	// 2. Scheduler list, configure, trigger.
+	w = doReq(http.MethodPut, "/api/v1/scheduler/jobs/tmdb_recent_metadata", `{"lookback_days":0}`)
+	if w.Code != 400 {
+		t.Fatalf("invalid window: %d", w.Code)
+	}
+	w = doReq(http.MethodPut, "/api/v1/scheduler/jobs/tmdb_recent_metadata", `{"lookback_days":7,"interval_minutes":120}`)
+	if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte(`"lookback_days":7`)) {
+		t.Fatalf("configure metadata job: %d %s", w.Code, w.Body.String())
+	}
 	w = doReq(http.MethodGet, "/api/v1/scheduler/jobs", "")
 	if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte("pan_health_check")) {
 		t.Fatalf("list scheduler jobs failed: %d %s", w.Code, w.Body.String())

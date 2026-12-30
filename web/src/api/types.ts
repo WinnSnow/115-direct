@@ -91,6 +91,7 @@ export interface OpenDeviceCodeResponse {
 
 export interface TransferJob {
   id: string
+  collection_id?: string
   source: string
   sender?: string
   share_url?: string
@@ -102,7 +103,7 @@ export interface TransferJob {
   title?: string
   expected?: unknown
   actual?: unknown
-  candidates?: unknown
+  candidates?: TMDBCandidate[]
   error?: string
   cleanup_at?: string
   created_at: string
@@ -139,10 +140,49 @@ export interface OrganizationRecord {
   season?: number
   episode?: number
   episode_end?: number
+  match_hint?: { title: string; kind?: 'movie' | 'tv'; season?: number; year?: number }
+  candidates?: TMDBCandidate[]
   quality?: MediaQuality
   status?: string
   error?: string
   updated_at?: string
+}
+
+export type RescrapeSelection = { paths: string[] } | { remote_ids: string[] }
+export type RescrapeScope = 'selection' | 'season' | 'title'
+export type RescrapeMode = 'refresh' | 'missing_images'
+
+export interface RescrapePreview {
+  digest: string
+  titles: number
+  seasons: number
+  files: number
+  names: string[]
+  can_expand: boolean
+  title_files: boolean
+  season_files: boolean
+}
+
+export interface RescrapeJob {
+  id: string
+  status: string
+  source?: 'scrape' | 'rescrape' | 'auto'
+  updated_at?: string
+  title?: string
+  error?: string
+  result?: {
+    total?: number
+    current?: string
+    stage?: string
+    jellyfin?: string
+    files: number
+    nfos: number
+    images: number
+    unchanged: number
+    protected: number
+    missing_images: number
+    failed_images: number
+  }
 }
 
 export interface CloudProjection {
@@ -239,12 +279,14 @@ export interface TMDBCandidate {
   overview?: string
   poster_path?: string
   score?: number
+  reasons?: string[]
 }
 
 export interface TMDBSeasonSummary {
   id?: number
   season_number: number
   name?: string
+  air_date?: string
   episode_count?: number
   poster_path?: string
 }
@@ -314,7 +356,9 @@ export interface CorrectionPreviewResponse {
     name: string
     season: number
     episode: number
+    episode_end?: number
     output: string
+    archive?: string
     skip?: string
   }>
 }
@@ -435,6 +479,8 @@ export interface PlaybackEvent {
   cdn_host?: string
   cache?: string
   attempts?: number
+  reason?: string
+  retry_after?: number
   status?: number
   probe_status?: number
   position_ticks?: number
@@ -604,6 +650,7 @@ export interface ShareSubscription {
 }
 
 export interface ScheduledJob {
+  lookback_days?: number
   id: string
   name: string
   description: string
@@ -997,6 +1044,21 @@ export interface RSSExternalSourcesConfig {
   cms_jellyfin_api_key?: string
 }
 
+export type CMSSyncConfig = Required<Pick<RSSExternalSourcesConfig, Extract<keyof RSSExternalSourcesConfig, `cms_${string}`>>>
+
+export interface CMSSyncTask {
+  id: string
+  title: string
+  source: string
+  status: string
+  message: string
+  file_count: number
+  attempts: number
+  next_at?: string
+  created_at: string
+  updated_at: string
+}
+
 export interface CMSJellyfinHealth {
   ok: boolean
   url: string
@@ -1211,6 +1273,7 @@ export interface RSSSeasonProgress {
 
 export interface RSSSubscriptionProgress {
   lifecycle: 'subscribing' | 'incomplete' | 'completed'
+  catalog_pending?: boolean
   tmdb_status?: string
   tmdb_ended?: boolean
   tmdb_total_episodes?: number
@@ -1295,7 +1358,7 @@ export interface RSSItemRecord {
   episode?: number
   episode_end?: number
   quality_label?: string
-  status: 'skipped' | 'queued' | 'downloading' | 'completed' | 'organizing' | 'organized' | 'failed'
+  status: 'skipped' | 'queued' | 'downloading' | 'completed' | 'organizing' | 'organized' | 'failed' | 'qb_handed_off'
   stage_cid?: string
   job_id?: string
   error?: string

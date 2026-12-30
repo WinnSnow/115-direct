@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"path"
@@ -13,6 +14,7 @@ import (
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
+	"github.com/local/115-direct/internal/tmdb"
 )
 
 func recordFilter(r *http.Request) store.RecordFilter {
@@ -42,7 +44,25 @@ func (s *Server) organizationRecords(w http.ResponseWriter, r *http.Request) {
 		writeInternal(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": items, "total": total})
+	// Only parse the visible page. Leave the actual link identity untouched:
+	// an inferred S04 on an unrecognized upload is not a published TV match.
+	type record struct {
+		store.OrganizationRecord
+		MatchHint  tmdb.Hint        `json:"match_hint"`
+		Candidates []tmdb.Candidate `json:"candidates,omitempty"`
+	}
+	records := make([]record, 0, len(items))
+	for _, item := range items {
+		h := tmdb.ExtractHint(item.Name)
+		h.Original, h.Cleaned = "", ""
+		row := record{OrganizationRecord: item, MatchHint: h}
+		var candidates []tmdb.Candidate
+		if len(item.MatchCandidates) > 0 && json.Unmarshal(item.MatchCandidates, &candidates) == nil {
+			row.Candidates = candidates[:min(8, len(candidates))]
+		}
+		records = append(records, row)
+	}
+	writeJSON(w, 200, map[string]any{"items": records, "total": total})
 }
 
 // organizeJobPreview is read-only. It projects the durable organization

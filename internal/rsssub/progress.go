@@ -6,7 +6,6 @@ import (
 	"net/url"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/local/115-direct/internal/pan115"
@@ -28,7 +27,7 @@ type EpisodeProgressItem struct {
 
 type SeasonProgress struct {
 	Season           int                   `json:"season"`
-	TotalKnown       int                   `json:"total_known"`       // aired/known episodes to track
+	TotalKnown       int                   `json:"total_known"` // aired/known episodes to track
 	TMDBEpisodeCount int                   `json:"tmdb_episode_count,omitempty"`
 	UnairedCount     int                   `json:"unaired_count,omitempty"`
 	OrganizedCount   int                   `json:"organized_count"`
@@ -46,6 +45,7 @@ type SeasonProgress struct {
 
 type SubscriptionProgress struct {
 	Lifecycle            string           `json:"lifecycle"` // subscribing | incomplete | completed
+	CatalogPending       bool             `json:"catalog_pending,omitempty"`
 	TMDBStatus           string           `json:"tmdb_status,omitempty"`
 	TMDBEnded            bool             `json:"tmdb_ended,omitempty"`
 	TMDBTotalEpisodes    int              `json:"tmdb_total_episodes,omitempty"`
@@ -235,121 +235,148 @@ func (s *Service) ListItemsWithProgress(ctx context.Context, subID string, limit
 	return enriched, nil
 }
 
-func (s *Service) fetchTMDBDetailsMap(ctx context.Context, subs []store.RSSSubscription) map[string]*tmdb.Details {
-	out := map[string]*tmdb.Details{}
-	if s == nil || s.TMDB == nil {
-		return out
-	}
-	type reqKey struct {
-		kind string
-		id   int64
-		key  string
-	}
-	seen := map[string]bool{}
-	reqs := make([]reqKey, 0, len(subs))
-	for _, sub := range subs {
-		if sub.TMDBID <= 0 || (sub.TMDBKind != "tv" && sub.TMDBKind != "movie") {
-			continue
-		}
-		k := fmt.Sprintf("%s:%d", sub.TMDBKind, sub.TMDBID)
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		reqs = append(reqs, reqKey{kind: sub.TMDBKind, id: sub.TMDBID, key: k})
-	}
-	if len(reqs) == 0 {
-		return out
-	}
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 6)
-	for _, r := range reqs {
-		wg.Add(1)
-		go func(rk reqKey) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			tCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			defer cancel()
-			if det, err := s.tmdbDetailsFresh(tCtx, rk.kind, rk.id, tmdbScheduleCacheMaxAge); err == nil && det != nil {
-				mu.Lock()
-				out[rk.key] = det
-				mu.Unlock()
-			}
-		}(r)
-	}
-	wg.Wait()
-	return out
+// ListSubscriptionsSnapshot is the read-only first paint. The client only
+// needs a second (live) request on a cache miss, stale schedule or active job.
+func (s *Service) ListSubscriptionsSnapshot(ctx context.Context) ([]SubscriptionWithProgress, bool, error) {
+	return s.listSubscriptions(ctx, true)
 }
 
 func (s *Service) ListSubscriptionsWithProgress(ctx context.Context) ([]SubscriptionWithProgress, error) {
-	s.ReconcileOrganizingItems(ctx)
+	items, _, err := s.listSubscriptions(ctx, false)
+	return items, err
+}
+
+func (s *Service) listSubscriptions(ctx context.Context, local bool) ([]SubscriptionWithProgress, bool, error) {
+	if !local {
+		s.ReconcileOrganizingItems(ctx)
+	}
 	subs, err := s.Store.ListRSSSubscriptions(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(subs) == 0 {
-		return []SubscriptionWithProgress{}, nil
+		return []SubscriptionWithProgress{}, false, nil
 	}
-	links, _ := s.Store.ListLinks(ctx)
-	tmdbMap := s.fetchTMDBDetailsMap(ctx, subs)
 
-	subItems := make([][]store.RSSItem, len(subs))
-	anyDownloading := false
-	for i := range subs {
-		items, _ := s.Store.ListRSSItemsBySubscription(ctx, subs[i].ID, 500)
-		subItems[i] = items
-		if !anyDownloading {
-			for _, it := range items {
-				if it.Status == "queued" || it.Status == "downloading" {
-					anyDownloading = true
-					break
-				}
-			}
-		}
+	links, err := s.Store.ListRSSLinks(ctx)
+	if err != nil {
+		return nil, false, err
 	}
+	byTitle := make(map[catalogKey][]store.MediaLink)
+	for _, l := range links {
+		key := catalogKey{l.Kind, l.TMDBID}
+		byTitle[key] = append(byTitle[key], l)
+	}
+	catalogs := s.listCatalogs(ctx, subs, local)
 	var byHash, byURL map[string]pan115.OfflineTask
-	if anyDownloading {
-		byHash, byURL = s.cachedOfflineTaskIndex(ctx)
-	}
-
+	var offlineLoaded, refresh bool
 	out := make([]SubscriptionWithProgress, 0, len(subs))
-	for i := range subs {
-		sub := subs[i]
+	now := time.Now()
+	for _, sub := range subs {
+		items, err := s.Store.ListRSSItemsBySubscription(ctx, sub.ID, 500)
+		if err != nil {
+			return nil, false, err
+		}
 		liveTasks := map[string]pan115.OfflineTask{}
-		if anyDownloading {
-			for _, it := range subItems[i] {
-				if it.Status == "queued" || it.Status == "downloading" {
-					if t, ok := s.matchOfflineTask(ctx, it, byHash, byURL); ok {
-						liveTasks[it.ID] = t
+		for _, it := range items {
+			if it.Status == "organizing" {
+				refresh = true
+			}
+			if it.Status != "queued" && it.Status != "downloading" {
+				continue
+			}
+			refresh = true
+			if !offlineLoaded {
+				offlineLoaded = true
+				if local {
+					s.offlineSnapMu.RLock()
+					if time.Since(s.offlineSnapAt) < 5*time.Second {
+						byHash, byURL = s.offlineByHash, s.offlineByURL
 					}
+					s.offlineSnapMu.RUnlock()
+				} else {
+					byHash, byURL = s.cachedOfflineTaskIndex(ctx)
 				}
 			}
+			if t, ok := s.matchOfflineTask(ctx, it, byHash, byURL); ok {
+				liveTasks[it.ID] = t
+			}
 		}
+
+		key := catalogKey{sub.TMDBKind, sub.TMDBID}
+		titleLinks, meta := byTitle[key], catalogs[key]
 		var det *tmdb.Details
-		if sub.TMDBID > 0 {
-			det = tmdbMap[fmt.Sprintf("%s:%d", sub.TMDBKind, sub.TMDBID)]
+		if meta != nil {
+			det = meta.details
 		}
-		prog := buildSubscriptionProgressFull(&sub, subItems[i], links, liveTasks, det)
-		if prog != nil {
+		var prog *SubscriptionProgress
+		if sub.TMDBKind == "tv" && meta != nil && !hasRegularSeason(det, sub.Season) {
+			// No catalog yet: raw release numbers can represent an entirely
+			// different season layout. Never offer backfill on that basis.
+			prog = pendingCatalogProgress(&sub, items, titleLinks)
+		} else {
+			prog = buildSubscriptionProgressFull(&sub, items, titleLinks, liveTasks, det)
 			sub.DownloadingCount = prog.DownloadingEpisodes + prog.OrganizingEpisodes
 			sub.OrganizedCount = prog.OrganizedEpisodes
-			// Auto-archive fully completed ended shows / completed movies (unless user explicitly reopened)
-			if prog.Lifecycle == "completed" && sub.Enabled && sub.LastStatus != "completed" && sub.LastStatus != "reopened" {
+		}
+		if prog.Lifecycle == "completed" && sub.Enabled && sub.LastStatus != "completed" && sub.LastStatus != "reopened" {
+			// A stale catalog is display-only; never archive a subscription on it.
+			if sub.TMDBKind == "tv" && meta != nil && !meta.fresh {
+				prog.Lifecycle = classifyLifecycle(&sub, &SubscriptionProgress{})
+			} else if local {
+				refresh = true
+			} else {
 				sub.Enabled = false
 				sub.LastStatus = "completed"
 				sub.LastMessage = "已全部完结入库，自动归入已完成订阅"
-				_ = s.Store.ArchiveRSSSubscription(ctx, sub.ID, sub.LastMessage)
+				if err := s.Store.ArchiveRSSSubscription(ctx, sub.ID, sub.LastMessage); err != nil {
+					return nil, false, err
+				}
 			}
 		}
-		out = append(out, SubscriptionWithProgress{
-			RSSSubscription: sub,
-			Progress:        prog,
-			Schedule:        s.ScheduleFor(ctx, &sub, subItems[i], links, det, time.Now()),
-		})
+
+		schedule, pending := s.listSchedule(ctx, &sub, items, titleLinks, meta, local, now)
+		refresh = refresh || pending
+		if sub.TMDBKind == "tv" && !prog.TMDBEnded && prog.NextEpisodeText == "" && schedule.NextAirLabel != "" {
+			prog.NextEpisodeText = schedule.NextAirLabel
+			if schedule.NextAirDate != "" {
+				prog.NextEpisodeText += " · " + schedule.NextAirDate
+			}
+		}
+		out = append(out, SubscriptionWithProgress{RSSSubscription: sub, Progress: prog, Schedule: schedule})
 	}
-	return out, nil
+	return out, local && refresh, nil
+}
+
+func hasRegularSeason(det *tmdb.Details, scope int) bool {
+	if det != nil && det.Kind == "tv" {
+		for _, season := range det.Seasons {
+			if season.Number > 0 && (scope == 0 || scope == season.Number) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func pendingCatalogProgress(sub *store.RSSSubscription, items []store.RSSItem, links []store.MediaLink) *SubscriptionProgress {
+	p := &SubscriptionProgress{CatalogPending: true, PosterURL: subscriptionPoster(sub, links)}
+	for _, it := range items {
+		if it.Status == "failed" {
+			p.FailedLinkCount++
+		}
+		if sub.Season > 0 && it.Season > 0 && sub.Season != it.Season {
+			continue
+		}
+		switch it.Status {
+		case "downloading", "queued":
+			p.DownloadingEpisodes++
+		case "organizing":
+			p.OrganizingEpisodes++
+		}
+	}
+	p.Lifecycle = classifyLifecycle(sub, p)
+	return p
 }
 
 func statusRank(st string) int {
@@ -390,6 +417,21 @@ func BuildSubscriptionProgress(sub *store.RSSSubscription, items []store.RSSItem
 	return buildSubscriptionProgressFull(sub, items, links, nil, nil)
 }
 
+func subscriptionPoster(sub *store.RSSSubscription, links []store.MediaLink) string {
+	if sub.TMDBID <= 0 {
+		return ""
+	}
+	for _, l := range links {
+		if l.Deleted != "" || l.Unavailable || l.Suppressed != "" || l.Kind != sub.TMDBKind || l.TMDBID != sub.TMDBID {
+			continue
+		}
+		if path := strings.TrimSpace(l.OutputPath); path != "" {
+			return buildPosterURL(sub, path)
+		}
+	}
+	return buildPosterURL(sub, "")
+}
+
 func buildPosterURL(sub *store.RSSSubscription, sampleOutputPath string) string {
 	if sub == nil || (sub.TMDBID <= 0 && sampleOutputPath == "") {
 		return ""
@@ -426,31 +468,17 @@ func buildSubscriptionProgressFull(sub *store.RSSSubscription, items []store.RSS
 	if sub == nil {
 		return nil
 	}
-	prog := &SubscriptionProgress{}
+	prog := &SubscriptionProgress{PosterURL: subscriptionPoster(sub, links)}
 	for _, it := range items {
 		if it.Status == "failed" {
 			prog.FailedLinkCount++
 		}
 	}
 
-	var sampleOutputPath string
-	if sub.TMDBID > 0 {
-		for _, l := range links {
-			if l.Deleted != "" || l.Unavailable || l.Suppressed != "" {
-				continue
-			}
-			if l.Kind == sub.TMDBKind && l.TMDBID == sub.TMDBID && strings.TrimSpace(l.OutputPath) != "" {
-				sampleOutputPath = strings.TrimSpace(l.OutputPath)
-				break
-			}
-		}
-	}
-	prog.PosterURL = buildPosterURL(sub, sampleOutputPath)
-
 	if det != nil {
 		prog.TMDBStatus = det.Status
 		prog.TMDBEnded = isTMDBEnded(det)
-		if det.NextEpisode != nil && det.NextEpisode.Season > 0 && det.NextEpisode.Episode > 0 {
+		if det.NextEpisode != nil && det.NextEpisode.Season > 0 && det.NextEpisode.Episode > 0 && (sub.Season == 0 || sub.Season == det.NextEpisode.Season) {
 			lbl := fmt.Sprintf("S%02dE%02d", det.NextEpisode.Season, det.NextEpisode.Episode)
 			if det.NextEpisode.AirDate != "" {
 				lbl += " · " + det.NextEpisode.AirDate
@@ -509,6 +537,41 @@ func buildSubscriptionProgressFull(sub *store.RSSSubscription, items []store.RSS
 		return prog
 	}
 
+	// Only TMDB's regular seasons contribute to a bound show's progress.
+	// A release group may split a single continuous season across S02/S03.
+	// Keep such rows in history, not in the set of episodes to backfill.
+	hasCatalog := false
+	tmdbTotalBySeason := map[int]int{}
+	tmdbAiredBySeason := map[int]int{}
+	if det != nil && det.Kind == "tv" {
+		for _, sd := range det.Seasons {
+			if sd.Number <= 0 {
+				continue
+			}
+			hasCatalog = true
+			if sub.Season > 0 && sd.Number != sub.Season {
+				continue
+			}
+			tmdbTotalBySeason[sd.Number] = sd.EpisodeCount
+			if sd.EpisodeCount <= 0 {
+				continue
+			}
+			if prog.TMDBEnded {
+				tmdbAiredBySeason[sd.Number] = sd.EpisodeCount
+			} else if det.LastEpisode != nil && det.LastEpisode.Season > 0 {
+				if sd.Number < det.LastEpisode.Season {
+					tmdbAiredBySeason[sd.Number] = sd.EpisodeCount
+				} else if sd.Number == det.LastEpisode.Season && det.LastEpisode.Episode > 0 {
+					aired := det.LastEpisode.Episode
+					if aired > sd.EpisodeCount {
+						aired = sd.EpisodeCount
+					}
+					tmdbAiredBySeason[sd.Number] = aired
+				}
+			}
+		}
+	}
+
 	type epCell struct {
 		status            string
 		rank              int
@@ -530,14 +593,33 @@ func buildSubscriptionProgressFull(sub *store.RSSSubscription, items []store.RSS
 		if sub.Season > 0 && season != sub.Season {
 			return
 		}
+		norm := normalizeEpStatus(st)
+		r := statusRank(norm)
+		// An untracked hand-off is not an episode count. Its eventual library
+		// link is authoritative even when the TMDB last-air pointer lags.
+		if r == 0 {
+			return
+		}
+		if hasCatalog {
+			planned, exists := tmdbTotalBySeason[season]
+			if !exists {
+				return
+			}
+			// Failed/skipped candidates can explain a real gap, but never
+			// make a future episode (or an entire season) count as aired.
+			if r < 3 && ep > tmdbAiredBySeason[season] {
+				return
+			}
+			if planned > 0 && ep > planned+10 && norm != "organized" {
+				return
+			}
+		}
 		if ep > maxEpBySeason[season] {
 			maxEpBySeason[season] = ep
 		}
 		if bySeason[season] == nil {
 			bySeason[season] = map[int]*epCell{}
 		}
-		norm := normalizeEpStatus(st)
-		r := statusRank(norm)
 		cur := bySeason[season][ep]
 		if cur == nil || r > cur.rank {
 			c := &epCell{
@@ -610,49 +692,33 @@ func buildSubscriptionProgressFull(sub *store.RSSSubscription, items []store.RSS
 		}
 	}
 
-	// 3. TMDB per-season planned & aired episode counts (ignore Season 0 specials)
-	tmdbTotalBySeason := map[int]int{}
-	tmdbAiredBySeason := map[int]int{}
-	if det != nil && det.Kind == "tv" {
-		for _, sd := range det.Seasons {
-			if sd.Number <= 0 || sd.EpisodeCount <= 0 {
-				continue
-			}
-			if sub.Season > 0 && sd.Number != sub.Season {
-				continue
-			}
-			tmdbTotalBySeason[sd.Number] = sd.EpisodeCount
-			if prog.TMDBEnded {
-				tmdbAiredBySeason[sd.Number] = sd.EpisodeCount
-			} else if det.LastEpisode != nil && det.LastEpisode.Season > 0 {
-				if sd.Number < det.LastEpisode.Season {
-					tmdbAiredBySeason[sd.Number] = sd.EpisodeCount
-				} else if sd.Number == det.LastEpisode.Season && det.LastEpisode.Episode > 0 {
-					aired := det.LastEpisode.Episode
-					if aired > sd.EpisodeCount {
-						aired = sd.EpisodeCount
-					}
-					tmdbAiredBySeason[sd.Number] = aired
-				}
-			}
+	if det != nil && det.NextEpisode != nil {
+		next := det.NextEpisode
+		if cell := bySeason[next.Season][next.Episode]; cell != nil && cell.rank >= 3 {
+			prog.NextEpisodeText = ""
 		}
+	}
+	if hasCatalog {
 		// Ensure seasons tracked by TMDB are visible even before any episode is grabbed
 		for sNum, airedCnt := range tmdbAiredBySeason {
 			if airedCnt > maxEpBySeason[sNum] {
 				maxEpBySeason[sNum] = airedCnt
 			}
 		}
-		if len(maxEpBySeason) == 0 {
-			for sNum := range tmdbTotalBySeason {
-				if _, ok := maxEpBySeason[sNum]; !ok {
-					maxEpBySeason[sNum] = 0
-				}
+		// Entirely upcoming seasons affect the plan, not the latest aired
+		// label or the number of episodes missing today.
+		for sNum := range tmdbTotalBySeason {
+			if _, ok := maxEpBySeason[sNum]; !ok {
+				maxEpBySeason[sNum] = 0
 			}
 		}
 	}
 
 	if len(maxEpBySeason) == 0 {
 		for _, it := range items {
+			if it.Season > 0 && (hasCatalog || (sub.Season > 0 && it.Season != sub.Season)) {
+				continue
+			}
 			switch normalizeEpStatus(it.Status) {
 			case "organized":
 				prog.OrganizedEpisodes++
@@ -681,24 +747,11 @@ func buildSubscriptionProgressFull(sub *store.RSSSubscription, items []store.RSS
 	var pctSum float64
 	var pctCount int
 	var speedSum float64
+	var missingSeason, missingEpisode int
 
 	for _, s := range seasons {
 		airedMax := maxEpBySeason[s]
 		tmdbPlanned := tmdbTotalBySeason[s]
-		// Prevent a single misaligned RSS item (e.g. S01E163) from inflating airedMax
-		// and fabricating dozens of phantom missing episodes when TMDB knows the season bound.
-		if airedCap := max(tmdbPlanned, tmdbAiredBySeason[s]); airedCap > 0 && airedMax > airedCap+10 {
-			hasOrganizedAbove := false
-			for epNum, cell := range bySeason[s] {
-				if epNum > airedCap+10 && cell != nil && cell.status == "organized" {
-					hasOrganizedAbove = true
-					break
-				}
-			}
-			if !hasOrganizedAbove {
-				airedMax = airedCap
-			}
-		}
 		if tmdbPlanned < airedMax {
 			tmdbPlanned = airedMax
 		}
@@ -713,7 +766,7 @@ func buildSubscriptionProgressFull(sub *store.RSSSubscription, items []store.RSS
 			TMDBEpisodeCount: tmdbPlanned,
 			UnairedCount:     unaired,
 		}
-		if s > maxSeasonOverall || (s == maxSeasonOverall && airedMax > maxEpOverall) {
+		if airedMax > 0 && (s > maxSeasonOverall || (s == maxSeasonOverall && airedMax > maxEpOverall)) {
 			maxSeasonOverall, maxEpOverall = s, airedMax
 		}
 		orgList := []int{}
@@ -801,6 +854,9 @@ func buildSubscriptionProgressFull(sub *store.RSSSubscription, items []store.RSS
 			}
 		}
 
+		if len(missList) == 1 {
+			missingSeason, missingEpisode = s, missList[0]
+		}
 		sp.OrganizedRanges = formatEpisodeRanges(orgList)
 		sp.ActiveRanges = formatEpisodeRanges(activeList)
 		sp.MissingRanges = formatEpisodeRanges(missList)
@@ -823,7 +879,7 @@ func buildSubscriptionProgressFull(sub *store.RSSSubscription, items []store.RSS
 		prog.Seasons = append(prog.Seasons, sp)
 	}
 
-	if prog.TMDBTotalEpisodes == 0 && det != nil && det.EpisodeCount > 0 {
+	if sub.Season == 0 && prog.TMDBTotalEpisodes == 0 && det != nil && det.EpisodeCount > 0 {
 		prog.TMDBTotalEpisodes = det.EpisodeCount
 	}
 	if pctCount > 0 {
@@ -854,10 +910,12 @@ func buildSubscriptionProgressFull(sub *store.RSSSubscription, items []store.RSS
 	prog.Lifecycle = classifyLifecycle(sub, prog)
 	// Keep actively chasing ongoing shows in "subscribing" if the only missing episode
 	// is the brand-new episode that aired within the last 48 hours.
-	if prog.Lifecycle == "incomplete" && prog.FailedEpisodes == 0 && sub.LastStatus != "error" && sub.Enabled && !prog.TMDBEnded && prog.MissingEpisodes == 1 && det != nil && det.LastEpisode != nil && det.LastEpisode.Season > 0 && det.LastEpisode.Episode > 0 {
-		if airStr := strings.TrimSpace(det.LastEpisode.AirDate); airStr != "" {
-			if airTime, pErr := time.Parse("2006-01-02", airStr); pErr == nil && time.Since(airTime) >= 0 && time.Since(airTime) <= 48*time.Hour {
-				if cell := bySeason[det.LastEpisode.Season][det.LastEpisode.Episode]; cell == nil || cell.status == "missing" {
+	if prog.Lifecycle == "incomplete" && prog.FailedEpisodes == 0 && sub.LastStatus != "error" &&
+		sub.Enabled && !prog.TMDBEnded && prog.MissingEpisodes == 1 && det != nil && det.LastEpisode != nil {
+		last := det.LastEpisode
+		if last.Season == missingSeason && last.Episode == missingEpisode {
+			if airTime, ok := parseTMDBDate(last.AirDate, time.Local); ok {
+				if age := time.Since(airTime); age >= 0 && age <= 48*time.Hour {
 					prog.Lifecycle = "subscribing"
 				}
 			}

@@ -45,10 +45,7 @@ type placementFile struct {
 	SHA1     string `json:"sha1"`
 }
 
-var (
-	seasonFolderRE  = regexp.MustCompile(`(?i)^(?:season[\s._-]*|s)(\d{1,2})$`)
-	chineseSeasonRE = regexp.MustCompile(`第\s*(\d{1,2})\s*季`)
-)
+var seasonFolderRE = regexp.MustCompile(`(?i)^(?:season[\s._-]*|s)(\d{1,2})$`)
 
 func parseSeasonFolderNumber(name string) (int, bool) {
 	trimmed := strings.TrimSpace(name)
@@ -109,25 +106,19 @@ func inferTVSeason(file sourceFile, sourceName string, epRe *regexp.Regexp, over
 			if n, ok := parseSeasonFolderNumber(parts[i]); ok && n >= 0 && n <= 99 {
 				return n
 			}
-			if m := chineseSeasonRE.FindStringSubmatch(parts[i]); len(m) == 2 {
-				if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 && n <= 99 {
-					return n
-				}
+			if n, ok := tmdb.SeasonNumber(parts[i]); ok {
+				return n
 			}
 		}
 	}
 	if n, ok := parseSeasonFolderNumber(sourceName); ok && n >= 0 && n <= 99 {
 		return n
 	}
-	if m := chineseSeasonRE.FindStringSubmatch(file.Entry.Name); len(m) == 2 {
-		if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 && n <= 99 {
-			return n
-		}
+	if n, ok := tmdb.SeasonNumber(file.Entry.Name); ok {
+		return n
 	}
-	if m := chineseSeasonRE.FindStringSubmatch(sourceName); len(m) == 2 {
-		if n, err := strconv.Atoi(m[1]); err == nil && n >= 0 && n <= 99 {
-			return n
-		}
+	if n, ok := tmdb.SeasonNumber(sourceName); ok {
+		return n
 	}
 	return 1
 }
@@ -1005,6 +996,11 @@ func (s *Service) placeReceived(ctx context.Context, cfg DirectoryConfig, job *s
 	sourceFiles, err := s.walk(ctx, source.ID, "")
 	if err != nil {
 		return nil, err
+	}
+	if job.Source == "collection" {
+		if err := verifyMovieFolder(job, sourceFiles); err != nil {
+			return nil, err
+		}
 	}
 	inventory := placementInventory(sourceFiles)
 	if len(inventory) == 0 {

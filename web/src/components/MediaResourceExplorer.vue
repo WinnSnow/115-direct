@@ -230,8 +230,9 @@ function checkYearMismatch(item: RSSSearchItem): { mismatch: boolean; detectedYe
   if (props.tmdbKind === 'movie') {
     return { mismatch: detectedYear !== targetYear, detectedYear }
   }
-  const maxSpan = Math.max(4, (props.seasons?.length || 1) + 3)
-  return { mismatch: detectedYear < targetYear - 1 || detectedYear > targetYear + maxSpan, detectedYear }
+  // Match FilterSpec.yearMismatch for older servers that omit false. Season
+  // count says nothing about how many years passed between releases.
+  return { mismatch: detectedYear < targetYear - 1, detectedYear }
 }
 
 function isPrivatePTItem(item: RSSSearchItem): boolean {
@@ -307,10 +308,13 @@ async function runSearch(overrideKeyword?: string) {
     if (controller.signal.aborted) return
     const res = await rssApi.search({
       query: q,
+      media_title: props.title,
+      media_aliases: props.aka.length ? props.aka : undefined,
       sources: selectedSourceIds.value.length ? selectedSourceIds.value : undefined,
       min_resolution: 0,
       exclude_batch: false,
-      tmdb_kind: props.tmdbId > 0 ? props.tmdbKind : undefined,
+      // The year rule depends on the type even for a Douban-only result.
+      tmdb_kind: props.tmdbKind,
       tmdb_id: props.tmdbId > 0 ? props.tmdbId : undefined,
       expected_year: props.year || undefined,
       imdb_id: props.imdbId || undefined,
@@ -860,7 +864,7 @@ const countsSummary = computed(() => {
 })
 
 const share115Total = computed(() =>
-  (searchResult.value?.items || []).filter(i => i.kind === 'share115' && i.share_url).length,
+  filteredItems.value.filter(({ raw }) => raw.kind === 'share115' && raw.share_url).length,
 )
 
 const activeFilterChips = computed(() => {

@@ -210,6 +210,9 @@ func TestRSSSearchAndSubscriptionEndpoints(t *testing.T) {
 		if w.Code != want || bytes.Contains(w.Body.Bytes(), []byte("fixture")) {
 			t.Fatalf("%s %s: unexpected status %d or exposed a private parameter", method, path, w.Code)
 		}
+		if method == http.MethodGet && w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s: progress must not be cached by a shared proxy", path)
+		}
 		return w.Body.Bytes()
 	}
 	body := checkResponse(http.MethodPost, subs, map[string]string{"custom_url": rawURL}, 201)
@@ -224,6 +227,10 @@ func TestRSSSearchAndSubscriptionEndpoints(t *testing.T) {
 	}
 	itemPath := subs + "/" + protected.Item.ID
 	checkResponse(http.MethodGet, subs, nil, 200)
+	snapshot := checkResponse(http.MethodGet, subs+"?view=local", nil, 200)
+	if !bytes.Contains(snapshot, []byte(`"refresh_needed":false`)) {
+		t.Fatal("idle local subscriptions should not trigger a live refresh")
+	}
 	checkResponse(http.MethodPut, itemPath, map[string]string{"custom_url": masked}, 200)
 	checkResponse(http.MethodPost, "/api/v1/rss/search", map[string]string{"subscription_id": protected.Item.ID, "custom_url": masked}, 200)
 	checkResponse(http.MethodPost, "/api/v1/rss/search", map[string]string{"subscription_id": protected.Item.ID, "custom_url": masked + "&changed=1"}, 400)

@@ -35,6 +35,7 @@ type TransferJob struct {
 	ShareCode         string          `json:"share_code"`
 	Status            string          `json:"status"`
 	StageCID          string          `json:"stage_cid,omitempty"`
+	CollectionID      string          `json:"collection_id,omitempty"`
 	TMDBKind          string          `json:"tmdb_kind,omitempty"`
 	TMDBID            int64           `json:"tmdb_id,omitempty"`
 	Title             string          `json:"title,omitempty"`
@@ -108,6 +109,10 @@ func (s *Store) migrate() error {
 			created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_transfer_status ON transfer_jobs(status, created_at)`,
+		`CREATE TABLE IF NOT EXISTS collection_members (
+			parent_id TEXT NOT NULL REFERENCES transfer_jobs(id), job_id TEXT PRIMARY KEY REFERENCES transfer_jobs(id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_collection_parent ON collection_members(parent_id)`,
 		`CREATE TABLE IF NOT EXISTS media_entries (
 			id TEXT PRIMARY KEY, remote_id TEXT NOT NULL UNIQUE, pick_code TEXT NOT NULL, sha1 TEXT NOT NULL DEFAULT '',
 			name TEXT NOT NULL, remote_path TEXT NOT NULL, strm_path TEXT NOT NULL,
@@ -233,6 +238,17 @@ func (s *Store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_qb_ingest_job ON qb_ingest_files(job_id) WHERE job_id <> ''`,
 		`CREATE INDEX IF NOT EXISTS idx_qb_ingest_open ON qb_ingest_files(hash) WHERE reported NOT IN ('completed','skipped')`,
 		`CREATE INDEX IF NOT EXISTS idx_upload_remote ON upload_tasks(remote_id) WHERE remote_id <> ''`,
+		`CREATE TABLE IF NOT EXISTS cms_sync_tasks (
+			id TEXT PRIMARY KEY, title TEXT NOT NULL, source TEXT NOT NULL,
+			status TEXT NOT NULL, message TEXT NOT NULL, file_count INTEGER NOT NULL DEFAULT 0,
+			attempts INTEGER NOT NULL DEFAULT 0, next_at DATETIME, created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL, revision INTEGER NOT NULL DEFAULT 1, payload TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_cms_sync_due ON cms_sync_tasks(next_at) WHERE next_at IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_cms_sync_recent ON cms_sync_tasks(updated_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS cms_sync_inputs (
+			job_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, remote_ids TEXT NOT NULL
+		)`,
 	}
 	for _, statement := range statements {
 		if _, err := s.db.Exec(statement); err != nil {
@@ -326,8 +342,7 @@ func (s *Store) UpdateJob(ctx context.Context, job *TransferJob) error {
 }
 
 func (s *Store) GetJob(ctx context.Context, id string) (*TransferJob, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id,source,sender,share_url,share_code,status,stage_cid,tmdb_kind,tmdb_id,title,
-		expected,actual,candidates,error,cleanup_at,created_at,updated_at FROM transfer_jobs WHERE id=?`, id)
+	row := s.db.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM transfer_jobs WHERE id=?`, id)
 	return scanJob(row)
 }
 
@@ -338,7 +353,7 @@ func scanJob(row scanner) (*TransferJob, error) {
 	var expected, actual, candidates []byte
 	var cleanup sql.NullTime
 	err := row.Scan(&j.ID, &j.Source, &j.Sender, &j.ShareURL, &j.ShareCode, &j.Status, &j.StageCID,
-		&j.TMDBKind, &j.TMDBID, &j.Title, &expected, &actual, &candidates, &j.Error, &cleanup, &j.CreatedAt, &j.UpdatedAt)
+		&j.TMDBKind, &j.TMDBID, &j.Title, &expected, &actual, &candidates, &j.Error, &cleanup, &j.CreatedAt, &j.UpdatedAt, &j.CollectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -353,8 +368,7 @@ func (s *Store) ListJobs(ctx context.Context, limit int) ([]TransferJob, error) 
 	if limit <= 0 || limit > 200 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,source,sender,share_url,share_code,status,stage_cid,tmdb_kind,tmdb_id,title,
-		expected,actual,candidates,error,cleanup_at,created_at,updated_at FROM transfer_jobs ORDER BY created_at DESC LIMIT ?`, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM transfer_jobs ORDER BY created_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -371,8 +385,7 @@ func (s *Store) ListJobs(ctx context.Context, limit int) ([]TransferJob, error) 
 }
 
 func (s *Store) QueuedJobs(ctx context.Context) ([]TransferJob, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,source,sender,share_url,share_code,status,stage_cid,tmdb_kind,tmdb_id,title,
-		expected,actual,candidates,error,cleanup_at,created_at,updated_at FROM transfer_jobs
+	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM transfer_jobs
 		WHERE status IN ('queued','retry','received','transferring','matching','organizing','verifying') ORDER BY created_at`)
 	if err != nil {
 		return nil, err
@@ -390,8 +403,7 @@ func (s *Store) QueuedJobs(ctx context.Context) ([]TransferJob, error) {
 }
 
 func (s *Store) StageJobs(ctx context.Context) ([]TransferJob, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,source,sender,share_url,share_code,status,stage_cid,tmdb_kind,tmdb_id,title,
-		expected,actual,candidates,error,cleanup_at,created_at,updated_at FROM transfer_jobs
+	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM transfer_jobs
 		WHERE stage_cid<>'' ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err

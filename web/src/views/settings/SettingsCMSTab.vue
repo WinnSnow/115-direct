@@ -14,6 +14,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { cmsApi, settingsApi } from '../../api/endpoints'
 import type { CMSRecord, CMSScanItem, CMSSettings, CMSStatus } from '../../api/types'
 import StatusBadge from '../../components/StatusBadge.vue'
+import { navigateTo } from '../../router'
 import { isAdmin, pushToast, refreshGlobalSummary, reportError } from '../../stores/app'
 import { formatDateTime } from '../../utils/format'
 
@@ -272,6 +273,9 @@ onMounted(() => {
           <p class="card-desc">在不改写原有 STRM 文件与刮削元数据的前提下，兼容旧版 CMS 302 播放链接并逐步继承媒体记录。</p>
         </div>
         <div class="page-actions">
+          <button v-if="isAdmin" type="button" class="btn btn-sm" @click="navigateTo('settings', 'cms-sync')">
+            CMS 自动同步与记录
+          </button>
           <button type="button" class="btn btn-sm" :disabled="loading" @click="loadAll">
             <RefreshCw :size="14" :class="{ spin: loading }" /> 刷新状态
           </button>

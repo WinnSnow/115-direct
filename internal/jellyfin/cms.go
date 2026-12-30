@@ -168,8 +168,7 @@ func (b *CMSBridge) play(g *Gateway, w http.ResponseWriter, r *http.Request) {
 	result, err := b.resolver.resolveLink(r.Context(), source.URL, r.UserAgent(), false)
 	id := "cms-" + tokenHash(source.URL)[:16]
 	if err != nil {
-		g.recordDelivery(r, id, "link_failed", 502, result, false)
-		http.Error(w, "legacy media link request failed", 502)
+		g.linkFailure(w, r, id, result, false)
 		return
 	}
 	w.Header().Set("Location", result.URL)

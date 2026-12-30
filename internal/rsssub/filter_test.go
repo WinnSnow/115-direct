@@ -23,6 +23,9 @@ func TestFilterYearMismatch(t *testing.T) {
 		{"tv", 2023, "沧元图.2022.S01E01", false},
 		{"tv", 2023, "沧元图.2021.S01E01", true},
 		{"tv", 2023, "[GM-Team] 沧元图 [108]", false},
+		{"tv", 2016, "Signal.2026.S02E01.1080p.WEB-DL", false},
+		{"tv", 2016, "信号 第二季 (2026) 全集", false},
+		{"tv", 2016, "信号.2014.S02E01.1080p", true},
 	} {
 		for _, strict := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/strict=%t", tc.title, strict), func(t *testing.T) {

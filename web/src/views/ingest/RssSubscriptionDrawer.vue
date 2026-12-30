@@ -28,6 +28,8 @@ import StatusBadge from '../../components/StatusBadge.vue'
 import { canWrite, pushToast, reportError } from '../../stores/app'
 import { copyToClipboard, formatBytes, formatDateTime } from '../../utils/format'
 
+import { subLifecycle, subStateChip, tmdbMetaLine } from '../../utils/rssProgress'
+
 type DeliveryTarget = '115' | 'both' | 'cms'
 type DrawerTab = 'overview' | 'settings' | 'history'
 type HistoryFilter = 'all' | 'active' | 'organized' | 'failed' | 'skipped'
@@ -36,6 +38,7 @@ type SettingsSection = 'delivery' | 'schedule' | 'sources' | 'filters'
 
 const props = defineProps<{
   sub: RSSSubscription
+  sourcesReady: boolean
   sources: RSSSourceMeta[]
   defaultSourceIds: string[]
   cmsEnabled: boolean
@@ -293,7 +296,7 @@ watch(
 // Keep draft delivery_target & sources aligned if user switched them from the Overview instant controls
 // or the RssSubscriptionSources modal while the settings form wasn't dirty.
 watch(
-  () => [props.sub.delivery_target, props.sub.enabled, props.sub.sources, props.sub.updated_at] as const,
+  () => [props.sub.delivery_target, props.sub.enabled, props.sub.sources, props.sub.updated_at, props.sourcesReady] as const,
   () => {
     if (!isDirty.value) {
       resetDraftFromSub(props.sub)
@@ -305,53 +308,15 @@ const isDirty = computed(() => serializeDraft(draft) !== baseline.value)
 const hasCustomURL = computed(() => Boolean(props.sub.custom_url?.trim()))
 const showDeliveryControls = computed(() => props.cmsEnabled || normalizeTarget(props.sub.delivery_target) !== '115')
 
-const lifecycle = computed<'subscribing' | 'incomplete' | 'completed'>(() => {
-  if (props.sub.progress?.lifecycle) return props.sub.progress.lifecycle
-  if (props.sub.last_status === 'completed') return 'completed'
-  if (props.sub.last_status === 'error' || !props.sub.enabled) return 'incomplete'
-  return 'subscribing'
-})
-
+const lifecycle = computed(() => subLifecycle(props.sub))
 const canCheck = computed(() => props.sub.enabled && lifecycle.value !== 'completed' && props.sub.last_status !== 'checking')
-
-const stateChip = computed(() => {
-  const p = props.sub.progress
-  if (lifecycle.value === 'completed') return { label: '已完成', cls: 'st-pill-done' }
-  if (props.sub.last_status === 'checking') return { label: '首轮搜源中…', cls: 'st-pill-info' }
-  if (p && p.downloading_episodes > 0) {
-    const pct = p.offline_avg_percent ? ` ${p.offline_avg_percent.toFixed(0)}%` : ''
-    return { label: `离线中${pct}`, cls: 'st-pill-warn' }
-  }
-  if (p && p.organizing_episodes > 0) return { label: `整理中 ${p.organizing_episodes}集`, cls: 'st-pill-info' }
-  if (lifecycle.value === 'incomplete') {
-    if (p && p.missing_episodes > 0) return { label: `未完成 · 缺 ${p.missing_episodes} 集`, cls: 'st-pill-warn' }
-    if (props.sub.last_status === 'error') return { label: '未完成 · 异常', cls: 'st-pill-err' }
-    if (!props.sub.enabled) return { label: '未完成 · 已暂停', cls: 'st-pill-muted' }
-    return { label: '未完成', cls: 'st-pill-warn' }
-  }
-  return { label: '订阅中', cls: 'st-pill-info' }
-})
-
-const progressDenom = computed(() => {
-  const p = props.sub.progress
-  if (!p) return 0
-  return Math.max(p.tmdb_total_episodes || 0, p.total_episodes || 0)
-})
+const stateChip = computed(() => subStateChip(props.sub))
 
 const metaLine = computed(() => {
-  const p = props.sub.progress
-  const parts: string[] = []
-  if (props.sub.tmdb_kind === 'movie') {
-    parts.push(p && p.organized_episodes >= 1 ? '电影 · 已入库' : '电影 · 等待可用资源')
-  } else {
-    if (p?.tmdb_ended) parts.push('TMDB 已完结')
-    else if (p?.tmdb_status) parts.push('TMDB 连载中')
-    if (progressDenom.value > 0) parts.push(`${p?.organized_episodes || 0} / ${progressDenom.value} 集`)
-    if (p?.next_episode_text && !p.tmdb_ended) parts.push(`下集 ${p.next_episode_text}`)
-  }
+  const parts = [tmdbMetaLine(props.sub)]
   if (props.sub.min_resolution) parts.push(`≥${props.sub.min_resolution >= 2160 ? '4K' : `${props.sub.min_resolution}P`}`)
   if (props.sub.tmdb_id) parts.push(`${props.sub.tmdb_kind || 'tv'}:${props.sub.tmdb_id}`)
-  return parts.join(' · ') || '等待首次巡检'
+  return parts.join(' · ')
 })
 
 const scheduleSummary = computed(() => {
@@ -455,6 +420,7 @@ const availableDraftSources = computed(() =>
 )
 
 const draftValidationError = computed(() => {
+  if (!props.sourcesReady) return '等待检索源配置'
   if (!draft.name.trim()) return '订阅名称不能为空。'
   if (!hasCustomURL.value) {
     if (!availableDraftSources.value.length) return '请至少选择一个可用的检索源。'
@@ -515,6 +481,8 @@ function itemBadge(status: RSSItemRecord['status']): { status: string; label: st
       return { status: 'running', label: '离线中' }
     case 'completed':
       return { status: 'info', label: '已离线' }
+    case 'qb_handed_off':
+      return { status: 'info', label: '已转交 qB' }
     case 'failed':
       return { status: 'failed', label: '失败' }
     default:
@@ -843,14 +811,15 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMoreMenu))
                 <button
                   type="button"
                   class="btn btn-sm source-btn sd-src-btn"
-                  :disabled="controlsDisabled"
+                  :disabled="controlsDisabled || !sourcesReady"
                   @click="emit('open-sources', sub)"
                 >
                   <Rss :size="12" /> 编辑检索源
                 </button>
               </div>
               <div class="sd-tile-main sd-source-text">
-                {{ followsDefaults ? '跟随默认 · ' : '' }}{{ savedSourceNames.join('、') || '未配置' }}
+                <template v-if="sourcesReady">{{ followsDefaults ? '跟随默认 · ' : '' }}{{ savedSourceNames.join('、') || '未配置' }}</template>
+                <template v-else>等待检索源配置</template>
               </div>
               <button type="button" class="sd-link-inline" @click="jumpToSettings('sources')">
                 在配置页内联勾选 ›

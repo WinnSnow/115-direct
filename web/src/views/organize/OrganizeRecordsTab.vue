@@ -13,10 +13,11 @@ import {
 } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { organizeApi } from '../../api/endpoints'
-import type { OrganizationRecord } from '../../api/types'
+import type { OrganizationRecord, RescrapeSelection } from '../../api/types'
 import DeletePreviewModal, { type DeletePreviewEntry } from '../../components/DeletePreviewModal.vue'
 import MatchCorrectionModal, { type MatchModalTarget } from '../../components/MatchCorrectionModal.vue'
 import PathChain from '../../components/PathChain.vue'
+import RescrapeModal from '../../components/RescrapeModal.vue'
 import ShareLinkModal, { type ShareLinkTarget } from '../../components/ShareLinkModal.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
 import { route } from '../../router'
@@ -38,6 +39,7 @@ const matchTarget = ref<MatchModalTarget | null>(null)
 const deleteItems = ref<DeletePreviewEntry[]>([])
 const deleteOpen = ref(false)
 const shareTarget = ref<ShareLinkTarget | null>(null)
+const rescrape = ref<RescrapeSelection | null>(null)
 let searchTimer = 0
 
 function openRecordShare(rows: OrganizationRecord[]) {
@@ -56,6 +58,18 @@ function openRecordShare(rows: OrganizationRecord[]) {
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const allPageSelected = computed(() => records.value.length > 0 && records.value.every(r => selectedIds.value.includes(r.id)))
 const selectedRecords = computed(() => records.value.filter(r => selectedIds.value.includes(r.id)))
+const selectedOutputs = computed(() => selectedRecords.value.filter(hasOutput))
+
+function hasOutput(r: OrganizationRecord) {
+  return Boolean(r.remote_id && r.tmdb_id && r.output_path && /\.strm$/i.test(r.output_path) &&
+    ['success', 'completed', 'cleaned'].includes(r.status || ''))
+}
+
+function openRescrape(rows: OrganizationRecord[]) {
+  if (!canWrite.value || !rows.length || opBusy.value) return
+  inspected.value = null
+  rescrape.value = { remote_ids: [...new Set(rows.map(r => r.remote_id))] }
+}
 
 async function loadRecords() {
   loading.value = true
@@ -137,6 +151,7 @@ async function runScrapeLibrary() {
   opBusy.value = 'scrape'
   try {
     await organizeApi.scrapeLibrary()
+    window.dispatchEvent(new Event('scrape-changed'))
     pushToast('全库补全刮削任务已排队', 'ok')
     await loadRecords()
   } catch (err) {
@@ -184,6 +199,20 @@ async function batchRetry() {
   }
 }
 
+function recordMatch(r: OrganizationRecord) {
+  return {
+    title: r.match_hint?.title || r.name,
+    sourceName: r.name,
+    recordId: r.id,
+    initialKind: r.kind === 'tv' || r.kind === 'movie' ? r.kind : r.match_hint?.kind,
+    initialTmdbId: r.tmdb_id || 0,
+    // Unrecognized links use 0/0 as a placeholder, not Season 00.
+    initialSeason: r.episode || r.season ? r.season : r.match_hint?.season,
+    initialEpisode: r.episode,
+    initialCandidates: r.candidates,
+  } satisfies Omit<MatchModalTarget, 'mode'>
+}
+
 function openManualSingle(r: OrganizationRecord) {
   if (!r.remote_id) {
     openCorrection(r)
@@ -191,41 +220,37 @@ function openManualSingle(r: OrganizationRecord) {
   }
   matchTarget.value = {
     mode: 'manual-single',
-    title: r.name,
-    sourceName: r.name,
-    recordId: r.id,
+    ...recordMatch(r),
     remoteIds: [r.remote_id],
-    initialKind: r.kind === 'tv' ? 'tv' : 'movie',
-    initialTmdbId: r.tmdb_id || 0,
-    initialSeason: r.season,
-    initialEpisode: r.episode,
   }
 }
 
 function openCorrection(r: OrganizationRecord) {
   matchTarget.value = {
     mode: 'correction',
-    title: r.name,
-    sourceName: r.name,
+    ...recordMatch(r),
     jobId: r.task_id || undefined,
-    recordId: r.id,
-    initialKind: r.kind === 'tv' ? 'tv' : 'movie',
-    initialTmdbId: r.tmdb_id || 0,
-    initialSeason: r.season,
-    initialEpisode: r.episode,
   }
 }
 
 function openBatchCorrection() {
   if (!selectedRecords.value.length) return
-  const first = selectedRecords.value[0]
+  const batchItems = selectedRecords.value.map(recordMatch)
+  const first = batchItems[0]
   matchTarget.value = {
     mode: 'batch-records',
-    title: `已选 ${selectedRecords.value.length} 条媒体记录`,
-    batchItems: selectedRecords.value.map(r => ({ recordId: r.id, jobId: r.task_id || undefined })),
-    initialKind: first.kind === 'tv' ? 'tv' : 'movie',
-    initialTmdbId: first.tmdb_id || 0,
+    title: first.title,
+    sourceName: first.sourceName,
+    batchItems,
+    initialKind: first.initialKind,
+    initialCandidates: first.initialCandidates,
+    initialTmdbId: batchItems.every(i => i.initialTmdbId === first.initialTmdbId && i.initialKind === first.initialKind) ? first.initialTmdbId : 0,
   }
+}
+
+function onMatchDone() {
+  selectedIds.value = []
+  void loadRecords()
 }
 
 async function openDeletePreview(rows: OrganizationRecord[]) {
@@ -302,7 +327,7 @@ onBeforeUnmount(() => window.clearTimeout(searchTimer))
             { k: '', l: '全部' },
             { k: 'success', l: '成功' },
             { k: 'unrecognized', l: '未识别' },
-            { k: 'waiting_match', l: '待确认' },
+            { k: 'needs_confirmation', l: '待确认' },
             { k: 'skipped', l: '已跳过' },
             { k: 'failed', l: '失败' },
           ]"
@@ -331,6 +356,10 @@ onBeforeUnmount(() => window.clearTimeout(searchTimer))
         <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="openBatchCorrection">
           <Search :size="13" /> 批量纠错 TMDB
         </button>
+        <button v-if="selectedOutputs.length" type="button" class="btn btn-sm" :disabled="!canWrite || Boolean(opBusy)"
+          @click="openRescrape(selectedOutputs)">
+          <Sparkles :size="13" /> 批量重新刮削（{{ selectedOutputs.length }}）
+        </button>
         <button type="button" class="btn btn-sm" :disabled="!canWrite || opBusy === 'batch-retry'" @click="batchRetry">
           <RefreshCw :size="13" :class="{ spin: opBusy === 'batch-retry' }" /> 批量重新整理
         </button>
@@ -343,7 +372,7 @@ onBeforeUnmount(() => window.clearTimeout(searchTimer))
 
     <!-- Records Table -->
     <div class="table-wrap">
-      <table class="data-table">
+      <table class="data-table record-table">
         <thead>
           <tr>
             <th style="width: 36px">
@@ -434,10 +463,14 @@ onBeforeUnmount(() => window.clearTimeout(searchTimer))
                 >
                   <Share2 :size="13" /> 分享
                 </button>
+                <button v-if="hasOutput(r)" type="button" class="btn btn-sm" title="重新刮削 NFO 和图片，不重新整理"
+                  :disabled="!canWrite || Boolean(opBusy)" @click="openRescrape([r])">
+                  <Sparkles :size="13" /> 重新刮削
+                </button>
                 <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="retrySingle(r)">
                   <RefreshCw :size="13" /> 重整
                 </button>
-                <button type="button" class="btn btn-danger btn-sm" :disabled="!canWrite || !r.remote_id" @click="openDeletePreview([r])">
+                <button type="button" class="btn btn-danger btn-sm" aria-label="删除预览" :disabled="!canWrite || !r.remote_id" @click="openDeletePreview([r])">
                   <Trash2 :size="13" />
                 </button>
               </div>
@@ -515,6 +548,10 @@ onBeforeUnmount(() => window.clearTimeout(searchTimer))
         </div>
 
         <div class="modal-footer">
+          <button v-if="hasOutput(inspected)" type="button" class="btn btn-sm" :disabled="!canWrite || Boolean(opBusy)"
+            @click="openRescrape([inspected])">
+            <Sparkles :size="13" /> 重新刮削
+          </button>
           <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="openManualSingle(inspected)">
             <WandSparkles :size="13" /> 单文件精细整理
           </button>
@@ -547,7 +584,8 @@ onBeforeUnmount(() => window.clearTimeout(searchTimer))
       </aside>
     </div>
 
-    <MatchCorrectionModal :target="matchTarget" @close="matchTarget = null" @done="loadRecords" />
+    <MatchCorrectionModal :target="matchTarget" @close="matchTarget = null" @done="onMatchDone" />
+    <RescrapeModal v-if="rescrape" :selection="rescrape" @close="rescrape = null" @done="selectedIds = []" />
     <DeletePreviewModal :open="deleteOpen" :items="deleteItems" @close="deleteOpen = false" @deleted="selectedIds = []; inspected = null; loadRecords()" />
     <ShareLinkModal :target="shareTarget" @close="shareTarget = null" />
   </div>
@@ -636,5 +674,25 @@ onBeforeUnmount(() => window.clearTimeout(searchTimer))
   margin: 0;
   text-align: right;
   overflow-wrap: anywhere;
+}
+
+/* Keep per-record actions within reach on touch screens. */
+@media (max-width: 768px) {
+  .record-table, .record-table thead, .record-table tbody { display: block; }
+  .record-table tr {
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1fr) minmax(0, 1fr);
+    align-items: start;
+  }
+  .record-table th:nth-child(n+3) { display: none; }
+  .record-table th:nth-child(2), .record-table td:nth-child(2) { grid-column: 2 / -1; }
+  .record-table tbody tr { padding: 12px 12px 12px 0; gap: 10px 0; }
+  .record-table tbody tr + tr { border-top: 1px solid var(--border-subtle); }
+  .record-table td { min-width: 0; border: 0; padding: 0; overflow-wrap: anywhere; }
+  .record-table td:first-child { text-align: center; }
+  .record-table td:nth-child(3) { grid-column: 2; }
+  .record-table td:last-child { grid-column: 1 / -1; padding-left: 12px; }
+  .record-table .page-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .record-table .btn { min-width: 0; padding: 0 4px; min-height: 34px; }
 }
 </style>

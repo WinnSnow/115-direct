@@ -22,15 +22,20 @@ type JobSpec struct {
 	MinInterval     int // minutes
 	MaxInterval     int // minutes
 	Run             func(ctx context.Context) (string, error)
-	OnConfigChange  func(ctx context.Context, enabled bool, intervalMinutes int) error
+	// Jobs with an adjustable date range use RunWithLookback instead of Run.
+	RunWithLookback     func(ctx context.Context, days int) (string, error)
+	DefaultLookbackDays int
+	OnConfigChange      func(ctx context.Context, enabled bool, intervalMinutes int) error
 }
 
 type JobConfig struct {
+	LookbackDays    int  `json:"lookback_days,omitempty"`
 	Enabled         bool `json:"enabled"`
 	IntervalMinutes int  `json:"interval_minutes"`
 }
 
 type JobStatus struct {
+	LookbackDays    int        `json:"lookback_days,omitempty"`
 	ID              string     `json:"id"`
 	Name            string     `json:"name"`
 	Description     string     `json:"description"`
@@ -51,6 +56,7 @@ type jobEntry struct {
 	spec           JobSpec
 	enabled        bool
 	interval       int
+	lookbackDays   int
 	running        bool
 	lastRunAt      *time.Time
 	lastDurationMs int64
@@ -96,6 +102,9 @@ func (s *Scheduler) Register(spec JobSpec) {
 		interval:   spec.DefaultInterval,
 		lastStatus: "idle",
 	}
+	if spec.RunWithLookback != nil {
+		entry.lookbackDays = min(365, max(1, spec.DefaultLookbackDays))
+	}
 	if entry.enabled {
 		next := time.Now().Add(time.Duration(entry.interval) * time.Minute)
 		entry.nextRunAt = &next
@@ -121,6 +130,9 @@ func (s *Scheduler) loadSaved(ctx context.Context) {
 			continue
 		}
 		entry.enabled = cfg.Enabled
+		if entry.spec.RunWithLookback != nil && cfg.LookbackDays >= 1 && cfg.LookbackDays <= 365 {
+			entry.lookbackDays = cfg.LookbackDays
+		}
 		if cfg.IntervalMinutes >= entry.spec.MinInterval && cfg.IntervalMinutes <= entry.spec.MaxInterval {
 			entry.interval = cfg.IntervalMinutes
 		}
@@ -139,7 +151,7 @@ func (s *Scheduler) saveLocked(ctx context.Context) error {
 	}
 	saved := make(map[string]JobConfig, len(s.jobs))
 	for id, entry := range s.jobs {
-		saved[id] = JobConfig{Enabled: entry.enabled, IntervalMinutes: entry.interval}
+		saved[id] = JobConfig{Enabled: entry.enabled, IntervalMinutes: entry.interval, LookbackDays: entry.lookbackDays}
 	}
 	return s.Store.PutSetting(ctx, "scheduler", saved)
 }
@@ -193,10 +205,12 @@ func (s *Scheduler) execute(id, trigger string) {
 	s.mu.Lock()
 	entry := s.jobs[id]
 	ctx := s.baseCtx
-	s.mu.Unlock()
-	if entry == nil || entry.spec.Run == nil {
+	if entry == nil {
+		s.mu.Unlock()
 		return
 	}
+	run, runWindow, days := entry.spec.Run, entry.spec.RunWithLookback, entry.lookbackDays
+	s.mu.Unlock()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -204,7 +218,16 @@ func (s *Scheduler) execute(id, trigger string) {
 	defer cancel()
 
 	started := time.Now()
-	msg, err := entry.spec.Run(runCtx)
+	var msg string
+	var err error
+	switch {
+	case runWindow != nil:
+		msg, err = runWindow(runCtx, days)
+	case run != nil:
+		msg, err = run(runCtx)
+	default:
+		err = errors.New("定时任务未绑定执行函数")
+	}
 	finished := time.Now()
 	dur := finished.Sub(started).Milliseconds()
 
@@ -243,6 +266,10 @@ func (s *Scheduler) List() []JobStatus {
 }
 
 func (s *Scheduler) Configure(ctx context.Context, id string, enabled *bool, intervalMinutes *int) (JobStatus, error) {
+	return s.ConfigureWindow(ctx, id, enabled, intervalMinutes, nil)
+}
+
+func (s *Scheduler) ConfigureWindow(ctx context.Context, id string, enabled *bool, intervalMinutes, lookbackDays *int) (JobStatus, error) {
 	s.mu.Lock()
 	entry, ok := s.jobs[id]
 	if !ok {
@@ -261,6 +288,14 @@ func (s *Scheduler) Configure(ctx context.Context, id string, enabled *bool, int
 		}
 		newInterval = *intervalMinutes
 	}
+	previous := *entry
+	if lookbackDays != nil {
+		if entry.spec.RunWithLookback == nil || *lookbackDays < 1 || *lookbackDays > 365 {
+			s.mu.Unlock()
+			return JobStatus{}, fmt.Errorf("仅支持按日期检查的任务可设置范围，须为 1 至 365 天")
+		}
+		entry.lookbackDays = *lookbackDays
+	}
 	entry.enabled = newEnabled
 	entry.interval = newInterval
 	if entry.enabled {
@@ -270,12 +305,14 @@ func (s *Scheduler) Configure(ctx context.Context, id string, enabled *bool, int
 		entry.nextRunAt = nil
 	}
 	err := s.saveLocked(ctx)
+	if err != nil {
+		*entry = previous
+		s.mu.Unlock()
+		return JobStatus{}, err
+	}
 	onChange := entry.spec.OnConfigChange
 	status := s.snapshotLocked(entry)
 	s.mu.Unlock()
-	if err != nil {
-		return JobStatus{}, err
-	}
 	if onChange != nil {
 		_ = onChange(ctx, newEnabled, newInterval)
 	}
@@ -311,6 +348,7 @@ func (s *Scheduler) snapshotLocked(e *jobEntry) JobStatus {
 		Category:        e.spec.Category,
 		Enabled:         e.enabled,
 		IntervalMinutes: e.interval,
+		LookbackDays:    e.lookbackDays,
 		MinInterval:     e.spec.MinInterval,
 		MaxInterval:     e.spec.MaxInterval,
 		Running:         e.running,

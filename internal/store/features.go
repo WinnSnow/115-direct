@@ -13,7 +13,8 @@ import (
 
 var shareLinkRE = regexp.MustCompile(`(?i)https?://(?:www\.)?(?:115\.com|115cdn\.com|anxia\.com)/s/([A-Za-z0-9_-]+)`)
 
-const jobColumns = `id,source,sender,share_url,share_code,status,stage_cid,tmdb_kind,tmdb_id,title,expected,actual,candidates,error,cleanup_at,created_at,updated_at`
+const jobColumns = `id,source,sender,share_url,share_code,status,stage_cid,tmdb_kind,tmdb_id,title,expected,actual,candidates,error,cleanup_at,created_at,updated_at,
+	CASE WHEN source='collection' THEN COALESCE((SELECT parent_id FROM collection_members WHERE job_id=transfer_jobs.id),'') ELSE '' END`
 
 func ShareKey(link string) string {
 	m := shareLinkRE.FindStringSubmatch(strings.TrimSpace(link))
@@ -105,7 +106,7 @@ func recordPage(f RecordFilter) RecordFilter {
 }
 func (s *Store) TransferRecords(ctx context.Context, filter RecordFilter) ([]TransferJob, int, error) {
 	f := recordPage(filter)
-	where := ` WHERE source IN ('web','wecom')`
+	where := ` WHERE source IN ('web','wecom','collection')`
 	args := []any{}
 	if f.Status != "" {
 		where += ` AND status=?`
@@ -231,24 +232,32 @@ func (s *Store) Cached(ctx context.Context, key string) ([]byte, bool, error) {
 }
 
 func (s *Store) CachedMaxAge(ctx context.Context, key string, maxAge time.Duration) ([]byte, bool, error) {
-	if !s.CacheOptions(ctx).Enabled {
+	raw, createdAt, err := s.PeekCached(ctx, key)
+	if err != nil || raw == nil {
+		return nil, false, err
+	}
+	now := time.Now().UTC()
+	if maxAge > 0 && !createdAt.IsZero() && now.Sub(createdAt) > maxAge {
 		return nil, false, nil
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE recognition_cache SET hits=hits+1,last_used_at=? WHERE key=?`, now, key)
+	return raw, true, err
+}
+
+// PeekCached reads unexpired data for a view without recording recognition
+// hits, touching the LRU order or acquiring a SQLite write lock.
+func (s *Store) PeekCached(ctx context.Context, key string) ([]byte, time.Time, error) {
+	if !s.CacheOptions(ctx).Enabled {
+		return nil, time.Time{}, nil
 	}
 	var raw []byte
 	var createdAt time.Time
 	now := time.Now().UTC()
 	err := s.db.QueryRowContext(ctx, `SELECT body, created_at FROM recognition_cache WHERE key=? AND expires_at>?`, key, now).Scan(&raw, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, nil
+		return nil, time.Time{}, nil
 	}
-	if err != nil {
-		return nil, false, err
-	}
-	if maxAge > 0 && !createdAt.IsZero() && now.Sub(createdAt) > maxAge {
-		return nil, false, nil
-	}
-	_, err = s.db.ExecContext(ctx, `UPDATE recognition_cache SET hits=hits+1,last_used_at=? WHERE key=?`, now, key)
-	return raw, true, err
+	return raw, createdAt, err
 }
 func (s *Store) PutCached(ctx context.Context, key, kind, label string, raw []byte) error {
 	c := s.CacheOptions(ctx)

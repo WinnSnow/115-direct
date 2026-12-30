@@ -268,6 +268,14 @@ func buildTitleNFO(details *tmdb.Details) metadataNFO {
 	return nfo
 }
 
+func buildSeasonNFO(season *tmdb.SeasonDetails) metadataNFO {
+	nfo := metadataNFO{XMLName: xml.Name{Local: "season"}, Title: season.Title, Plot: season.Overview, Premiered: season.Date, Season: &season.Number}
+	if season.ID > 0 {
+		nfo.IDs = []uniqueID{{Type: "tmdb", Default: "true", Value: strconv.FormatInt(season.ID, 10)}}
+	}
+	return nfo
+}
+
 func buildEpisodeNFO(details *tmdb.Details, ep Episode, info tmdb.EpisodeDetails, runtime int) metadataNFO {
 	nfo := metadataNFO{
 		XMLName:   xml.Name{Local: "episodedetails"},
@@ -329,9 +337,18 @@ func buildEpisodeNFO(details *tmdb.Details, ep Episode, info tmdb.EpisodeDetails
 }
 
 func (s *Service) writeMetadata(ctx context.Context, cfg DirectoryConfig, details *tmdb.Details, media []store.MediaEntry) error {
+	p := &ScrapeProgress{Source: "auto"}
+	p.Total = len(media)
+	defer s.activeScrape.Store(nil)
+	return s.writeMetadataProgress(ctx, cfg, details, media, p)
+}
+
+func (s *Service) writeMetadataProgress(ctx context.Context, cfg DirectoryConfig, details *tmdb.Details, media []store.MediaEntry, p *ScrapeProgress) error {
 	if len(media) == 0 {
 		return nil
 	}
+	start := p.Files
+	s.reportScrape(p, "获取作品资料", details.Title)
 	enriched := *details
 	if s.TMDB != nil {
 		if err := s.TMDB.EnrichMetadata(ctx, &enriched); err != nil {
@@ -394,11 +411,15 @@ func (s *Service) writeMetadata(ctx context.Context, cfg DirectoryConfig, detail
 	s.artwork(ctx, root, dir, "poster.jpg", details.PosterPath, owners)
 	s.artwork(ctx, root, dir, "fanart.jpg", details.BackdropPath, owners)
 	seasons := map[int]*tmdb.SeasonDetails{}
-	for _, item := range media {
+	artChecked := make(map[int]bool)
+	missingStills := 0
+	for i, item := range media {
 		path := item.STRMPath
 		if path == "" {
 			path = filepath.Join(root, strings.TrimSuffix(item.RemotePath, filepath.Ext(item.RemotePath))+".strm")
 		}
+		p.Files = start + i
+		s.reportScrape(p, "刮削元数据和图片", path)
 		if err := validateMetadataDir(root, filepath.Dir(path)); err != nil {
 			return err
 		}
@@ -429,21 +450,30 @@ func (s *Service) writeMetadata(ctx context.Context, cfg DirectoryConfig, detail
 				return fmt.Errorf("刮削第 %d 季: %w", ep.Season, err)
 			}
 			seasons[ep.Season] = season
-			seasonNFO := metadataNFO{XMLName: xml.Name{Local: "season"}, Title: season.Title, Plot: season.Overview, Premiered: season.Date, Season: &ep.Season}
-			if season.ID > 0 {
-				seasonNFO.IDs = []uniqueID{{Type: "tmdb", Default: "true", Value: strconv.FormatInt(season.ID, 10)}}
+		}
+		var info *tmdb.EpisodeDetails
+		for i := range season.Episodes {
+			if season.Episodes[i].Number == ep.Start {
+				info = &season.Episodes[i]
+				break
 			}
-			if err := writeNFO(filepath.Join(filepath.Dir(path), "season.nfo"), seasonNFO); err != nil {
+		}
+		// Only probe for files in this scrape. A future episode without
+		// artwork should not force another request for a complete import.
+		needStill := info != nil && info.ID > 0 && info.StillPath == ""
+		if season.ID > 0 && !artChecked[ep.Season] && (season.PosterPath == "" || needStill) {
+			artChecked[ep.Season] = true
+			if err := s.TMDB.FillSeasonArtwork(ctx, details.ID, season); err != nil {
+				s.Store.Log(ctx, "scrape", "warning", fmt.Sprintf("补充季海报和单集剧照失败 (tv/%d S%02d)，保留原有元数据", details.ID, ep.Season))
+			}
+		}
+		if !exists {
+			if err := writeNFO(filepath.Join(filepath.Dir(path), "season.nfo"), buildSeasonNFO(season)); err != nil {
 				return err
 			}
 			s.artwork(ctx, root, filepath.Dir(path), "poster.jpg", season.PosterPath, owners)
 		}
-		found := false
-		for _, info := range season.Episodes {
-			if info.Number != ep.Start {
-				continue
-			}
-			found = true
+		if info != nil {
 			runtime := info.Runtime
 			if runtime <= 0 {
 				runtime = seasonRuntime(season.Episodes)
@@ -451,7 +481,7 @@ func (s *Service) writeMetadata(ctx context.Context, cfg DirectoryConfig, detail
 			if runtime <= 0 {
 				runtime = details.Runtime
 			}
-			episodeNFO := buildEpisodeNFO(details, ep, info, runtime)
+			episodeNFO := buildEpisodeNFO(details, ep, *info, runtime)
 			if err := writeNFO(strings.TrimSuffix(path, filepath.Ext(path))+".nfo", episodeNFO); err != nil {
 				return err
 			}
@@ -462,10 +492,10 @@ func (s *Service) writeMetadata(ctx context.Context, cfg DirectoryConfig, detail
 				}
 				thumbName := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)) + "-thumb.jpg"
 				s.artwork(ctx, root, filepath.Dir(path), thumbName, info.StillPath, epOwners)
+			} else {
+				missingStills++
 			}
-			break
-		}
-		if !found {
+		} else {
 			// Unreleased episodes must not inherit metadata from a different episode.
 			fallback := metadataNFO{XMLName: xml.Name{Local: "episodedetails"}, Title: fmt.Sprintf("第 %d 集", ep.Start), ShowTitle: details.Title, Runtime: details.Runtime, Season: &ep.Season, Episode: &ep.Start}
 			if err := writeNFO(strings.TrimSuffix(path, filepath.Ext(path))+".nfo", fallback); err != nil {
@@ -474,7 +504,13 @@ func (s *Service) writeMetadata(ctx context.Context, cfg DirectoryConfig, detail
 			s.Store.Audit(ctx, "scrape", fmt.Sprintf("TMDB 尚无剧集信息 %s S%02dE%02d", details.Title, ep.Season, ep.Start))
 		}
 	}
-	s.Store.Audit(ctx, "scrape", fmt.Sprintf("刮削完成 %s (%s/%d)，%d 个文件", details.Title, details.Kind, details.ID, len(media)))
+	p.Files = start + len(media)
+	p.MissingImages += missingStills
+	summary := fmt.Sprintf("刮削完成 %s (%s/%d)，%d 个文件", details.Title, details.Kind, details.ID, len(media))
+	if missingStills > 0 {
+		summary += fmt.Sprintf("；%d 个文件未取得单集剧照地址", missingStills)
+	}
+	s.Store.Audit(ctx, "scrape", summary)
 	return nil
 }
 
@@ -520,10 +556,12 @@ type ScrapeResult struct {
 func (s *Service) ScrapeLibrary(ctx context.Context) (*ScrapeResult, error) {
 	s.operationMu.Lock()
 	defer s.operationMu.Unlock()
-	return s.scrapeLibrary(ctx)
+	defer s.activeScrape.Store(nil)
+	return s.scrapeLibrary(ctx, &ScrapeProgress{Source: "scrape"})
 }
 
-func (s *Service) scrapeLibrary(ctx context.Context) (*ScrapeResult, error) {
+func (s *Service) scrapeLibrary(ctx context.Context, p *ScrapeProgress) (*ScrapeResult, error) {
+	s.reportScrape(p, "扫描本地成品", "")
 	if s.Directories(ctx).PendingPath != "" {
 		cfg := s.Directories(ctx)
 		if err := CheckRoots(ctx, s.Store, cfg); err != nil {
@@ -555,6 +593,7 @@ func (s *Service) scrapeLibrary(ctx context.Context) (*ScrapeResult, error) {
 			entry.STRMPath = l.OutputPath
 			key := fmt.Sprintf("%s:%d:%s", l.Kind, l.TMDBID, filepath.Dir(l.OutputPath))
 			groups[key] = append(groups[key], entry)
+			p.Total++
 			identities[key] = l
 		}
 		keys := make([]string, 0, len(groups))
@@ -565,11 +604,12 @@ func (s *Service) scrapeLibrary(ctx context.Context) (*ScrapeResult, error) {
 		for _, key := range keys {
 			items := groups[key]
 			l := identities[key]
+			s.reportScrape(p, "获取 TMDB 资料", items[0].STRMPath)
 			details, err := s.TMDB.Details(ctx, l.Kind, l.TMDBID)
 			if err != nil {
 				return nil, err
 			}
-			if err := s.writeMetadata(ctx, cfg, details, items); err != nil {
+			if err := s.writeMetadataProgress(ctx, cfg, details, items, p); err != nil {
 				return nil, err
 			}
 			result.Titles++
@@ -605,6 +645,7 @@ func (s *Service) scrapeLibrary(ctx context.Context) (*ScrapeResult, error) {
 		}
 		key := filepath.Join(parts[0], parts[1], parts[2])
 		groups[key] = append(groups[key], store.MediaEntry{Name: entry.Name(), STRMPath: path})
+		p.Total++
 		return nil
 	})
 	if err != nil {
@@ -621,6 +662,7 @@ func (s *Service) scrapeLibrary(ctx context.Context) (*ScrapeResult, error) {
 			kind = "tv"
 		}
 		id := tmdb.ExtractHint(filepath.Base(key)).TMDBID
+		s.reportScrape(p, "获取 TMDB 资料", key)
 		details, err := s.TMDB.Details(ctx, kind, id)
 		if err != nil {
 			return result, fmt.Errorf("刮削 %s: %w", key, err)
@@ -628,7 +670,7 @@ func (s *Service) scrapeLibrary(ctx context.Context) (*ScrapeResult, error) {
 		if details.ID != id {
 			return result, fmt.Errorf("TMDB 返回条目不匹配 %s", strconv.FormatInt(id, 10))
 		}
-		if err := s.writeMetadata(ctx, cfg, details, groups[key]); err != nil {
+		if err := s.writeMetadataProgress(ctx, cfg, details, groups[key], p); err != nil {
 			return result, err
 		}
 		result.Titles++

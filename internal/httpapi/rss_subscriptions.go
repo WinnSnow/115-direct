@@ -254,8 +254,17 @@ func publicRSSCheck(summary *rsssub.CheckSummary) *rsssub.CheckSummary {
 }
 
 func (s *Server) listRSSSubscriptions(w http.ResponseWriter, r *http.Request) {
+	// Revalidate on every visit; the UI's short-lived copy is session scoped.
+	w.Header().Set("Cache-Control", "no-store")
 	if s.RSS != nil {
-		items, err := s.RSS.ListSubscriptionsWithProgress(r.Context())
+		var items []rsssub.SubscriptionWithProgress
+		var refresh bool
+		var err error
+		if r.URL.Query().Get("view") == "local" {
+			items, refresh, err = s.RSS.ListSubscriptionsSnapshot(r.Context())
+		} else {
+			items, err = s.RSS.ListSubscriptionsWithProgress(r.Context())
+		}
 		if err != nil {
 			writeInternal(w, err)
 			return
@@ -263,7 +272,7 @@ func (s *Server) listRSSSubscriptions(w http.ResponseWriter, r *http.Request) {
 		for i := range items {
 			items[i].CustomURL, _ = rsssub.MaskRSSURL(items[i].CustomURL)
 		}
-		writeJSON(w, 200, map[string]any{"items": items})
+		writeJSON(w, 200, map[string]any{"items": items, "refresh_needed": refresh})
 		return
 	}
 	items, err := s.Store.ListRSSSubscriptions(r.Context())

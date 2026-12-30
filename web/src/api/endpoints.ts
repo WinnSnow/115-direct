@@ -10,6 +10,8 @@ import type {
   CMSScanItem,
   CMSSettings,
   CMSStatus,
+  CMSSyncConfig,
+  CMSSyncTask,
   CorrectionPreviewResponse,
   CreatedPan115Share,
   DashboardResponse,
@@ -52,6 +54,11 @@ import type {
   QBTaskStatusFilter,
   RecognitionCacheEntry,
   RecognitionSettings,
+  RescrapeJob,
+  RescrapeMode,
+  RescrapePreview,
+  RescrapeScope,
+  RescrapeSelection,
   RSSCheckSummary,
   RSSCustomFeedHealth,
   RSSExternalSourcesConfig,
@@ -216,6 +223,17 @@ export const organizeApi = {
   submitLocal: (path: string, kind = '', id = 0) =>
     apiRequest<TransferJob>('/api/v1/organize/local', { method: 'POST', body: JSON.stringify({ path, kind, id }) }),
   scrapeLibrary: () => apiRequest<TransferJob>('/api/v1/organize/library/scrape', { method: 'POST', body: '{}' }),
+  scrapeProgress: () => apiRequest<{ items: RescrapeJob[] }>('/api/v1/organize/scrapes'),
+  previewRescrape: (selection: RescrapeSelection, scope: RescrapeScope) =>
+    apiRequest<RescrapePreview>('/api/v1/organize/rescrape/preview', {
+      method: 'POST', body: JSON.stringify({ ...selection, scope }),
+    }),
+  executeRescrape: (selection: RescrapeSelection, scope: RescrapeScope, mode: RescrapeMode, digest: string) =>
+    apiRequest<RescrapeJob>('/api/v1/organize/rescrape/execute', {
+      method: 'POST', body: JSON.stringify({ ...selection, scope, mode, digest }),
+    }),
+  rescrapeStatus: (id: string) =>
+    apiRequest<RescrapeJob>(`/api/v1/organize/rescrape/${encodeURIComponent(id)}`),
   previewPlan: (payload: Record<string, unknown>) =>
     apiRequest<OrganizePlanResponse>('/api/v1/organize/preview', { method: 'POST', body: JSON.stringify(payload) }),
   executePlan: (payload: Record<string, unknown>) =>
@@ -260,7 +278,7 @@ export const organizeApi = {
     }>('/api/v1/media'),
   // TMDB
   tmdbSearch: (q: string, kind?: 'movie' | 'tv' | '') =>
-    apiRequest<{ items: TMDBCandidate[] }>(`/api/v1/tmdb/search${qs({ q, kind: kind || undefined })}`),
+    apiRequest<{ items: TMDBCandidate[]; query?: string; season?: number }>(`/api/v1/tmdb/search${qs({ q, kind: kind || undefined })}`),
   tmdbDetails: (kind: 'movie' | 'tv', id: number) =>
     apiRequest<TMDBDetails>(`/api/v1/tmdb/details${qs({ kind, id })}`),
   tmdbSeason: (id: number, season: number) =>
@@ -325,7 +343,7 @@ export const settingsApi = {
   getJellyfin: () => apiRequest<JellyfinSettings>('/api/v1/settings/jellyfin'),
   testJellyfin: () => apiRequest<Record<string, unknown>>('/api/v1/jellyfin/test', { method: 'POST', body: '{}' }),
   getWeCom: () => apiRequest<Partial<WeComSettings>>('/api/v1/settings/wecom'),
-  listWeComApps: () => apiRequest<{ items: WeComAppInfo[] }>('/api/v1/wecom/apps'),
+  listWeComApps: (signal?: AbortSignal) => apiRequest<{ items: WeComAppInfo[] }>('/api/v1/wecom/apps', { signal }),
   pushWeComMessage: (payload: {
     app_id: string
     touser?: string
@@ -427,7 +445,7 @@ export const subscriptionsApi = {
 
 export const schedulerApi = {
   list: () => apiRequest<{ items: ScheduledJob[] }>('/api/v1/scheduler/jobs'),
-  update: (id: string, payload: { enabled?: boolean; interval_minutes?: number }) =>
+  update: (id: string, payload: { enabled?: boolean; interval_minutes?: number; lookback_days?: number }) =>
     apiRequest<{ item: ScheduledJob }>(`/api/v1/scheduler/jobs/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(payload) }),
   run: (id: string) =>
     apiRequest<{ item: ScheduledJob }>(`/api/v1/scheduler/jobs/${encodeURIComponent(id)}/run`, { method: 'POST', body: '{}' }),
@@ -456,7 +474,7 @@ export const offlineApi = {
 }
 
 export const qbApi = {
-  getConfig: () => apiRequest<QBConfig>('/api/v1/qb/config'),
+  getConfig: (signal?: AbortSignal) => apiRequest<QBConfig>('/api/v1/qb/config', { signal }),
   saveConfig: (payload: QBConfig) =>
     apiRequest<QBConfig>('/api/v1/qb/config', {
       method: 'PUT',
@@ -571,7 +589,8 @@ function fetchDiscoverDetailCached(params: DiscoverDetailParams, force = false):
 let mediaSearchEndpointFallbackUntil = 0
 
 export const rssApi = {
-  sources: () => apiRequest<{ sources: RSSSourceMeta[]; external?: RSSExternalSourcesConfig }>('/api/v1/rss/sources'),
+  sources: (signal?: AbortSignal) =>
+    apiRequest<{ sources: RSSSourceMeta[]; external?: RSSExternalSourcesConfig }>('/api/v1/rss/sources', { signal }),
   searchMedia: async (params: { q: string; kind?: string; page?: number }, signal?: AbortSignal): Promise<DiscoverMediaResponse> => {
     if (Date.now() >= mediaSearchEndpointFallbackUntil) {
       try {
@@ -611,6 +630,25 @@ export const rssApi = {
   },
   clearDiscoverDetailCache,
   getConfig: () => apiRequest<RSSExternalSourcesConfig>('/api/v1/rss/config'),
+  saveCMSSync: (payload: CMSSyncConfig) =>
+    apiRequest<RSSExternalSourcesConfig>('/api/v1/rss/cms/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  cmsSyncTasks: (offset = 0) =>
+    apiRequest<{ items: CMSSyncTask[]; total: number; offset: number }>(`/api/v1/rss/cms/sync${qs({ offset })}`),
+  legacyCMSBatches: () =>
+    apiRequest<{ items: { hash: string; title: string; file_count: number; created_at: string }[] }>('/api/v1/rss/cms/sync/legacy-qb'),
+  repairLegacyCMS: (hash: string, confirm?: string) =>
+    apiRequest<{ title: string; file_count: number; message: string; confirm?: string; queued: boolean }>('/api/v1/rss/cms/sync/legacy-qb', {
+      method: 'POST',
+      body: JSON.stringify({ hash, confirm }),
+    }),
+  retryCMSSync: (id: string, resend = false) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/rss/cms/sync/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+      body: JSON.stringify({ resend }),
+    }),
   saveConfig: (payload: RSSExternalSourcesConfig) =>
     apiRequest<RSSExternalSourcesConfig>('/api/v1/rss/config', {
       method: 'PUT',
@@ -651,6 +689,8 @@ export const rssApi = {
     }),
   search: (payload: {
     query?: string
+    media_title?: string
+    media_aliases?: string[]
     sources?: string[]
     custom_url?: string
     include_keywords?: string[]
@@ -792,7 +832,11 @@ export const rssApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  listSubscriptions: () => apiRequest<{ items: RSSSubscription[] }>('/api/v1/rss/subscriptions'),
+  listSubscriptions: (view: 'local' | 'live' = 'live', signal?: AbortSignal) =>
+    apiRequest<{ items: RSSSubscription[]; refresh_needed?: boolean }>(
+      '/api/v1/rss/subscriptions' + (view === 'local' ? '?view=local' : ''),
+      { signal },
+    ),
   createSubscription: (payload: {
     name?: string
     query?: string
@@ -876,8 +920,8 @@ export const rssApi = {
       method: 'POST',
       body: '{}',
     }),
-  listItems: (id: string, limit = 100) =>
-    apiRequest<{ items: RSSItemRecord[] }>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}/items${qs({ limit })}`),
+  listItems: (id: string, limit = 100, signal?: AbortSignal) =>
+    apiRequest<{ items: RSSItemRecord[] }>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}/items${qs({ limit })}`, { signal }),
   clearFailedItems: (id: string) =>
     apiRequest<{ ok: boolean; cleared: number }>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}/items/failed`, {
       method: 'DELETE',

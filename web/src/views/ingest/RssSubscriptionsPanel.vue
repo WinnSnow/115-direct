@@ -34,8 +34,6 @@ import {
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { organizeApi, qbApi, rssApi, settingsApi } from '../../api/endpoints'
 import type {
-  CMSJellyfinHealth,
-  CMSPushHealth,
   PanSouHealth,
   RSSCustomFeed,
   RSSCustomFeedHealth,
@@ -52,8 +50,11 @@ import type {
 } from '../../api/types'
 import ShareLinkModal, { type ShareLinkTarget } from '../../components/ShareLinkModal.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
+import CMSPushFields from '../../components/CMSPushFields.vue'
+import { useCMSForm } from '../../composables/useCMSForm'
+import { useRSSSubscriptions } from '../../composables/useRSSSubscriptions'
 import { clearRouteQuery, navigateTo, route } from '../../router'
-import { canWrite, pushToast, reportError } from '../../stores/app'
+import { canWrite, isAdmin, pushToast, reportError } from '../../stores/app'
 import {
   rssEditingSubId,
   rssKnownCustomSourceIds,
@@ -68,6 +69,7 @@ import {
   rssWorkbench,
 } from '../../stores/rssSearchState'
 import { copyToClipboard, formatBytes, formatDateTime } from '../../utils/format'
+import { subLifecycle, subStateChip, tmdbMetaLine, subProgressDenom } from '../../utils/rssProgress'
 import RssSubscriptionDrawer from './RssSubscriptionDrawer.vue'
 import RssSubscriptionSources from './RssSubscriptionSources.vue'
 
@@ -89,8 +91,10 @@ const emit = defineEmits<{
 
 const builtinSources = ref<RSSSourceMeta[]>([])
 const defaultSourceIds = computed(() => builtinSources.value.filter(s => s.default_enabled).map(s => s.id))
-const subscriptions = ref<RSSSubscription[]>([])
-const loadingSubs = ref(false)
+const { subscriptions, listReady, loadingSubs, listError, invalidateList, loadSubscriptions } = useRSSSubscriptions()
+const sourcesReady = ref(false)
+const sourcesError = ref(false)
+const configRequest = new AbortController()
 const searching = ref(false)
 const submittingOffline = ref(false)
 const submittingQB = ref(false)
@@ -167,10 +171,7 @@ function clearBrowseFilters() {
 const extSaving = ref(false)
 const panSouChecking = ref(false)
 const panSouHealth = ref<PanSouHealth | null>(null)
-const cmsChecking = ref(false)
-const cmsHealth = ref<CMSPushHealth | null>(null)
-const cmsJFChecking = ref(false)
-const cmsJFHealth = ref<CMSJellyfinHealth | null>(null)
+const cms = useCMSForm()
 const cmsEnabledSaved = ref(false)
 const pushingCMS = ref(false)
 const pushingWeCom = ref(false)
@@ -178,10 +179,6 @@ const wecomApps = ref<WeComAppInfo[]>([])
 const selectedWeComAppId = ref('')
 const extSavedTokens = reactive({
   pansou: false,
-  cms: false,
-  cmsWeComToken: false,
-  cmsWeComAESKey: false,
-  cmsJFKey: false,
 })
 const extForm = reactive({
   pansou_enabled: true,
@@ -189,17 +186,6 @@ const extForm = reactive({
   pansou_token: '',
   tg_channels_text: 'QukanMovie, Lsp115',
   ad_block_text: '',
-  cms_enabled: false,
-  cms_mode: 'wecom_forward' as 'wecom_forward' | 'open_api',
-  cms_url: '',
-  cms_token: '',
-  cms_forward_url: '',
-  cms_wecom_corp_id: '',
-  cms_wecom_token: '',
-  cms_wecom_aes_key: '',
-  cms_auto_sync_enabled: false,
-  cms_jellyfin_url: '',
-  cms_jellyfin_api_key: '',
 })
 interface EditableCustomFeed extends RSSCustomFeed {
   _key: string
@@ -243,7 +229,7 @@ const shareCheckMap = rssShareCheckMap
 
 // Subscription workspace layout state (preserved across tab switches)
 const panelMode = rssPanelMode
-const subStatusTab = ref<'subscribing' | 'incomplete' | 'completed'>('subscribing')
+const selectedTab = ref<ReturnType<typeof subLifecycle>>()
 const subViewMode = ref<'grid' | 'list'>('grid')
 const detailSubId = ref('')
 const brokenPosters = reactive<Record<string, boolean>>({})
@@ -251,7 +237,6 @@ const brokenPosters = reactive<Record<string, boolean>>({})
 const detailSub = computed(() => subscriptions.value.find(s => s.id === detailSubId.value) || null)
 const sourceSubId = ref('')
 const sourceSub = computed(() => subscriptions.value.find(s => s.id === sourceSubId.value))
-let sourceRevision = 0
 
 function followsDefaultSources(sub: Pick<RSSSubscription, 'sources' | 'custom_url'>) {
   return !sub.sources?.length && !sub.custom_url?.trim()
@@ -265,11 +250,12 @@ function sourceNames(sub: RSSSubscription) {
 }
 
 function sourceEditorDisabled(sub: RSSSubscription) {
-  return !canWrite.value || busyId.value === sub.id || checkingAll.value || savingSub.value ||
+  return !sourcesReady.value || !canWrite.value || busyId.value === sub.id || checkingAll.value || savingSub.value ||
     (editingSubId.value === sub.id && searching.value)
 }
 
 function openExtDrawer(tab: 'rss' | 'pansou' | 'cms' | 'webhook' = 'rss') {
+  if (!sourcesReady.value) return
   openHeaderMenu.value = ''
   extDrawerTab.value = tab
   showExtConfig.value = true
@@ -324,7 +310,7 @@ function onSourcesSaved(saved: RSSSubscription, check: boolean) {
   sourceSubId.value = ''
   const sub = subscriptions.value.find(s => s.id === saved.id)
   if (!sub) return
-  sourceRevision++
+  invalidateList()
   sub.sources = saved.sources
   sub.updated_at = saved.updated_at
   if (editingSubId.value === sub.id) {
@@ -335,18 +321,18 @@ function onSourcesSaved(saved: RSSSubscription, check: boolean) {
   }
   pushToast(`已更新「${sub.name}」的检索源${check ? '，正在巡检' : ''}`, 'ok')
   if (check) void checkOneSub(sub)
-}
-
-function subLifecycle(sub: RSSSubscription): 'subscribing' | 'incomplete' | 'completed' {
-  if (sub.progress?.lifecycle) return sub.progress.lifecycle
-  if (sub.last_status === 'completed') return 'completed'
-  if (sub.last_status === 'error' || !sub.enabled) return 'incomplete'
-  return 'subscribing'
+  else void loadSubscriptions()
 }
 
 const subscribingSubs = computed(() => subscriptions.value.filter(s => subLifecycle(s) === 'subscribing'))
 const incompleteSubs = computed(() => subscriptions.value.filter(s => subLifecycle(s) === 'incomplete'))
 const completedSubs = computed(() => subscriptions.value.filter(s => subLifecycle(s) === 'completed'))
+// Auto-select a nonempty tab only until the user explicitly chooses one.
+const subStatusTab = computed<ReturnType<typeof subLifecycle>>({
+  get: () => selectedTab.value || (subscribingSubs.value.length ? 'subscribing'
+    : incompleteSubs.value.length ? 'incomplete' : completedSubs.value.length ? 'completed' : 'subscribing'),
+  set: tab => { selectedTab.value = tab },
+})
 const activeRssCount = computed(() => subscribingSubs.value.length + incompleteSubs.value.length)
 const enabledCustomFeedCount = computed(() => extCustomFeeds.value.filter(f => f.enabled).length)
 
@@ -380,61 +366,6 @@ function posterFallbackBg(id: string): string {
   let h = 0
   for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0
   return posterGradients[h % posterGradients.length]
-}
-
-function subProgressDenom(sub: RSSSubscription): number {
-  const p = sub.progress
-  if (!p) return 0
-  return Math.max(p.tmdb_total_episodes || 0, p.total_episodes || 0)
-}
-
-function subStateChip(sub: RSSSubscription): { label: string; cls: string } {
-  const lc = subLifecycle(sub)
-  const p = sub.progress
-  if (lc === 'completed') {
-    return { label: '已完成', cls: 'st-pill-done' }
-  }
-  if (sub.last_status === 'checking') {
-    return { label: '首轮搜源中…', cls: 'st-pill-info' }
-  }
-  if (p && p.downloading_episodes > 0) {
-    const pct = p.offline_avg_percent ? ` ${p.offline_avg_percent.toFixed(0)}%` : ''
-    return { label: `离线中${pct}`, cls: 'st-pill-warn' }
-  }
-  if (p && p.organizing_episodes > 0) {
-    return { label: `整理中 ${p.organizing_episodes}集`, cls: 'st-pill-info' }
-  }
-  if (lc === 'incomplete') {
-    if (p && p.missing_episodes > 0) {
-      return { label: `未完成 · 缺 ${p.missing_episodes} 集`, cls: 'st-pill-warn' }
-    }
-    if (sub.last_status === 'error') {
-      return { label: '未完成 · 异常', cls: 'st-pill-err' }
-    }
-    if (!sub.enabled) {
-      return { label: '未完成 · 已暂停', cls: 'st-pill-muted' }
-    }
-    return { label: '未完成', cls: 'st-pill-warn' }
-  }
-  return { label: '订阅中', cls: 'st-pill-info' }
-}
-
-function tmdbMetaLine(sub: RSSSubscription): string {
-  const p = sub.progress
-  if (sub.tmdb_kind === 'movie') {
-    return p && p.organized_episodes >= 1 ? '电影 · 已入库' : '电影 · 等待可用资源'
-  }
-  const parts: string[] = []
-  if (p?.tmdb_ended) parts.push('TMDB 已完结')
-  else if (p?.tmdb_status) parts.push('TMDB 连载中')
-  const denom = subProgressDenom(sub)
-  if (denom > 0) {
-    parts.push(`${p?.organized_episodes || 0} / ${denom} 集`)
-  }
-  if (p?.next_episode_text && !p.tmdb_ended) {
-    parts.push(`下集 ${p.next_episode_text}`)
-  }
-  return parts.join(' · ') || '等待首次巡检'
 }
 
 function scheduleLine(sub: RSSSubscription): string {
@@ -553,7 +484,7 @@ function subFilterChipsPreview(sub: RSSSubscription, max = 2): SubRuleChip[] {
 }
 
 async function onDrawerSubUpdated(saved: RSSSubscription, opts?: { check?: boolean }) {
-  sourceRevision++
+  invalidateList()
   const sub = subscriptions.value.find(s => s.id === saved.id)
   if (sub) {
     Object.assign(sub, saved)
@@ -567,19 +498,14 @@ async function onDrawerSubUpdated(saved: RSSSubscription, opts?: { check?: boole
     await checkOneSub(saved)
     return
   }
-  try {
-    const r = await rssApi.listSubscriptions()
-    subscriptions.value = r.items || []
-  } catch {
-    // keep optimistic local update
-  }
+  await loadSubscriptions()
 }
 
 async function changeSubDeliveryTarget(sub: RSSSubscription, target: '115' | 'both' | 'cms') {
   busyId.value = sub.id
   try {
     const res = await rssApi.updateSubscription(sub.id, { delivery_target: target })
-    Object.assign(sub, res.item)
+    applySavedSubscription(res.item)
     const label = target === 'both' ? '双端同步（115+CMS）' : target === 'cms' ? '仅 CMS' : '仅 115-direct'
     pushToast(`已将「${sub.name}」入库目标改为：${label}`, 'ok')
   } catch (err) {
@@ -593,10 +519,8 @@ async function toggleSmartSchedule(sub: RSSSubscription) {
   busyId.value = sub.id
   try {
     const res = await rssApi.updateSubscription(sub.id, { smart_schedule: !sub.smart_schedule })
-    Object.assign(sub, res.item)
-    pushToast(sub.smart_schedule ? '已开启 TMDB 播出日智能排期' : '已改为固定周期巡检', 'ok')
-    const r = await rssApi.listSubscriptions()
-    subscriptions.value = r.items || []
+    applySavedSubscription(res.item)
+    pushToast(res.item.smart_schedule ? '已开启 TMDB 播出日智能排期' : '已改为固定周期巡检', 'ok')
   } catch (err) {
     reportError(err, '切换排期模式失败')
   } finally {
@@ -627,12 +551,7 @@ async function clearDetailFailedItems() {
   try {
     const res = await rssApi.clearFailedItems(sub.id)
     pushToast(`已清理 ${res.cleared} 条失效/失败链接记录`, 'ok')
-    await Promise.all([
-      loadSubHistory(sub.id),
-      rssApi.listSubscriptions().then(r => {
-        subscriptions.value = r.items || []
-      }),
-    ])
+    await Promise.all([loadSubHistory(sub.id), loadSubscriptions()])
   } catch (err) {
     reportError(err, '清理失效记录失败')
   } finally {
@@ -648,8 +567,7 @@ async function setSubCompleted(sub: RSSSubscription, completed: boolean) {
   busyId.value = sub.id
   try {
     await rssApi.updateSubscription(sub.id, { completed })
-    const listRes = await rssApi.listSubscriptions()
-    subscriptions.value = listRes.items || []
+    await loadSubscriptions()
     pushToast(completed ? `「${sub.name}」已归入已完成订阅` : `「${sub.name}」已移回订阅中`, 'ok')
   } catch (err) {
     reportError(err, completed ? '标记完成失败' : '恢复订阅失败')
@@ -672,8 +590,7 @@ async function clearAllCompleted() {
   if (detailSubId.value && list.some(s => s.id === detailSubId.value)) {
     detailSubId.value = ''
   }
-  const listRes = await rssApi.listSubscriptions()
-  subscriptions.value = listRes.items || []
+  await loadSubscriptions()
   pushToast(`已清理 ${list.length} 项已完成订阅`, 'ok')
 }
 
@@ -703,18 +620,8 @@ const hasActiveSubs = computed(() =>
 
 let pollTimer: number | null = null
 async function refreshSubscriptionsSilent() {
-  try {
-    const revision = sourceRevision
-    const res = await rssApi.listSubscriptions()
-    if (revision !== sourceRevision) return
-    subscriptions.value = res.items || []
-    const activeDetailId = detailSubId.value
-    if (activeDetailId) {
-      const hRes = await rssApi.listItems(activeDetailId, 200)
-      historyItems.value = hRes.items || []
-    }
-  } catch {
-    // ignore transient poll errors
+  if (await loadSubscriptions('poll') && detailSubId.value) {
+    await loadSubHistory(detailSubId.value, true)
   }
 }
 
@@ -727,7 +634,7 @@ watch(hasActiveSubs, active => {
     window.clearInterval(pollTimer)
     pollTimer = null
   }
-})
+}, { immediate: true })
 
 function onKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape' && !sourceSub.value) {
@@ -746,6 +653,8 @@ function onKeydown(e: KeyboardEvent) {
 }
 
 onUnmounted(() => {
+  configRequest.abort()
+  historyRequest?.abort()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('click', closeHeaderMenus)
   if (pollTimer !== null) {
@@ -1552,35 +1461,34 @@ function clearSelection() {
   selectedHashes.value = []
 }
 
-async function loadInitial() {
-  loadingSubs.value = true
+async function loadSources() {
+  sourcesError.value = false
   try {
-    const [srcRes, subRes, wecomRes] = await Promise.all([
-      rssApi.sources(),
-      rssApi.listSubscriptions(),
-      settingsApi.listWeComApps().catch(() => ({ items: [] as WeComAppInfo[] })),
-    ])
+    const srcRes = await rssApi.sources(configRequest.signal)
+    if (configRequest.signal.aborted) return
     builtinSources.value = srcRes.sources || []
     syncWorkbenchCustomSources(builtinSources.value)
-    subscriptions.value = subRes.items || []
-    if (panelMode.value === 'subs') {
-      if (subscribingSubs.value.length > 0) subStatusTab.value = 'subscribing'
-      else if (incompleteSubs.value.length > 0) subStatusTab.value = 'incomplete'
-      else if (completedSubs.value.length > 0) subStatusTab.value = 'completed'
-    }
     if (srcRes.external) {
       applyExtConfig(srcRes.external)
     }
+    sourcesReady.value = true
+  } catch {
+    if (!configRequest.signal.aborted) sourcesError.value = true
+  }
+}
+
+async function loadWeComApps() {
+  try {
+    const wecomRes = await settingsApi.listWeComApps(configRequest.signal)
+    if (configRequest.signal.aborted) return
     wecomApps.value = wecomRes.items || []
     if (!selectedWeComAppId.value && wecomApps.value.length > 0) {
       // Prefer the first extra WeCom app (e.g. CMS WeCom) if configured, otherwise primary.
       const extra = wecomApps.value.find(a => !a.is_primary)
       selectedWeComAppId.value = (extra || wecomApps.value[0]).id
     }
-  } catch (err) {
-    reportError(err, '加载 RSS 追更配置失败')
-  } finally {
-    loadingSubs.value = false
+  } catch {
+    // Optional integration, not a prerequisite for displaying subscriptions.
   }
 }
 
@@ -1658,25 +1566,12 @@ function applyExtConfig(cfg: RSSExternalSourcesConfig) {
     testing: false,
     health: null,
   }))
-  extForm.cms_enabled = Boolean(cfg.cms_enabled)
-  extForm.cms_mode = cfg.cms_mode === 'open_api' ? 'open_api' : cfg.cms_forward_url || cfg.cms_mode === 'wecom_forward' ? 'wecom_forward' : 'open_api'
-  extForm.cms_url = cfg.cms_url || ''
-  extSavedTokens.cms = Boolean(cfg.cms_token)
-  extForm.cms_token = ''
-  extForm.cms_forward_url = cfg.cms_forward_url || ''
-  extForm.cms_wecom_corp_id = cfg.cms_wecom_corp_id || ''
-  extSavedTokens.cmsWeComToken = Boolean(cfg.cms_wecom_token)
-  extForm.cms_wecom_token = ''
-  extSavedTokens.cmsWeComAESKey = Boolean(cfg.cms_wecom_aes_key)
-  extForm.cms_wecom_aes_key = ''
-  extForm.cms_auto_sync_enabled = Boolean(cfg.cms_auto_sync_enabled)
-  extForm.cms_jellyfin_url = cfg.cms_jellyfin_url || ''
-  extSavedTokens.cmsJFKey = Boolean(cfg.cms_jellyfin_api_key)
-  extForm.cms_jellyfin_api_key = ''
+  cms.apply(cfg)
   cmsEnabledSaved.value = Boolean(cfg.cms_enabled && (cfg.cms_forward_url || cfg.cms_url))
 }
 
 async function saveExternalConfig() {
+  if (!sourcesReady.value) return
   extSaving.value = true
   try {
     const customFeedsPayload: RSSCustomFeed[] = extCustomFeeds.value
@@ -1696,17 +1591,7 @@ async function saveExternalConfig() {
       tg_channels: splitKeywords(extForm.tg_channels_text),
       custom_feeds: customFeedsPayload,
       ad_block_words: splitKeywords(extForm.ad_block_text),
-      cms_enabled: extForm.cms_enabled,
-      cms_mode: extForm.cms_mode,
-      cms_url: extForm.cms_url.trim(),
-      cms_token: extForm.cms_token.trim() || (extSavedTokens.cms ? '********' : ''),
-      cms_forward_url: extForm.cms_forward_url.trim(),
-      cms_wecom_corp_id: extForm.cms_wecom_corp_id.trim(),
-      cms_wecom_token: extForm.cms_wecom_token.trim() || (extSavedTokens.cmsWeComToken ? '********' : ''),
-      cms_wecom_aes_key: extForm.cms_wecom_aes_key.trim() || (extSavedTokens.cmsWeComAESKey ? '********' : ''),
-      cms_auto_sync_enabled: extForm.cms_auto_sync_enabled,
-      cms_jellyfin_url: extForm.cms_jellyfin_url.trim(),
-      cms_jellyfin_api_key: extForm.cms_jellyfin_api_key.trim() || (extSavedTokens.cmsJFKey ? '********' : ''),
+      ...cms.payload(),
     })
     applyExtConfig(saved)
     const srcRes = await rssApi.sources()
@@ -1741,51 +1626,6 @@ async function testPanSouConn() {
     reportError(err, '检测 PanSou 连通失败')
   } finally {
     panSouChecking.value = false
-  }
-}
-
-async function testCMSConn() {
-  cmsChecking.value = true
-  try {
-    const res = await rssApi.checkCMS({
-      mode: extForm.cms_mode,
-      url: extForm.cms_url.trim(),
-      token: extForm.cms_token.trim() || (extSavedTokens.cms ? '********' : ''),
-      forward_url: extForm.cms_forward_url.trim(),
-      wecom_corp_id: extForm.cms_wecom_corp_id.trim(),
-      wecom_token: extForm.cms_wecom_token.trim() || (extSavedTokens.cmsWeComToken ? '********' : ''),
-      wecom_aes_key: extForm.cms_wecom_aes_key.trim() || (extSavedTokens.cmsWeComAESKey ? '********' : ''),
-    })
-    cmsHealth.value = res
-    if (res.ok) {
-      pushToast(res.message || 'CMS 连通正常', 'ok')
-    } else {
-      pushToast(`CMS 连接失败：${res.error || '未知错误'}`, 'danger')
-    }
-  } catch (err) {
-    reportError(err, '检测 CMS 连通失败')
-  } finally {
-    cmsChecking.value = false
-  }
-}
-
-async function testCMSJellyfinConn() {
-  cmsJFChecking.value = true
-  try {
-    const res = await rssApi.checkCMSJellyfin({
-      url: extForm.cms_jellyfin_url.trim(),
-      api_key: extForm.cms_jellyfin_api_key.trim() || (extSavedTokens.cmsJFKey ? '********' : ''),
-    })
-    cmsJFHealth.value = res
-    if (res.ok) {
-      pushToast(res.message || 'CMS Jellyfin 连通正常', 'ok')
-    } else {
-      pushToast(`CMS Jellyfin 连接失败：${res.error || '未知错误'}`, 'danger')
-    }
-  } catch (err) {
-    reportError(err, '检测 CMS Jellyfin 连通失败')
-  } finally {
-    cmsJFChecking.value = false
   }
 }
 
@@ -1935,6 +1775,10 @@ async function searchAsNewTitle() {
 }
 
 async function runSearch() {
+  if (!sourcesReady.value) {
+    pushToast(sourcesError.value ? '请先重试加载检索源' : '正在读取检索源，请稍候', 'info')
+    return
+  }
   const q = workbench.query.trim()
   if (!q && !workbench.custom_url.trim() && !hasSelectedCustomFeed.value) {
     pushToast('请输入剧名/片名关键字、勾选常驻自定义 RSS 源，或填写自定义 RSS 链接', 'warn')
@@ -2210,6 +2054,7 @@ async function openSaveDrawer() {
 }
 
 async function saveSubscription() {
+  if (!sourcesReady.value) return
   savingSub.value = true
   try {
     if (editingSubId.value) {
@@ -2295,13 +2140,10 @@ async function saveSubscription() {
       showSaveDrawer.value = false
       selectedHashes.value = []
     }
-    const listRes = await rssApi.listSubscriptions()
-    subscriptions.value = listRes.items || []
+    await loadSubscriptions()
     if (subscriptions.value.length > 0) {
       panelMode.value = 'subs'
-      if (subscribingSubs.value.length > 0) subStatusTab.value = 'subscribing'
-      else if (incompleteSubs.value.length > 0) subStatusTab.value = 'incomplete'
-      else if (completedSubs.value.length > 0) subStatusTab.value = 'completed'
+      selectedTab.value = undefined
     }
   } catch (err) {
     reportError(err, editingSubId.value ? '更新 RSS 订阅失败' : '创建 RSS 订阅失败')
@@ -2361,12 +2203,19 @@ function cancelEditSub(resetBinding = false) {
   }
 }
 
+function applySavedSubscription(saved: RSSSubscription) {
+  invalidateList()
+  const current = subscriptions.value.find(s => s.id === saved.id)
+  if (current) Object.assign(current, saved)
+  void loadSubscriptions()
+}
+
 async function toggleSubEnabled(sub: RSSSubscription) {
   busyId.value = sub.id
   try {
     const res = await rssApi.updateSubscription(sub.id, { enabled: !sub.enabled })
-    Object.assign(sub, res.item)
-    pushToast(sub.enabled ? '已恢复定时追更' : '已暂停该 RSS 订阅', 'ok')
+    applySavedSubscription(res.item)
+    pushToast(res.item.enabled ? '已恢复定时追更' : '已暂停该 RSS 订阅', 'ok')
   } catch (err) {
     reportError(err, '切换状态失败')
   } finally {
@@ -2378,7 +2227,7 @@ async function changeSubInterval(sub: RSSSubscription, minutes: number) {
   busyId.value = sub.id
   try {
     const res = await rssApi.updateSubscription(sub.id, { interval_minutes: minutes })
-    Object.assign(sub, res.item)
+    applySavedSubscription(res.item)
     pushToast('已更新巡检周期', 'ok')
   } catch (err) {
     reportError(err, '更新巡检周期失败')
@@ -2398,8 +2247,7 @@ async function checkOneSub(sub: RSSSubscription) {
     } else {
       pushToast(`「${sub.name}」暂无新增资源`, 'info')
     }
-    const listRes = await rssApi.listSubscriptions()
-    subscriptions.value = listRes.items || []
+    await loadSubscriptions()
     if (detailSubId.value === sub.id) {
       await loadSubHistory(sub.id)
     }
@@ -2423,8 +2271,7 @@ async function backfillSub(sub: RSSSubscription) {
     } else {
       pushToast(`「${sub.name}」暂未检索到可补齐的新可用链接`, 'info')
     }
-    const listRes = await rssApi.listSubscriptions()
-    subscriptions.value = listRes.items || []
+    await loadSubscriptions()
     if (detailSubId.value === sub.id) {
       await loadSubHistory(sub.id)
     }
@@ -2443,8 +2290,7 @@ async function checkAllSubs() {
       `全部巡检完成：已查 ${res.checked} 项，命中 ${res.updated} 项，提交离线 ${res.submitted} 条`,
       res.failed > 0 ? 'warn' : 'ok',
     )
-    const listRes = await rssApi.listSubscriptions()
-    subscriptions.value = listRes.items || []
+    await loadSubscriptions()
   } catch (err) {
     reportError(err, '批量巡检失败')
   } finally {
@@ -2460,8 +2306,7 @@ async function triggerSyncOffline() {
       `离线同步完成：检查 ${res.checked} 条，触发自动整理 ${res.queued_jobs} 条，已完成整理 ${res.organized} 条`,
       res.failed > 0 ? 'warn' : 'ok',
     )
-    const listRes = await rssApi.listSubscriptions()
-    subscriptions.value = listRes.items || []
+    await loadSubscriptions()
     const activeId = detailSubId.value
     if (activeId) {
       await loadSubHistory(activeId)
@@ -2478,6 +2323,7 @@ async function removeSub(sub: RSSSubscription) {
   busyId.value = sub.id
   try {
     await rssApi.deleteSubscription(sub.id)
+    invalidateList()
     subscriptions.value = subscriptions.value.filter(i => i.id !== sub.id)
     if (detailSubId.value === sub.id) detailSubId.value = ''
     if (editingSubId.value === sub.id) editingSubId.value = ''
@@ -2489,15 +2335,30 @@ async function removeSub(sub: RSSSubscription) {
   }
 }
 
-async function loadSubHistory(subID: string) {
-  historyLoading.value = true
+let historyRequest: AbortController | undefined
+watch(detailSubId, () => {
+  historyRequest?.abort()
+  historyRequest = undefined
+  historyLoading.value = false
+  historyItems.value = []
+}, { flush: 'sync' })
+
+async function loadSubHistory(subID: string, silent = false) {
+  if (configRequest.signal.aborted || detailSubId.value !== subID || (silent && historyRequest)) return
+  historyRequest?.abort()
+  const current = new AbortController()
+  historyRequest = current
+  if (!silent) historyLoading.value = true
   try {
-    const res = await rssApi.listItems(subID, 200)
-    historyItems.value = res.items || []
+    const res = await rssApi.listItems(subID, 200, current.signal)
+    if (!current.signal.aborted) historyItems.value = res.items || []
   } catch (err) {
-    reportError(err, '读取订阅历史记录失败')
+    if (!silent && !current.signal.aborted) reportError(err, '读取订阅历史记录失败')
   } finally {
-    historyLoading.value = false
+    if (historyRequest === current) {
+      historyRequest = undefined
+      historyLoading.value = false
+    }
   }
 }
 
@@ -2512,6 +2373,8 @@ function itemBadge(status: RSSItemRecord['status']): { status: string; label: st
       return { status: 'running', label: '115 离线中' }
     case 'completed':
       return { status: 'info', label: '已离线' }
+    case 'qb_handed_off':
+      return { status: 'info', label: '已转交 qB' }
     case 'failed':
       return { status: 'failed', label: '失败' }
     default:
@@ -2534,6 +2397,7 @@ async function consumeRouteIntent() {
   const qSubId = (route.query.sub_id || '').trim()
 
   if (qSubId) {
+    if (!listReady.value) return
     clearRouteQuery()
     emit('update:topMode', 'rss')
     panelMode.value = 'subs'
@@ -2546,6 +2410,7 @@ async function consumeRouteIntent() {
   }
 
   if (qMode === 'raw') {
+    if (!sourcesReady.value) return
     emit('update:topMode', 'rss')
     editingSubId.value = ''
     panelMode.value = 'search'
@@ -2567,26 +2432,29 @@ async function consumeRouteIntent() {
   }
 }
 
-watch(
-  () => [route.query.mode, route.query.q, route.query.sub_id] as const,
-  ([m, , s]) => {
-    if (m === 'raw' || s) {
-      void consumeRouteIntent()
-    }
-  },
-)
+watch([() => route.query, listReady, sourcesReady], () => void consumeRouteIntent())
 
-onMounted(() => {
-  window.addEventListener('keydown', onKeydown)
-  window.addEventListener('click', closeHeaderMenus)
-  void loadInitial().then(() => consumeRouteIntent())
+// These actions only exist in the search workbench. Viewing a subscription
+// should not spend two browser connections loading unrelated integrations.
+let integrationsRequested = false
+watch(() => props.topMode === 'rss' && panelMode.value === 'search', visible => {
+  if (!visible || integrationsRequested) return
+  integrationsRequested = true
+  void loadWeComApps()
   void qbApi
-    .getConfig()
+    .getConfig(configRequest.signal)
     .then(cfg => {
       qbEnabledSaved.value = Boolean(cfg.enabled && cfg.url)
       qbTagSaved.value = cfg.tag || '115-direct'
     })
     .catch(() => {})
+}, { immediate: true })
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
+  window.addEventListener('click', closeHeaderMenus)
+  void loadSubscriptions()
+  void loadSources()
 })
 </script>
 
@@ -2630,7 +2498,7 @@ onMounted(() => {
       </div>
 
       <div class="page-actions rss-top-actions" @click.stop>
-        <button type="button" class="btn btn-sm" @click="openExtDrawer('rss')">
+        <button type="button" class="btn btn-sm" :disabled="!sourcesReady" @click="openExtDrawer('rss')">
           <Settings2 :size="13" />
           <span>外部源</span>
           <span v-if="enabledCustomFeedCount > 0" class="seg-cnt num">{{ enabledCustomFeedCount }}</span>
@@ -2678,6 +2546,7 @@ onMounted(() => {
               type="button"
               class="hdr-drop-item"
               role="menuitem"
+              :disabled="!sourcesReady"
               @click="openExtDrawer('webhook')"
             >
               <Webhook :size="14" />
@@ -2708,6 +2577,11 @@ onMounted(() => {
           </div>
         </div>
       </div>
+    </div>
+
+    <div v-if="sourcesError" role="alert" class="sub-notice">
+      检索源配置读取失败
+      <button type="button" class="btn btn-sm" @click="loadSources">重新加载检索源</button>
     </div>
 
     <!-- 115 Fixed Share Subscriptions Slot -->
@@ -3617,7 +3491,7 @@ onMounted(() => {
 
             <div class="modal-footer">
               <button type="button" class="btn btn-ghost btn-sm" @click="showSaveDrawer = false">取消</button>
-              <button type="button" class="btn btn-primary" :disabled="!canWrite || savingSub" @click="saveSubscription">
+              <button type="button" class="btn btn-primary" :disabled="!sourcesReady || !canWrite || savingSub" @click="saveSubscription">
                 <RefreshCw v-if="savingSub" :size="14" class="spin" />
                 <Check v-else :size="14" />
                 {{ savingSub ? '保存中…' : editingSubId ? '确认更新订阅' : '确认保存追更订阅' }}
@@ -3640,7 +3514,7 @@ onMounted(() => {
             @click="subStatusTab = 'subscribing'"
           >
             <span>订阅中</span>
-            <span class="tab-pill num">{{ subscribingSubs.length }}</span>
+            <span class="tab-pill num">{{ loadingSubs ? '–' : subscribingSubs.length }}</span>
           </button>
           <button
             type="button"
@@ -3650,7 +3524,7 @@ onMounted(() => {
             @click="subStatusTab = 'incomplete'"
           >
             <span>未完成</span>
-            <span class="tab-pill num" :class="{ warn: incompleteSubs.length > 0 }">{{ incompleteSubs.length }}</span>
+            <span class="tab-pill num" :class="{ warn: incompleteSubs.length > 0 }">{{ loadingSubs ? '–' : incompleteSubs.length }}</span>
           </button>
           <button
             type="button"
@@ -3660,7 +3534,7 @@ onMounted(() => {
             @click="subStatusTab = 'completed'"
           >
             <span>已完成</span>
-            <span class="tab-pill num done">{{ completedSubs.length }}</span>
+            <span class="tab-pill num done">{{ loadingSubs ? '–' : completedSubs.length }}</span>
           </button>
         </div>
         <div class="sub-toolbar-right">
@@ -3698,6 +3572,14 @@ onMounted(() => {
             <Trash2 :size="13" /> 清空已完成 ({{ completedSubs.length }})
           </button>
         </div>
+      </div>
+
+      <div v-if="listError" role="alert" class="sub-notice">
+        {{ listError }}
+        <button type="button" class="btn btn-sm" @click="loadSubscriptions()">重试</button>
+      </div>
+      <div v-if="subStatusTab === 'incomplete'" class="sub-notice">
+        这里列出已播缺集、抓取失败、巡检异常或暂停的订阅。仅缺刚播出的最新一集且无异常时，48 小时内仍在「订阅中」。历史失效链接不单独算缺集。
       </div>
 
       <!-- POSTER CARD WALL VIEW -->
@@ -3948,7 +3830,10 @@ onMounted(() => {
       </div>
 
       <!-- EMPTY STATE PER TAB -->
-      <div v-else-if="!loadingSubs" class="empty-state" style="padding: 36px 16px">
+      <div v-else-if="loadingSubs" class="empty-state" role="status">
+        <RefreshCw class="spin" :size="18" /> 正在读取追更进度…
+      </div>
+      <div v-else-if="!listError" class="empty-state" style="padding: 36px 16px">
         <Rss :size="24" />
         <template v-if="subSearchQuery.trim()">
           <strong>未找到匹配「{{ subSearchQuery.trim() }}」的订阅</strong>
@@ -3959,11 +3844,11 @@ onMounted(() => {
         </template>
         <template v-else>
           <strong v-if="subStatusTab === 'subscribing'">当前没有进行中的追更订阅</strong>
-          <strong v-else-if="subStatusTab === 'incomplete'">太棒了，当前没有缺集或异常的未完成订阅</strong>
+          <strong v-else-if="subStatusTab === 'incomplete'">当前没有需要处理的订阅</strong>
           <strong v-else>暂无已完成订阅</strong>
           <span v-if="subStatusTab === 'completed'">剧集在 TMDB 完结且全集入库后，会自动归档到这里（也可以在详情里手动标记完成）。</span>
-          <span v-else>点击右上角「新增追更」即可搜索片名并一键开启追更。</span>
-          <button v-if="subStatusTab !== 'completed'" type="button" class="btn btn-primary btn-sm" style="margin-top: 8px" @click="navigateTo('discover')">
+          <span v-else-if="subStatusTab === 'subscribing'">点击右上角「新增追更」即可搜索片名并一键开启追更。</span>
+          <button v-if="subStatusTab === 'subscribing'" type="button" class="btn btn-primary btn-sm" style="margin-top: 8px" @click="navigateTo('discover')">
             <Plus :size="13" /> 去发现页新增追更
           </button>
         </template>
@@ -4133,130 +4018,12 @@ onMounted(() => {
             <!-- Tab 3: CMS Push -->
             <template v-else-if="extDrawerTab === 'cms'">
               <div class="ext-config-head">
-                <strong>Cloud Media Sync (CMS) 转存目标</strong>
-                <button type="button" class="btn btn-sm" :disabled="cmsChecking" @click="testCMSConn">
-                  <RefreshCw v-if="cmsChecking" :size="13" class="spin" />
-                  {{ cmsChecking ? '测试中…' : '测试连通' }}
+                <strong>CMS 自动同步</strong>
+                <button v-if="isAdmin" type="button" class="btn btn-sm" @click="navigateTo('settings', 'cms-sync', { panel: 'history' })">
+                  同步记录与重试
                 </button>
               </div>
-              <span v-if="cmsHealth" class="chip" :class="cmsHealth.ok ? 'ok-chip' : 'warn-chip'" style="align-self: flex-start">
-                {{ cmsHealth.ok ? cmsHealth.message : `连接异常：${cmsHealth.error}` }}
-              </span>
-              <label class="check-inline">
-                <input v-model="extForm.cms_enabled" type="checkbox" :disabled="!canWrite" />
-                启用「一键转存到 CMS」按钮与订阅自动投递
-              </label>
-              <div class="view-seg" style="align-self: flex-start">
-                <button
-                  type="button"
-                  class="view-seg-btn"
-                  :class="{ active: extForm.cms_mode === 'wecom_forward' }"
-                  @click="extForm.cms_mode = 'wecom_forward'"
-                >
-                  企微加密转发（兼容 V2）
-                </button>
-                <button
-                  type="button"
-                  class="view-seg-btn"
-                  :class="{ active: extForm.cms_mode === 'open_api' }"
-                  @click="extForm.cms_mode = 'open_api'"
-                >
-                  CMS Open API
-                </button>
-              </div>
-
-              <template v-if="extForm.cms_mode === 'wecom_forward'">
-                <label class="field">
-                  <span class="field-label">CMS 企微转发地址（FORWARD_URL）</span>
-                  <input v-model="extForm.cms_forward_url" class="input mono" placeholder="http://qise.vip:9527/api/wx/message?source=wx" :disabled="!canWrite" />
-                </label>
-                <label class="field">
-                  <span class="field-label">CMS 企业微信 CorpID（WECOM_CORP_ID）</span>
-                  <input v-model="extForm.cms_wecom_corp_id" class="input mono" placeholder="wwxxxxxxxxxxxxxxxx" :disabled="!canWrite" />
-                </label>
-                <label class="field">
-                  <span class="field-label">
-                    CMS 企微签名 Token（WECOM_TOKEN）
-                    <span v-if="extSavedTokens.cmsWeComToken" class="chip accent" style="margin-left: 6px">已保存</span>
-                  </span>
-                  <input
-                    v-model="extForm.cms_wecom_token"
-                    type="password"
-                    class="input mono"
-                    :placeholder="extSavedTokens.cmsWeComToken ? '留空保持已保存 Token' : 'CMS 企微回调 Token'"
-                    :disabled="!canWrite"
-                  />
-                </label>
-                <label class="field">
-                  <span class="field-label">
-                    CMS 企微 EncodingAESKey（43 位密钥）
-                    <span v-if="extSavedTokens.cmsWeComAESKey" class="chip accent" style="margin-left: 6px">已保存</span>
-                  </span>
-                  <input
-                    v-model="extForm.cms_wecom_aes_key"
-                    type="password"
-                    class="input mono"
-                    :placeholder="extSavedTokens.cmsWeComAESKey ? '留空保持已保存密钥' : '43 位 EncodingAESKey'"
-                    :disabled="!canWrite"
-                  />
-                </label>
-              </template>
-              <template v-else>
-                <label class="field">
-                  <span class="field-label">CMS 服务地址（/api/cloud/add_share_down_by_token）</span>
-                  <input v-model="extForm.cms_url" class="input mono" placeholder="http://192.168.31.xxx:9527" :disabled="!canWrite" />
-                </label>
-                <label class="field">
-                  <span class="field-label">
-                    CMS_API_TOKEN（默认 cloud_media_sync）
-                    <span v-if="extSavedTokens.cms" class="chip accent" style="margin-left: 6px">已保存</span>
-                  </span>
-                  <input
-                    v-model="extForm.cms_token"
-                    type="password"
-                    class="input mono"
-                    :placeholder="extSavedTokens.cms ? '留空保持已保存 Token' : 'cloud_media_sync'"
-                    :disabled="!canWrite"
-                  />
-                </label>
-              </template>
-
-              <div class="cms-push-divider">
-                <div class="ext-config-head" style="margin-bottom: 6px">
-                  <strong>入库后自动同步缺失内容到 CMS（Jellyfin 校验）</strong>
-                  <button type="button" class="btn btn-sm" :disabled="cmsJFChecking" @click="testCMSJellyfinConn">
-                    <RefreshCw v-if="cmsJFChecking" :size="13" class="spin" />
-                    {{ cmsJFChecking ? '测试中…' : '测试 Jellyfin' }}
-                  </button>
-                </div>
-                <span v-if="cmsJFHealth" class="chip" :class="cmsJFHealth.ok ? 'ok-chip' : 'warn-chip'" style="align-self: flex-start; margin-bottom: 8px">
-                  {{ cmsJFHealth.ok ? cmsJFHealth.message : `连接异常：${cmsJFHealth.error}` }}
-                </span>
-                <label class="check-inline" style="margin-bottom: 8px">
-                  <input v-model="extForm.cms_auto_sync_enabled" type="checkbox" :disabled="!canWrite || !extForm.cms_enabled" />
-                  非订阅的手动任务（转存/qB/上传）也自动同步给 CMS（订阅本身可在详情抽屉单独选「双端同步」）
-                </label>
-                <p class="field-help" style="margin-bottom: 10px">
-                  115 分享转存直接转发原分享链接（失效时自动兜底）；qB / 磁力 / PT / GM-Team 等无原链来源会将本次新增缺集<strong>一次打包</strong>生成 <strong>1 天有效</strong>的 115 分享链接推给 CMS（24h 内同集不重复推送）。
-                </p>
-                <label class="field" style="margin-bottom: 10px">
-                  <span class="field-label">CMS 目标 Jellyfin 地址</span>
-                  <input v-model="extForm.cms_jellyfin_url" class="input mono" placeholder="http://192.168.31.xxx:8096" :disabled="!canWrite" />
-                </label>
-                <label class="field">
-                  <span class="field-label">
-                    CMS 目标 Jellyfin API Key
-                    <span v-if="extSavedTokens.cmsJFKey" class="chip accent" style="margin-left: 6px">已保存</span>
-                  </span>
-                  <input
-                    v-model="extForm.cms_jellyfin_api_key"
-                    type="password"
-                    class="input mono"
-                    :placeholder="extSavedTokens.cmsJFKey ? '留空保持已保存 API Key' : '在 CMS 的 Jellyfin 控制台创建 API 密钥'"
-                    :disabled="!canWrite"
-                  />
-                </label>
-              </div>
+              <CMSPushFields :cms="cms" :disabled="!canWrite || extSaving" compact />
             </template>
 
             <!-- Tab 4: External Webhook Slot -->
@@ -4283,6 +4050,7 @@ onMounted(() => {
       <RssSubscriptionDrawer
         v-if="detailSub"
         :sub="detailSub"
+        :sources-ready="sourcesReady"
         :sources="builtinSources"
         :default-source-ids="defaultSourceIds"
         :cms-enabled="cmsEnabledSaved"
@@ -5083,12 +4851,6 @@ onMounted(() => {
   gap: 8px;
   margin-bottom: 10px;
   font-size: 13px;
-}
-
-.cms-push-divider {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px dashed var(--border-subtle);
 }
 
 .custom-feeds-empty {
@@ -6280,6 +6042,12 @@ onMounted(() => {
   gap: 14px;
 }
 
+.sub-notice {
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
 .sub-tabs-header {
   display: flex;
   align-items: center;
@@ -6408,6 +6176,7 @@ onMounted(() => {
 
 .poster-card {
   display: flex;
+  min-width: 0;
   gap: 12px;
   padding: 12px;
   border-radius: var(--radius-md);
@@ -6811,10 +6580,17 @@ onMounted(() => {
     grid-template-columns: 1fr;
   }
   .poster-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .poster-card-top {
+    flex-wrap: wrap;
+    gap: 4px;
   }
   .compact-sub-row {
     flex-wrap: wrap;
+  }
+  .compact-sub-meta {
+    white-space: normal;
   }
   .compact-prog {
     width: 100%;

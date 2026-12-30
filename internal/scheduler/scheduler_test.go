@@ -107,3 +107,56 @@ func TestSchedulerConfigurePersistAndTrigger(t *testing.T) {
 	}
 	t.Fatalf("jobs did not reach final status: %+v", s.List())
 }
+
+func TestLookbackSchedule(t *testing.T) {
+	st := testStore(t)
+	ran := make(chan int, 1)
+	spec := JobSpec{
+		ID: "recent", DefaultEnabled: true, DefaultInterval: 360, DefaultLookbackDays: 30,
+		RunWithLookback: func(_ context.Context, days int) (string, error) { ran <- days; return "done", nil },
+	}
+	s := New(st)
+	s.Register(spec)
+	s.Register(JobSpec{ID: "other"})
+	ctx := t.Context()
+	if status := s.List()[0]; status.LookbackDays != 30 || status.IntervalMinutes != 360 || status.NextRunAt == nil {
+		t.Fatal(status)
+	}
+	off, iv, days := false, 720, 14
+	for _, bad := range []int{0, 366, -1} {
+		if _, err := s.ConfigureWindow(ctx, "recent", &off, &iv, &bad); err == nil || !s.List()[0].Enabled {
+			t.Fatal("invalid range changed schedule")
+		}
+	}
+	if _, err := s.ConfigureWindow(ctx, "other", nil, nil, &days); err == nil {
+		t.Fatal("accepted unsupported window")
+	}
+	if _, err := s.ConfigureWindow(ctx, "recent", &off, &iv, &days); err != nil {
+		t.Fatal(err)
+	}
+	again := New(st)
+	again.Register(spec)
+	again.loadSaved(ctx)
+	if status := again.List()[0]; status.Enabled || status.NextRunAt != nil || status.IntervalMinutes != iv || status.LookbackDays != days {
+		t.Fatal(status)
+	}
+	again.tick(time.Now().Add(24 * time.Hour))
+	select {
+	case <-ran:
+		t.Fatal("paused job ran")
+	default:
+	}
+	on := true
+	if _, err := again.Configure(ctx, "recent", &on, nil); err != nil {
+		t.Fatal(err)
+	}
+	again.tick(time.Now().Add(24 * time.Hour))
+	select {
+	case got := <-ran:
+		if got != days {
+			t.Fatal(got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("not triggered")
+	}
+}

@@ -11,7 +11,7 @@ func TestPlaybackNoticeConsecutiveFailures(t *testing.T) {
 	got := make(chan string, 3)
 	g := &Gateway{OnAlert: func(_ context.Context, cat, key, title, body string) { got <- cat + " " + title + "\n" + body }}
 	for _, mode := range []string{"link_failed", "link_failed", "cdn_redirect", "link_failed", "link_failed", "link_failed"} {
-		g.trackDeliveryAlert(mode, "Infuse", "link_resolve")
+		g.trackDeliveryAlert("file", "ua", mode, "Infuse", linkResult{Stage: "link_resolve"}, time.Now())
 	}
 	select {
 	case msg := <-got:

@@ -30,6 +30,32 @@ type presenceCacheEntry struct {
 	at    time.Time
 }
 
+type presenceItem struct {
+	ID                string            `json:"Id"`
+	ProviderIds       map[string]string `json:"ProviderIds"`
+	IsVirtualItem     bool              `json:"IsVirtualItem"`
+	LocationType      string            `json:"LocationType"`
+	ParentIndexNumber int               `json:"ParentIndexNumber"`
+	IndexNumber       int               `json:"IndexNumber"`
+	IndexNumberEnd    int               `json:"IndexNumberEnd"`
+}
+
+// A login/error document returned with HTTP 200, or a partial library, is
+// not proof of absence. Never authorize a new share on that basis.
+func (c *Client) presenceItems(ctx context.Context, cfg Config, path string) ([]presenceItem, error) {
+	var doc struct {
+		Items            []presenceItem `json:"Items"`
+		TotalRecordCount int            `json:"TotalRecordCount"`
+	}
+	if err := c.fetchJSON(ctx, cfg, path, &doc); err != nil {
+		return nil, err
+	}
+	if doc.Items == nil || doc.TotalRecordCount > len(doc.Items) {
+		return nil, fmt.Errorf("Jellyfin 返回的媒体清单不完整")
+	}
+	return doc.Items, nil
+}
+
 // CountsSummary captures high-level library counts from Jellyfin /Items/Counts.
 type CountsSummary struct {
 	MovieCount   int `json:"MovieCount"`
@@ -104,17 +130,13 @@ func (c *Client) PresenceByTMDB(ctx context.Context, kind string, tmdbID int64) 
 
 	for _, prefix := range prefixes {
 		if kind == "movie" {
-			var doc struct {
-				Items []struct {
-					ProviderIds map[string]string `json:"ProviderIds"`
-				} `json:"Items"`
-			}
-			path := prefix + "?IncludeItemTypes=Movie&Recursive=true&Fields=ProviderIds"
-			if err := c.fetchJSON(qCtx, cfg, path, &doc); err != nil {
+			path := prefix + "?IncludeItemTypes=Movie&Recursive=true&Fields=ProviderIds&IsVirtualItem=false"
+			movies, err := c.presenceItems(qCtx, cfg, path)
+			if err != nil {
 				return PresenceState{Configured: true, Reachable: false, Error: err.Error()}
 			}
-			for _, it := range doc.Items {
-				if providerIDMatchesTMDB(it.ProviderIds, targetTMDB) {
+			for _, it := range movies {
+				if !it.IsVirtualItem && !strings.EqualFold(it.LocationType, "Virtual") && providerIDMatchesTMDB(it.ProviderIds, targetTMDB) {
 					state.HasMovie = true
 					break
 				}
@@ -126,34 +148,23 @@ func (c *Client) PresenceByTMDB(ctx context.Context, kind string, tmdbID int64) 
 		}
 
 		// TV: locate matching Series by explicit ProviderIds["Tmdb"].
-		var seriesDoc struct {
-			Items []struct {
-				ID          string            `json:"Id"`
-				ProviderIds map[string]string `json:"ProviderIds"`
-			} `json:"Items"`
-		}
 		sPath := prefix + "?IncludeItemTypes=Series&Recursive=true&Fields=ProviderIds"
-		if err := c.fetchJSON(qCtx, cfg, sPath, &seriesDoc); err != nil {
+		series, err := c.presenceItems(qCtx, cfg, sPath)
+		if err != nil {
 			return PresenceState{Configured: true, Reachable: false, Error: err.Error()}
 		}
-		for _, s := range seriesDoc.Items {
+		for _, s := range series {
 			sid := strings.TrimSpace(s.ID)
 			if sid == "" || !providerIDMatchesTMDB(s.ProviderIds, targetTMDB) {
 				continue
 			}
-			var epDoc struct {
-				Items []struct {
-					ParentIndexNumber int `json:"ParentIndexNumber"`
-					IndexNumber       int `json:"IndexNumber"`
-					IndexNumberEnd    int `json:"IndexNumberEnd"`
-				} `json:"Items"`
-			}
-			ePath := prefix + "?ParentId=" + sid + "&IncludeItemTypes=Episode&Recursive=true"
-			if err := c.fetchJSON(qCtx, cfg, ePath, &epDoc); err != nil {
+			ePath := prefix + "?ParentId=" + sid + "&IncludeItemTypes=Episode&Recursive=true&IsVirtualItem=false"
+			episodes, err := c.presenceItems(qCtx, cfg, ePath)
+			if err != nil {
 				return PresenceState{Configured: true, Reachable: false, Error: err.Error()}
 			}
-			for _, ep := range epDoc.Items {
-				if ep.ParentIndexNumber <= 0 || ep.IndexNumber <= 0 {
+			for _, ep := range episodes {
+				if ep.IsVirtualItem || strings.EqualFold(ep.LocationType, "Virtual") || ep.ParentIndexNumber <= 0 || ep.IndexNumber <= 0 {
 					continue
 				}
 				end := ep.IndexNumberEnd

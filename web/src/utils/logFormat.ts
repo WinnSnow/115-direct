@@ -45,11 +45,15 @@ const MODE_LABELS: Record<string, string> = {
   proxy: '代理转发',
   authorization_failed: '鉴权未通过',
   link_failed: '直链获取失败',
+  link_backoff: '直链暂缓重试',
   media_not_found: '媒体不存在',
 }
 
 const STAGE_LABELS: Record<string, string> = {
   redirect_ready: '直链已就绪',
+  link_resolve: '获取直链',
+  link_backoff: '等待重试',
+  cdn_probe: '直链连通性检查',
   backend_origin_mismatch: '请求来源校验未通过',
   backend_signature_invalid: '签名校验未通过',
   login_required: '缺少登录凭证',
@@ -114,19 +118,21 @@ export function formatLogMessage(log: AuditLog): FormattedLog {
   if (!raw) return { summary: '-', raw, translated: false }
 
   // 1. playback events (cdn_redirect / authorization_failed / proxy / link_failed / media_not_found)
-  const playbackModeMatch = raw.match(/^(cdn_redirect|authorization_failed|link_failed|proxy|media_not_found)\s+/)
+  const playbackModeMatch = raw.match(/^(cdn_redirect|authorization_failed|link_failed|link_backoff|proxy|media_not_found)\s+/)
   if (playbackModeMatch) {
     const modeKey = playbackModeMatch[1]
     const kv = parseKV(raw)
     const media = formatMediaDisplay(log, kv.media)
-    const client = formatClient(kv.client)
+    const client = formatClient(raw.match(/ client=(.*?) status=/)?.[1] || kv.client)
+    const reason = raw.match(/ (?:首次失败|原因)：.+$/)?.[0].trim()
+    const detail = [kv.cdn && `115 CDN 节点：${kv.cdn}`, reason].filter(Boolean).join(' · ') || undefined
     const status = kv.status || ''
     if (modeKey === 'cdn_redirect') {
       const ok = status === '302' || status === '200'
       const summary = ok
         ? `直链播放放行：${media}（客户端：${client}，HTTP ${status || '302'}）`
         : `直链播放异常：${media}（客户端：${client}，HTTP ${status}）`
-      return { summary, detail: kv.cdn ? `115 CDN 节点：${kv.cdn}` : undefined, raw, translated: true }
+      return { summary, detail, raw, translated: true }
     }
     if (modeKey === 'authorization_failed') {
       const reason = STAGE_LABELS[kv.stage] || kv.stage || '鉴权未通过'
@@ -142,7 +148,7 @@ export function formatLogMessage(log: AuditLog): FormattedLog {
     const extras = [client !== '未知客户端' ? `客户端：${client}` : '', stageText, status ? `HTTP ${status}` : ''].filter(Boolean).join('，')
     return {
       summary: `${modeText}：${media}${extras ? `（${extras}）` : ''}`,
-      detail: kv.cdn ? `115 CDN 节点：${kv.cdn}` : undefined,
+      detail,
       raw,
       translated: true,
     }

@@ -19,6 +19,7 @@ import {
   LogOut,
   Menu,
   Moon,
+  RadioTower,
   RefreshCw,
   Search,
   Settings,
@@ -33,8 +34,11 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { organizeApi } from '../api/endpoints'
 import type { ExecutionStep } from '../api/types'
 import { navigateTo, route, type RouteSection } from '../router'
-import { appStore, canWrite, pushToast, refreshGlobalSummary, reportError, signOut, toggleSidebar, toggleTheme } from '../stores/app'
+import { appStore, canWrite, isAdmin, pushToast, refreshGlobalSummary, reportError, signOut, toggleSidebar, toggleTheme } from '../stores/app'
 import { formatDateTime, roleLabel } from '../utils/format'
+import ScrapeProgress from './ScrapeProgress.vue'
+
+const release = import.meta.env.VITE_RELEASE || 'Media NAS'
 
 interface NavItem {
   id: RouteSection
@@ -76,6 +80,7 @@ const navGroups: Array<{ title: string; items: NavItem[] }> = [
         badge: () => appStore.badges.waitingMatch + appStore.badges.pendingReviews + appStore.badges.failedExecutions,
         badgeTone: 'warn',
       },
+      { id: 'sources', label: '影视源', shortLabel: '影视源', group: '媒体链路' },
     ],
   },
   {
@@ -88,6 +93,9 @@ const navGroups: Array<{ title: string; items: NavItem[] }> = [
   },
 ]
 
+const visibleNavGroups = computed(() => navGroups.map(group => ({
+  ...group, items: group.items.filter(item => item.id !== 'sources' || isAdmin.value),
+})))
 const mobileTabIds: RouteSection[] = ['dashboard', 'discover', 'search', 'ingest', 'library', 'observability']
 const mobileTabs = navGroups.flatMap(group => group.items).filter(item => mobileTabIds.includes(item.id))
 const mobileDrawerOpen = ref(false)
@@ -118,6 +126,7 @@ function iconFor(id: RouteSection) {
     search: Search,
     ingest: ArrowDownToLine,
     library: FolderTree,
+    sources: RadioTower,
     policies: SlidersHorizontal,
     observability: Activity,
     settings: Settings,
@@ -232,12 +241,12 @@ onBeforeUnmount(() => {
         <span class="brand-mark"><Cloud :size="18" /></span>
         <div v-if="!appStore.sidebarCollapsed" class="brand-copy">
           <strong>115 Direct</strong>
-          <span>Media NAS</span>
+          <span>{{ release }}</span>
         </div>
       </div>
 
       <nav class="sidebar-nav">
-        <div v-for="group in navGroups" :key="group.title" class="nav-group">
+        <div v-for="group in visibleNavGroups" :key="group.title" class="nav-group">
           <div v-if="!appStore.sidebarCollapsed" class="nav-group-label">{{ group.title }}</div>
           <button
             v-for="item in group.items"
@@ -310,7 +319,7 @@ onBeforeUnmount(() => {
             <span class="brand-mark"><Cloud :size="18" /></span>
             <div class="brand-copy">
               <strong>115 Direct</strong>
-              <span>Media NAS</span>
+              <span>{{ release }}</span>
             </div>
           </div>
           <button type="button" class="btn btn-ghost btn-icon" aria-label="关闭菜单" @click="mobileDrawerOpen = false">
@@ -318,7 +327,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <nav class="sidebar-nav">
-          <div v-for="group in navGroups" :key="group.title" class="nav-group">
+          <div v-for="group in visibleNavGroups" :key="group.title" class="nav-group">
             <div class="nav-group-label">{{ group.title }}</div>
             <button
               v-for="item in group.items"
@@ -557,6 +566,7 @@ onBeforeUnmount(() => {
       </div>
 
       <main class="frost-content">
+        <ScrapeProgress />
         <slot />
       </main>
     </div>

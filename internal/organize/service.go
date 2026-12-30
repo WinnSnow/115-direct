@@ -40,24 +40,26 @@ type LibraryReconcileResult struct {
 }
 
 type Service struct {
-	Store         *store.Store
-	Pan           pan115.Provider
-	TMDB          *tmdb.Client
-	Secret        []byte
-	Defaults      DirectoryConfig
-	Refresh       func(context.Context) error
-	OnPublished   func(...string)
-	OnOrganized   func(ctx context.Context, job *store.TransferJob, details *tmdb.Details, media []store.MediaEntry)
-	Watched       func(ctx context.Context, kind string, tmdbID int64) store.WatchedState
-	Notify        func(context.Context, string, string)
-	Alert         func(ctx context.Context, category, dedupKey, title, body string)
-	queue         chan string
-	qbNoticeWake  chan struct{}
-	queueOverflow atomic.Bool
-	once          sync.Once
-	operationMu   sync.Mutex
-	shareMu       sync.Mutex
-	uploadQueueMu sync.Mutex
+	Store            *store.Store
+	Pan              pan115.Provider
+	TMDB             *tmdb.Client
+	Secret           []byte
+	Defaults         DirectoryConfig
+	Refresh          func(context.Context) error
+	RefreshRescraped func(context.Context, []string) (int, error)
+	OnPublished      func(...string)
+	OnOrganized      func(ctx context.Context, job *store.TransferJob, details *tmdb.Details, media []store.MediaEntry)
+	Watched          func(ctx context.Context, kind string, tmdbID int64) store.WatchedState
+	Notify           func(context.Context, string, string)
+	Alert            func(ctx context.Context, category, dedupKey, title, body string)
+	queue            chan string
+	qbNoticeWake     chan struct{}
+	queueOverflow    atomic.Bool
+	activeScrape     atomic.Pointer[ScrapeProgress]
+	once             sync.Once
+	operationMu      sync.Mutex
+	shareMu          sync.Mutex
+	uploadQueueMu    sync.Mutex
 }
 
 func NewService(st *store.Store, pan pan115.Provider, tmdbClient *tmdb.Client, secret []byte, defaults DirectoryConfig) *Service {
@@ -218,6 +220,9 @@ func (s *Service) retryLocked(ctx context.Context, id string) error {
 	job, err := s.Store.GetJob(ctx, id)
 	if err != nil {
 		return err
+	}
+	if job.Status == "split" {
+		return fmt.Errorf("合集已拆分，请选择具体影片重试")
 	}
 	job.Status, job.Error = "retry", ""
 	if err := s.Store.UpdateJob(ctx, job); err != nil {
@@ -382,6 +387,12 @@ func (s *Service) process(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	if job.Status == "split" {
+		return nil
+	}
+	if job.Source == "rescrape" {
+		return s.processRescrape(ctx, job)
+	}
 	var originalParent *store.TransferJob
 	var correctionID string
 	if err := s.Store.GetSetting(ctx, "correction-job:"+job.ID, &correctionID); err == nil && correctionID != "" {
@@ -425,12 +436,21 @@ func (s *Service) process(ctx context.Context, id string) error {
 		return s.processManual(ctx, s.Directories(ctx), job, fail)
 	}
 	if job.Source == "scrape" {
-		job.Status = "organizing"
-		_ = s.Store.UpdateJob(ctx, job)
-		result, err := s.scrapeLibrary(ctx)
+		job.Status, job.Actual = "organizing", nil
+		if err := s.Store.UpdateJob(ctx, job); err != nil {
+			return err
+		}
+		p := &ScrapeProgress{ID: job.ID, Source: job.Source}
+		defer s.activeScrape.Store(nil)
+		result, err := s.scrapeLibrary(ctx, p)
+		if err == nil {
+			p.Stage = ""
+		}
+		job.Actual, _ = json.Marshal(p.RescrapeResult)
 		if err != nil {
 			return fail(err)
 		}
+		s.reportScrape(p, "正在通知媒体库", "")
 		if err := s.refreshLibrary(ctx); err != nil {
 			return fail(err)
 		}
@@ -487,7 +507,15 @@ func (s *Service) process(ctx context.Context, id string) error {
 	if err := s.Store.GetSetting(ctx, "share_selection:"+job.ID, &selection); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fail(err)
 	}
-	if selection.Snapshot.Code != "" {
+	if job.Source == "collection" {
+		var folders []pan115.Entry
+		if json.Unmarshal(job.Expected, &folders) != nil || len(folders) != 1 || folders[0].ID != job.StageCID || folders[0].ParentID == "" {
+			return fail(fmt.Errorf("合集影片缺少接收目录"))
+		}
+		// Placement checks direct membership of this movie in the collection,
+		// rather than looking for it at the root of the receive inbox.
+		cfg.InboxCID = folders[0].ParentID
+	} else if selection.Snapshot.Code != "" {
 		if job.StageCID == "" {
 			cid, err := s.ensureDir(ctx, cfg.InboxCID, temporaryStageName(&selection.Snapshot, job.ID))
 			if err != nil {
@@ -573,7 +601,8 @@ func (s *Service) process(ctx context.Context, id string) error {
 			_ = s.Store.UpdateJob(ctx, job)
 		}
 	}
-	entries, err := s.walk(ctx, job.StageCID, "")
+	dirs := map[string]pan115.Entry{}
+	entries, err := s.walkDirs(ctx, job.StageCID, "", dirs)
 	if err != nil {
 		return fail(err)
 	}
@@ -585,6 +614,15 @@ func (s *Service) process(ctx context.Context, id string) error {
 		if err := verifyReceivedManifest(expected, entries); err != nil {
 			return fail(err)
 		}
+	}
+	if job.Source == "collection" {
+		if err := verifyMovieFolder(job, entries); err != nil {
+			return fail(err)
+		}
+	} else if split, err := s.splitMovieCollection(ctx, job, entries, dirs, selection); err != nil {
+		return fail(err)
+	} else if split {
+		return nil
 	}
 	details, err := s.resolve(ctx, job, entries)
 	if err != nil {
@@ -618,7 +656,7 @@ func (s *Service) process(ctx context.Context, id string) error {
 		if err := s.Store.UpdateJob(ctx, job); err != nil {
 			return err
 		}
-		if job.Source == "wecom" || job.Source == "web" || job.Source == "rss" || job.Source == "local" {
+		if job.Source == "wecom" || job.Source == "web" || job.Source == "rss" || job.Source == "local" || job.Source == "collection" {
 			s.notifyOrganized(ctx, job, details, nil)
 		}
 		return nil
@@ -895,6 +933,10 @@ type sourceFile struct {
 }
 
 func (s *Service) walk(ctx context.Context, cid, prefix string) ([]sourceFile, error) {
+	return s.walkDirs(ctx, cid, prefix, nil)
+}
+
+func (s *Service) walkDirs(ctx context.Context, cid, prefix string, dirs map[string]pan115.Entry) ([]sourceFile, error) {
 	entries, err := s.Pan.List(ctx, cid)
 	if err != nil {
 		return nil, err
@@ -903,7 +945,11 @@ func (s *Service) walk(ctx context.Context, cid, prefix string) ([]sourceFile, e
 	for _, entry := range entries {
 		rel := filepath.Join(prefix, entry.Name)
 		if entry.Directory {
-			nested, err := s.walk(ctx, entry.ID, rel)
+			if dirs != nil {
+				entry.ParentID = cid
+				dirs[rel] = entry
+			}
+			nested, err := s.walkDirs(ctx, entry.ID, rel, dirs)
 			if err != nil {
 				return nil, err
 			}
@@ -926,7 +972,7 @@ func (s *Service) resolve(ctx context.Context, job *store.TransferJob, files []s
 	job.Status = "matching"
 	_ = s.Store.UpdateJob(ctx, job)
 	s.Store.Audit(ctx, "recognition", "开始识别任务 "+job.ID+" · "+job.Title)
-	if job.TMDBKind != "" {
+	if job.TMDBKind == "tv" || job.TMDBKind == "movie" {
 		hint.Kind = job.TMDBKind
 	}
 	s.Store.Audit(ctx, "recognition", fmt.Sprintf("名称清洗：%s → %s", hint.Original, hint.Title))
@@ -959,7 +1005,8 @@ func (s *Service) resolve(ctx context.Context, job *store.TransferJob, files []s
 		if json.Unmarshal(raw, &match) == nil && match.ID > 0 && (match.Kind == "movie" || match.Kind == "tv") && (hint.Kind == "" || hint.Kind == match.Kind) {
 			details, err := s.TMDB.Details(ctx, match.Kind, match.ID)
 			if err == nil {
-				job.TMDBKind, job.TMDBID = match.Kind, match.ID
+				job.TMDBKind, job.TMDBID, job.Error = match.Kind, match.ID, ""
+				job.Candidates, _ = json.Marshal([]tmdb.Candidate{match})
 				_ = s.Store.UpdateJob(ctx, job)
 				s.Store.Audit(ctx, "recognition", fmt.Sprintf("识别缓存命中 %s → %s/%d；任务 %s", hint.Title, match.Kind, match.ID, job.ID))
 				return details, nil
@@ -970,7 +1017,18 @@ func (s *Service) resolve(ctx context.Context, job *store.TransferJob, files []s
 	if err != nil {
 		return nil, err
 	}
-	candidates = tmdb.Rank(hint, candidates)
+	var verified *tmdb.Details
+	if job.Source == "collection" && hint.Kind == "movie" {
+		for _, f := range files {
+			if classify(f.Entry.Name) == Video {
+				video := tmdb.ExtractHint(f.Entry.Name)
+				candidates = tmdb.RankMovieRelease(hint, video, candidates)
+				break
+			}
+		}
+	} else {
+		candidates, verified = s.TMDB.RankSearch(ctx, hint, candidates)
+	}
 	match, ok := tmdb.AutoMatch(candidates)
 	if !ok {
 		// If an unknown Chinese release suffix survived the structural parser,
@@ -982,10 +1040,10 @@ func (s *Service) resolve(ctx context.Context, job *store.TransferJob, files []s
 			if searchErr != nil {
 				continue
 			}
-			alternative = tmdb.Rank(fallback, alternative)
-			if candidate, matched := tmdb.AutoMatch(alternative); matched {
+			alternative, details := s.TMDB.RankSearch(ctx, fallback, alternative)
+			if candidate, matched := tmdb.AutoMatch(alternative); matched || (len(candidates) == 0 && len(alternative) > 0) {
 				hint = fallback
-				candidates, match, ok = alternative, candidate, true
+				candidates, match, ok, verified = alternative, candidate, matched, details
 				_ = s.Store.PutSetting(ctx, "recognition-hint:"+job.ID, hint)
 				break
 			}
@@ -995,18 +1053,28 @@ func (s *Service) resolve(ctx context.Context, job *store.TransferJob, files []s
 	job.Candidates = raw
 	if !ok {
 		job.Status = "waiting_match"
-		job.Error = "TMDB 匹配置信度不足，需要手工指定"
+		switch {
+		case len(candidates) == 0:
+			job.Error = "TMDB 未找到候选，请核对片名和媒体类型"
+		case candidates[0].Score < tmdb.MinAutoMatchScore:
+			job.Error = fmt.Sprintf("TMDB 匹配置信度不足（%.1f 分，需 %d 分），请确认匹配", candidates[0].Score, tmdb.MinAutoMatchScore)
+		default:
+			job.Error = "TMDB 多个候选评分接近，请确认匹配"
+		}
 		if err := s.Store.UpdateJob(ctx, job); err != nil {
 			return nil, err
 		}
 		s.notifyWaitingMatch(ctx, job, candidates)
 		return nil, nil
 	}
-	job.TMDBKind, job.TMDBID = match.Kind, match.ID
+	job.TMDBKind, job.TMDBID, job.Error = match.Kind, match.ID, ""
 	_ = s.Store.UpdateJob(ctx, job)
 	raw, _ = json.Marshal(match)
 	_ = s.Store.PutCached(ctx, matchCacheKey(hint), "match", hint.Title, raw)
 	s.Store.Audit(ctx, "recognition", fmt.Sprintf("识别成功 %s → %s/%d；评分 %.1f；依据 %s；任务 %s", hint.Title, match.Kind, match.ID, match.Score, strings.Join(match.Reasons, "；"), job.ID))
+	if verified != nil && verified.Kind == match.Kind && verified.ID == match.ID {
+		return verified, nil
+	}
 	return s.TMDB.Details(ctx, match.Kind, match.ID)
 }
 
@@ -1025,7 +1093,8 @@ func recognitionFallbackHints(h tmdb.Hint) []tmdb.Hint {
 	if prefix == "" || prefix == h.Title {
 		return nil
 	}
-	return []tmdb.Hint{{Title: prefix, Year: h.Year, Kind: h.Kind, TMDBID: h.TMDBID, Original: h.Original, Cleaned: prefix}}
+	h.Title, h.Cleaned = prefix, prefix
+	return []tmdb.Hint{h}
 }
 
 func hasHan(value string) bool {
@@ -1045,14 +1114,26 @@ func recognitionHint(folder string, files []sourceFile) tmdb.Hint {
 	folderHint := tmdb.ExtractHint(folder)
 	best := folderHint
 	kind := folderHint.Kind
+	season := folderHint.Season
+	mixedSeasons := false
 	bestScore := hintSignal(folderHint, false)
 	for _, file := range files {
 		if classify(file.Entry.Name) != Video {
 			continue
 		}
 		candidate := tmdb.ExtractHint(file.Entry.Name)
-		if candidate.Kind == "tv" || tmdb.ExtractHint(file.Relative).Kind == "tv" {
+		pathHint := tmdb.ExtractHint(file.Relative)
+		if candidate.Kind == "tv" || pathHint.Kind == "tv" {
 			kind = "tv"
+		}
+		if candidate.Season == 0 {
+			candidate.Season = pathHint.Season
+		}
+		if candidate.Season > 0 {
+			if season != 0 && season != candidate.Season {
+				mixedSeasons = true
+			}
+			season = candidate.Season
 		}
 		if candidate.Title == "" {
 			continue
@@ -1069,6 +1150,11 @@ func recognitionHint(folder string, files []sourceFile) tmdb.Hint {
 	// Title selection must not discard structural evidence from another file.
 	if kind != "" {
 		best.Kind = kind
+	}
+	if !mixedSeasons {
+		best.Season = season
+	} else {
+		best.Season = 0
 	}
 	return best
 }
@@ -1119,7 +1205,12 @@ func hintSignal(h tmdb.Hint, fromFile bool) int {
 }
 
 func matchCacheKey(h tmdb.Hint) string {
-	return store.ContentHash([]byte(fmt.Sprintf("match:v2:%s:%s:%d", strings.ToLower(strings.TrimSpace(h.Title)), h.Kind, h.Year)))
+	key := fmt.Sprintf("match:v2:%s:%s:%d", strings.ToLower(strings.TrimSpace(h.Title)), h.Kind, h.Year)
+	if h.Season > 1 {
+		// A verified season air date says nothing about a remake or another season.
+		key += fmt.Sprintf(":s%d", h.Season)
+	}
+	return store.ContentHash([]byte(key))
 }
 
 func (s *Service) detailsByID(ctx context.Context, id int64, preferredKind string) (*tmdb.Details, error) {

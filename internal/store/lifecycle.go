@@ -99,7 +99,23 @@ func (s *Store) DeleteLink(ctx context.Context, remoteID string) error {
 }
 
 func (s *Store) ListLinks(ctx context.Context) ([]MediaLink, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT body FROM media_links ORDER BY remote_id`)
+	return s.listLinks(ctx, `SELECT body FROM media_links ORDER BY remote_id`)
+}
+
+// ListRSSLinks excludes unrelated titles and retired versions before decoding
+// the full link bodies. A title may have several subscriptions.
+func (s *Store) ListRSSLinks(ctx context.Context) ([]MediaLink, error) {
+	return s.listLinks(ctx, `SELECT body FROM media_links
+		WHERE COALESCE(json_extract(CAST(body AS TEXT),'$.deleted'),'')=''
+		  AND COALESCE(json_extract(CAST(body AS TEXT),'$.suppressed'),'')=''
+		  AND COALESCE(json_extract(CAST(body AS TEXT),'$.unavailable'),0)=0
+		  AND (json_extract(CAST(body AS TEXT),'$.kind'), json_extract(CAST(body AS TEXT),'$.tmdb_id'))
+		      IN (SELECT tmdb_kind,tmdb_id FROM rss_subscriptions WHERE tmdb_id>0)
+		ORDER BY remote_id`)
+}
+
+func (s *Store) listLinks(ctx context.Context, query string) ([]MediaLink, error) {
+	rows, err := s.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}

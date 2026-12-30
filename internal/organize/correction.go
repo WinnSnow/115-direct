@@ -15,26 +15,29 @@ import (
 )
 
 type CorrectionRequest struct {
-	JobID          string `json:"job_id,omitempty"`
-	RecordID       string `json:"record_id,omitempty"`
-	Kind           string `json:"kind"`
-	TMDBID         int64  `json:"tmdb_id"`
-	Scope          string `json:"scope"`
-	Season         *int   `json:"season,omitempty"`
-	OverrideSeason *int   `json:"override_season,omitempty"`
-	Episode        *int   `json:"episode,omitempty"`
-	EpisodeEnd     *int   `json:"episode_end,omitempty"`
-	AllowSpecial   bool   `json:"allow_special,omitempty"`
-	AllowMulti     bool   `json:"allow_multi,omitempty"`
-	Digest         string `json:"digest,omitempty"`
+	JobID          string   `json:"job_id,omitempty"`
+	RecordID       string   `json:"record_id,omitempty"`
+	RecordIDs      []string `json:"record_ids,omitempty"`
+	Kind           string   `json:"kind"`
+	TMDBID         int64    `json:"tmdb_id"`
+	Scope          string   `json:"scope"`
+	Season         *int     `json:"season,omitempty"`
+	OverrideSeason *int     `json:"override_season,omitempty"`
+	Episode        *int     `json:"episode,omitempty"`
+	EpisodeEnd     *int     `json:"episode_end,omitempty"`
+	AllowSpecial   bool     `json:"allow_special,omitempty"`
+	AllowMulti     bool     `json:"allow_multi,omitempty"`
+	Digest         string   `json:"digest,omitempty"`
 }
 type CorrectionItem struct {
-	RemoteID string `json:"remote_id"`
-	Name     string `json:"name"`
-	Season   int    `json:"season"`
-	Episode  int    `json:"episode"`
-	Output   string `json:"output"`
-	Skip     string `json:"skip,omitempty"`
+	RemoteID   string `json:"remote_id"`
+	Name       string `json:"name"`
+	Season     int    `json:"season"`
+	Episode    int    `json:"episode"`
+	EpisodeEnd int    `json:"episode_end,omitempty"`
+	Output     string `json:"output"`
+	Archive    string `json:"archive,omitempty"`
+	Skip       string `json:"skip,omitempty"`
 }
 type CorrectionPreview struct {
 	Items          []CorrectionItem `json:"items"`
@@ -63,6 +66,32 @@ func recordIdentity(id string) (task, remote string, err error) {
 
 // Resolve selections from durable provenance, never from the deduplicated UI rows.
 func (s *Service) correctionSelection(ctx context.Context, r CorrectionRequest) ([]string, *store.TransferJob, bool, error) {
+	if r.Scope == "records" {
+		// A batch can span unrelated upload jobs. Never expand a checked row
+		// to the parent job, or apply a single episode to all selected files.
+		if len(r.RecordIDs) == 0 || len(r.RecordIDs) > 500 || r.RecordID != "" || r.JobID != "" || r.Season != nil || r.Episode != nil || r.EpisodeEnd != nil {
+			return nil, nil, false, fmt.Errorf("批量纠错请选择 1 至 500 条记录，集号按文件保留")
+		}
+		if r.OverrideSeason != nil && (r.Kind != "tv" || *r.OverrideSeason < 0 || *r.OverrideSeason > 99) {
+			return nil, nil, false, fmt.Errorf("目标季号无效")
+		}
+		ids := make([]string, 0, len(r.RecordIDs))
+		for _, record := range r.RecordIDs {
+			_, id, err := recordIdentity(record)
+			if err != nil || id == "" {
+				return nil, nil, false, fmt.Errorf("整理记录无效")
+			}
+			link, err := s.Store.MediaLink(ctx, id)
+			if err != nil || link.Deleted != "" || link.Unavailable {
+				return nil, nil, false, fmt.Errorf("所选文件已删除或不可用，请刷新后重选：%s", id)
+			}
+			ids = append(ids, id)
+		}
+		return ids, nil, false, nil
+	}
+	if len(r.RecordIDs) != 0 {
+		return nil, nil, false, fmt.Errorf("批量记录与纠错范围不符")
+	}
 	if r.Scope != "work" && r.Scope != "season" && r.Scope != "file" {
 		return nil, nil, false, fmt.Errorf("请选择整部作品、整季或当前文件")
 	}
@@ -100,6 +129,9 @@ func (s *Service) correctionSelection(ctx context.Context, r CorrectionRequest) 
 		job, err = s.Store.GetJob(ctx, jobID)
 		if err != nil {
 			return nil, nil, false, err
+		}
+		if job.Status == "split" {
+			return nil, nil, false, fmt.Errorf("合集已拆分，请选择具体影片匹配")
 		}
 		var p OrganizePlan
 		if job.Source == "manual" {
@@ -183,7 +215,7 @@ func (s *Service) correctionPlan(ctx context.Context, r CorrectionRequest) (*Org
 	if len(ids) == 0 {
 		return nil, nil, fmt.Errorf("没有可纠错的已接收文件，请先完成接收或选择具体文件")
 	}
-	jobs, err := s.Store.OrganizationJobs(ctx)
+	jobs, err := s.Store.QueuedJobs(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -200,6 +232,9 @@ func (s *Service) correctionPlan(ctx context.Context, r CorrectionRequest) (*Org
 			_ = json.Unmarshal(j.Actual, &p)
 		} else {
 			_ = s.Store.GetSetting(ctx, "organize_plan:"+j.ID, &p)
+			if j.Source == "local" && len(p.Request.IDs) == 0 {
+				_ = json.Unmarshal(j.Expected, &p.Request.IDs)
+			}
 		}
 		for _, id := range p.Request.IDs {
 			if selected[id] {
@@ -212,15 +247,16 @@ func (s *Service) correctionPlan(ctx context.Context, r CorrectionRequest) (*Org
 		return nil, nil, err
 	}
 	orgReq := OrganizeRequest{
-		IDs:          ids,
-		Kind:         r.Kind,
-		TMDBID:       r.TMDBID,
-		Season:       r.OverrideSeason,
-		Episode:      r.Episode,
-		EpisodeEnd:   r.EpisodeEnd,
-		AllowSpecial: r.AllowSpecial,
-		AllowMulti:   r.AllowMulti,
-		Manual:       true,
+		IDs:              ids,
+		Kind:             r.Kind,
+		TMDBID:           r.TMDBID,
+		Season:           r.OverrideSeason,
+		Episode:          r.Episode,
+		EpisodeEnd:       r.EpisodeEnd,
+		AllowSpecial:     r.AllowSpecial,
+		AllowMulti:       r.AllowMulti,
+		PreserveEpisodes: r.Scope == "records",
+		Manual:           true,
 	}
 	p, err := s.buildPlan(ctx, s.Directories(ctx), orgReq, d)
 	if err != nil {
@@ -246,7 +282,11 @@ func (s *Service) correctionPlan(ctx context.Context, r CorrectionRequest) (*Org
 	p.Digest = store.ContentHash(raw)
 	preview := &CorrectionPreview{Total: len(p.Items), Digest: p.Digest, Cloud: p.Correction.Placement != nil, Items: []CorrectionItem{}}
 	for _, i := range p.Items {
-		preview.Items = append(preview.Items, CorrectionItem{RemoteID: i.Media.RemoteID, Name: i.Media.Name, Season: i.Link.Season, Episode: i.Link.Episode, Output: i.Link.OutputPath, Skip: i.Skip})
+		item := CorrectionItem{RemoteID: i.Media.RemoteID, Name: i.Media.Name, Season: i.Link.Season, Episode: i.Link.Episode, EpisodeEnd: i.Link.EpisodeEnd, Output: i.Link.OutputPath, Skip: i.Skip}
+		if i.Upload != nil {
+			item.Archive = i.Upload.Relative
+		}
+		preview.Items = append(preview.Items, item)
 		if i.Skip == "已完成相同整理" {
 			preview.AlreadyCorrect++
 		}
@@ -331,6 +371,9 @@ func (s *Service) finishCorrection(ctx context.Context, j *store.TransferJob, p 
 			return err
 		}
 		parent.Title, parent.TMDBKind, parent.TMDBID, parent.Status, parent.Error = p.Details.Title, p.Details.Kind, p.Details.ID, "completed", ""
+		if parent.Source == "local" || parent.Source == "manual" {
+			parent.Expected, _ = json.Marshal(p.Request.IDs)
+		}
 		if parent.Source == "manual" {
 			parent.Actual, _ = json.Marshal(p)
 		} else {

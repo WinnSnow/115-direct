@@ -79,6 +79,9 @@ func TestQBSyncBindsBatchBeforeFirstRapidUpload(t *testing.T) {
 					t.Fatalf("queued jobs=%d err=%v", len(current), err)
 				}
 				j := &current[0]
+				if source, err := st.CMSSyncQBSource(ctx, j.ID); err != nil || source.Hash != hash {
+					t.Fatalf("missing exact qB source before manifest: %+v err=%v", source, err)
+				}
 				if grouped, err := st.IsQBIngestJob(ctx, j.ID); err != nil || grouped != (count > 1) {
 					t.Fatalf("expected batch=%v got=%v err=%v", count > 1, grouped, err)
 				}

@@ -8,7 +8,10 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/local/115-direct/internal/pan115"
 )
 
 var errLinkExpired = errors.New("CDN URL expired")
@@ -22,6 +25,49 @@ type linkResult struct {
 	QueueDuration    time.Duration
 	DownloadDuration time.Duration
 	ProbeDuration    time.Duration
+	Reason           string
+	RetryReason      string
+	RetryAfter       int
+	alertOnce        *sync.Once
+}
+
+type linkBackoff struct {
+	until  time.Time
+	delay  int
+	reason string
+}
+
+// Called once per completed lookup under g.mu (not once per waiting player).
+func (g *Gateway) finishLookup(key string, f *flight, now time.Time) {
+	if f.err == nil {
+		delete(g.linkBackoffs, key)
+		return
+	}
+	f.result.alertOnce = new(sync.Once)
+	if f.result.Reason == "" {
+		// fetchLink returns only controlled errors, never raw driver responses.
+		f.result.Reason = f.err.Error()
+	}
+	if g.linkBackoffs == nil {
+		g.linkBackoffs = make(map[string]linkBackoff)
+	}
+	old := g.linkBackoffs[key]
+	if len(g.linkBackoffs) >= 4096 {
+		for k, b := range g.linkBackoffs {
+			if now.After(b.until) {
+				delete(g.linkBackoffs, k)
+			}
+		}
+		if len(g.linkBackoffs) >= 4096 && old.delay == 0 {
+			return
+		}
+	}
+	delay := 1
+	if old.delay > 0 && now.Sub(old.until) < 5*time.Minute {
+		delay = min(30, old.delay*2)
+	}
+	f.result.RetryAfter = delay
+	g.linkBackoffs[key] = linkBackoff{until: now.Add(time.Duration(delay) * time.Second), delay: delay, reason: f.result.Reason}
 }
 
 type probeError struct{ status int }
@@ -32,6 +78,9 @@ func (e probeError) stale() bool {
 }
 
 func (g *Gateway) resolveLink(ctx context.Context, pickCode, ua string, check bool) (linkResult, error) {
+	if err := ctx.Err(); err != nil {
+		return linkResult{Stage: "client_canceled"}, err
+	}
 	key := pickCode + "|" + ua
 	g.mu.Lock()
 	cached, ok := g.cache[key]
@@ -47,6 +96,13 @@ func (g *Gateway) resolveLink(ctx context.Context, pickCode, ua string, check bo
 	if check {
 		flightKey += "|check"
 	}
+	b := g.linkBackoffs[flightKey]
+	if time.Now().Before(b.until) {
+		seconds := max(1, int((time.Until(b.until)+time.Second-1)/time.Second))
+		g.mu.Unlock()
+		return linkResult{Stage: "link_backoff", Cache: "backoff", Reason: b.reason, RetryAfter: seconds},
+			fmt.Errorf("直链暂缓请求，%d 秒后重试：%s", seconds, b.reason)
+	}
 	f, exists := g.flights[flightKey]
 	if !exists {
 		f = &flight{done: make(chan struct{})}
@@ -58,7 +114,7 @@ func (g *Gateway) resolveLink(ctx context.Context, pickCode, ua string, check bo
 			select {
 			case g.linkGate <- struct{}{}:
 				queueDuration := time.Since(queued)
-				f.result, f.err = g.fetchLink(work, key, pickCode, ua, check)
+				f.result, f.err = g.fetchLink(work, key, pickCode, ua, check, time.Since(b.until) >= 5*time.Minute)
 				f.result.QueueDuration = queueDuration
 				<-g.linkGate
 			case <-work.Done():
@@ -67,6 +123,7 @@ func (g *Gateway) resolveLink(ctx context.Context, pickCode, ua string, check bo
 				f.result.QueueDuration = time.Since(queued)
 			}
 			g.mu.Lock()
+			g.finishLookup(flightKey, f, time.Now())
 			delete(g.flights, flightKey)
 			close(f.done)
 			g.mu.Unlock()
@@ -75,7 +132,7 @@ func (g *Gateway) resolveLink(ctx context.Context, pickCode, ua string, check bo
 	g.mu.Unlock()
 	select {
 	case <-ctx.Done():
-		return linkResult{Stage: "link_resolve"}, ctx.Err()
+		return linkResult{Stage: "client_canceled"}, ctx.Err()
 	case <-f.done:
 		result := f.result
 		if exists {
@@ -85,7 +142,7 @@ func (g *Gateway) resolveLink(ctx context.Context, pickCode, ua string, check bo
 	}
 }
 
-func (g *Gateway) fetchLink(ctx context.Context, key, pickCode, ua string, check bool) (linkResult, error) {
+func (g *Gateway) fetchLink(ctx context.Context, key, pickCode, ua string, check, allowRetry bool) (linkResult, error) {
 	result := linkResult{Cache: "miss", Stage: "link_resolve"}
 	g.mu.Lock()
 	cached, ok := g.cache[key]
@@ -108,14 +165,29 @@ func (g *Gateway) fetchLink(ctx context.Context, key, pickCode, ua string, check
 			var headers map[string]string
 			var err error
 			started := time.Now()
+			lookupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			if g.linkLookup != nil {
-				direct, headers, err = g.linkLookup(ctx, pickCode, ua)
+				direct, headers, err = g.linkLookup(lookupCtx, pickCode, ua)
 			} else {
-				direct, headers, err = g.Pan.DownloadURL(ctx, pickCode, ua)
+				direct, headers, err = g.Pan.DownloadURL(lookupCtx, pickCode, ua)
 			}
+			cancel()
 			result.DownloadDuration += time.Since(started)
 			if err != nil {
-				return result, errors.New("115 direct link request failed")
+				problem := pan115.DescribeDownloadError(err)
+				if g.linkLookup != nil && !problem.Retryable && !errors.As(err, &problem) {
+					return result, errors.New("CMS 上游直链请求失败")
+				}
+				if allowRetry && attempt == 0 && problem.Retryable && ctx.Err() == nil {
+					result.RetryReason = problem.Error()
+					select {
+					case <-ctx.Done():
+						return result, ctx.Err()
+					case <-time.After(350 * time.Millisecond):
+						continue
+					}
+				}
+				return result, problem
 			}
 			expires, err := validateLink(direct, headers, ua, time.Now().Add(25*time.Minute))
 			if err != nil {

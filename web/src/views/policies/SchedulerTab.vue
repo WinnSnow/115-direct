@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Play, RefreshCw } from 'lucide-vue-next'
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { schedulerApi } from '../../api/endpoints'
 import type { ScheduledJob } from '../../api/types'
 import StatusBadge from '../../components/StatusBadge.vue'
@@ -11,6 +11,21 @@ const schedJobs = ref<ScheduledJob[]>([])
 const schedLoading = ref(false)
 const schedBusyId = ref('')
 const schedIntervals = ref<Record<string, number>>({})
+const schedDays = ref<Record<string, number>>({})
+let timer = 0
+let disposed = false
+
+function pollRunning() {
+  window.clearTimeout(timer)
+  if (!disposed && schedJobs.value.some(j => j.running)) {
+    timer = window.setTimeout(() => void loadScheduler(), 3000)
+  }
+}
+
+function changed(job: ScheduledJob) {
+  return schedIntervals.value[job.id] !== job.interval_minutes ||
+    (job.lookback_days !== undefined && schedDays.value[job.id] !== job.lookback_days)
+}
 
 function schedCategoryLabel(cat: string): string {
   const map: Record<string, string> = { sync: '同步', subscription: '追更', health: '体检', organize: '整理' }
@@ -26,17 +41,23 @@ function schedStatusMeta(job: ScheduledJob): { status: string; label: string } {
 }
 
 async function loadScheduler() {
+  if (schedLoading.value || schedBusyId.value) { pollRunning(); return }
   schedLoading.value = true
   try {
     const res = await schedulerApi.list()
+    if (disposed || schedBusyId.value) return
+    for (const job of res.items || []) {
+      const current = schedJobs.value.find(j => j.id === job.id)
+      if (current && changed(current)) continue
+      schedIntervals.value[job.id] = job.interval_minutes
+      if (job.lookback_days !== undefined) schedDays.value[job.id] = job.lookback_days
+    }
     schedJobs.value = res.items || []
-    const next: Record<string, number> = {}
-    for (const j of schedJobs.value) next[j.id] = j.interval_minutes
-    schedIntervals.value = next
   } catch (err) {
     reportError(err, '读取定时调度列表失败')
   } finally {
     schedLoading.value = false
+    pollRunning()
   }
 }
 
@@ -56,13 +77,23 @@ async function toggleScheduledJob(job: ScheduledJob) {
 
 async function saveScheduledInterval(job: ScheduledJob) {
   if (!isAdmin.value) return
-  const minutes = Number(schedIntervals.value[job.id]) || job.interval_minutes
+  const minutes = Number(schedIntervals.value[job.id])
+  const days = job.lookback_days === undefined ? undefined : Number(schedDays.value[job.id])
+  if (!Number.isInteger(minutes) || minutes < job.min_interval || minutes > job.max_interval) {
+    pushToast(`执行间隔须为 ${job.min_interval} 至 ${job.max_interval} 分钟`)
+    return
+  }
+  if (days !== undefined && (!Number.isInteger(days) || days < 1 || days > 365)) {
+    pushToast('检查范围须为 1 至 365 天')
+    return
+  }
   schedBusyId.value = job.id
   try {
-    const res = await schedulerApi.update(job.id, { interval_minutes: minutes })
+    const res = await schedulerApi.update(job.id, { interval_minutes: minutes, lookback_days: days })
     Object.assign(job, res.item)
     schedIntervals.value[job.id] = res.item.interval_minutes
-    pushToast(`${job.name} 调度间隔已更新为每 ${res.item.interval_minutes} 分钟`, 'ok')
+    if (res.item.lookback_days !== undefined) schedDays.value[job.id] = res.item.lookback_days
+    pushToast(`${job.name} 调度设置已保存`, 'ok')
   } catch (err) {
     reportError(err, '更新调度间隔失败')
   } finally {
@@ -76,9 +107,7 @@ async function triggerScheduledJob(job: ScheduledJob) {
     const res = await schedulerApi.run(job.id)
     Object.assign(job, res.item)
     pushToast(`已触发「${job.name}」立即执行`, 'ok')
-    window.setTimeout(() => {
-      void loadScheduler()
-    }, 2500)
+    pollRunning()
   } catch (err) {
     reportError(err, '手动触发定时任务失败')
   } finally {
@@ -89,6 +118,10 @@ async function triggerScheduledJob(job: ScheduledJob) {
 onMounted(() => {
   void loadScheduler()
 })
+onBeforeUnmount(() => {
+  disposed = true
+  window.clearTimeout(timer)
+})
 </script>
 
 <template>
@@ -97,7 +130,7 @@ onMounted(() => {
       <div class="toolbar">
         <div>
           <strong>后台定时任务统一调度面板</strong>
-          <p class="field-help" style="margin: 2px 0 0">集中管理增量同步、每日全量对账、分享追更巡检、115 凭证健康检查与目录整理/清理，单一数据源零冲突。</p>
+          <p class="field-help" style="margin: 2px 0 0">管理同步、追更、TMDB 元数据补全和维护任务。保存设置后生效，暂停期间仍可手动执行。</p>
         </div>
         <button type="button" class="btn btn-sm" :disabled="schedLoading" @click="loadScheduler">
           <RefreshCw :size="13" :class="{ spin: schedLoading }" /> 刷新状态
@@ -130,7 +163,8 @@ onMounted(() => {
             <button
               type="button"
               class="btn btn-primary btn-sm"
-              :disabled="!canWrite || job.running || schedBusyId === job.id"
+              :disabled="!canWrite || job.running || schedBusyId === job.id || changed(job)"
+              :title="changed(job) ? '请先保存调度设置' : undefined"
               @click="triggerScheduledJob(job)"
             >
               <RefreshCw v-if="job.running" :size="13" class="spin" />
@@ -140,12 +174,18 @@ onMounted(() => {
           </div>
         </div>
 
-        <div class="sched-meta-row">
+        <div class="sched-meta-row" :class="{ windowed: job.lookback_days !== undefined }">
+          <label v-if="job.lookback_days !== undefined" class="sched-interval">
+            <span class="field-help">检查最近播出（天）</span>
+            <input v-model.number="schedDays[job.id]" type="number" min="1" max="365" step="1"
+              class="input num" style="height: 30px; font-size: 12px; max-width: 125px" :disabled="!isAdmin" />
+          </label>
           <div class="sched-interval">
             <span class="field-help">执行间隔（分钟）</span>
             <div class="input-group" style="max-width: 175px">
               <input
                 v-model.number="schedIntervals[job.id]"
+                :aria-label="job.name + '执行间隔（分钟）'"
                 type="number"
                 class="input num"
                 style="height: 30px; font-size: 12px"
@@ -157,7 +197,7 @@ onMounted(() => {
                 type="button"
                 class="btn btn-sm"
                 style="height: 30px"
-                :disabled="!isAdmin || schedBusyId === job.id || schedIntervals[job.id] === job.interval_minutes"
+                :disabled="!isAdmin || schedBusyId === job.id || !changed(job)"
                 @click="saveScheduledInterval(job)"
               >
                 保存
@@ -245,6 +285,9 @@ onMounted(() => {
   border-top: 1px solid var(--border-subtle);
 }
 
+.sched-meta-row.windowed {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
 .sched-interval,
 .sched-stat {
   display: flex;
@@ -282,5 +325,9 @@ onMounted(() => {
   .sched-meta-row {
     grid-template-columns: 1fr;
   }
+}
+@media (max-width: 480px) {
+  .sched-head { flex-wrap: wrap; }
+  .sched-meta-row.windowed { grid-template-columns: 1fr; }
 }
 </style>

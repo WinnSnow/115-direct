@@ -13,10 +13,23 @@ import (
 )
 
 func (s *Service) notifyOrganized(ctx context.Context, job *store.TransferJob, details *tmdb.Details, media []store.MediaEntry) {
-	if len(media) > 0 && s.OnOrganized != nil {
+	// A skipped qB file must still close its slot in the batch. The callback
+	// sees an empty slice in that case, never a guessed list of files.
+	if s.OnOrganized != nil && (len(media) > 0 || job.Source == "local") {
 		s.OnOrganized(ctx, job, details, media)
 	}
 	if (s.Notify == nil && s.Alert == nil) || s.groupQBIngestNotice(job) {
+		return
+	}
+	// Keep publication callbacks per movie, but send one receipt rather
+	// than a burst of success messages. Problems still identify the child.
+	if job.CollectionID != "" {
+		if job.Sender != "" && s.Notify != nil {
+			title, count, err := s.Store.CompletedCollection(ctx, job.CollectionID)
+			if err == nil && count > 0 {
+				s.notify(job, "电影合集整理完成", fmt.Sprintf("%s：%d 部影片已全部处理。", title, count))
+			}
+		}
 		return
 	}
 	if len(media) == 0 {

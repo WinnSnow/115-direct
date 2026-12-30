@@ -2,14 +2,15 @@ package rsssub
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/local/115-direct/internal/jellyfin"
-	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/tmdb"
 )
@@ -36,7 +37,7 @@ type CMSJellyfinHealth struct {
 
 // CMSSyncResult summarizes one post-organize CMS auto-sync evaluation.
 type CMSSyncResult struct {
-	Action    string `json:"action"` // skipped | forwarded | shared | failed
+	Action    string `json:"action"` // skipped | pending | forwarded | shared | failed
 	Reason    string `json:"reason,omitempty"`
 	ShareURL  string `json:"share_url,omitempty"`
 	ShareCode string `json:"share_code,omitempty"`
@@ -109,322 +110,195 @@ func (s *Service) CheckCMSJellyfin(ctx context.Context, rawURL, apiKey string) C
 	return res
 }
 
-// resolveSubscriptionDeliveryTarget finds the delivery_target ("115" | "both" | "cms") of the
-// subscription associated with this job (first by exact rss_items.job_id, then by TMDB ID).
-func (s *Service) resolveSubscriptionDeliveryTarget(ctx context.Context, job *store.TransferJob, details *tmdb.Details) string {
-	if s.Store == nil {
-		return ""
-	}
-	if job != nil && strings.TrimSpace(job.ID) != "" {
-		if subID, err := s.Store.RSSSubscriptionIDByJobID(ctx, job.ID); err == nil && subID != "" {
-			if sub, err := s.Store.GetRSSSubscription(ctx, subID); err == nil && sub != nil {
-				return strings.ToLower(strings.TrimSpace(sub.DeliveryTarget))
-			}
+// The explicit qB or RSS owner wins. Do not let some other subscription
+// for the same work opt a manual download/upload into (or out of) sharing.
+func (s *Service) cmsOwner(ctx context.Context, job *store.TransferJob, d *tmdb.Details) (store.QBTask, string, error) {
+	var q store.QBTask
+	var err error
+	if job.Source == "local" {
+		q, err = s.Store.CMSSyncQBSource(ctx, job.ID)
+		if err != nil || q.Hash != "" {
+			return q, q.SubscriptionID, err
 		}
 	}
-	if details != nil && details.ID > 0 {
-		if subs, err := s.Store.ListRSSSubscriptions(ctx); err == nil {
-			for _, sub := range subs {
-				if sub.TMDBKind == details.Kind && sub.TMDBID == details.ID {
-					return strings.ToLower(strings.TrimSpace(sub.DeliveryTarget))
-				}
+	subID, err := s.Store.RSSSubscriptionIDByJobID(ctx, job.ID)
+	if err != nil || subID != "" || job.Source != "rss" || d == nil {
+		return q, subID, err
+	}
+	// Older RSS jobs may have no rss_items.job_id. Only use an unambiguous
+	// match for those legacy jobs, never for manual qB/web/local jobs.
+	subs, err := s.Store.ListRSSSubscriptions(ctx)
+	if err != nil {
+		return q, "", err
+	}
+	for _, sub := range subs {
+		if sub.TMDBKind == d.Kind && sub.TMDBID == d.ID {
+			if subID != "" {
+				return q, "", errors.New("存在多个同作品订阅，未确定投递目标")
 			}
+			subID = sub.ID
 		}
 	}
-	return ""
+	return q, subID, nil
 }
 
-// shouldAutoSyncToCMS honors per-subscription delivery_target first:
-//   - "both": always sync to CMS (even if global cms_auto_sync_enabled is off)
-//   - "115" / "cms": skip CMS post-organize sync (respect subscription choice / avoid double push)
-//   - no matching subscription (manual transfer / qB / local): follow global cms_auto_sync_enabled
-func (s *Service) shouldAutoSyncToCMS(ctx context.Context, cfg ExternalSourcesConfig, job *store.TransferJob, details *tmdb.Details) (bool, string) {
+func (s *Service) cmsPolicy(ctx context.Context, cfg ExternalSourcesConfig, subID string) (string, error) {
 	if !cfg.CMSEnabled {
-		return false, "disabled"
+		return "disabled", nil
 	}
-	subTarget := s.resolveSubscriptionDeliveryTarget(ctx, job, details)
-	switch subTarget {
-	case "both":
-		return true, ""
-	case "115":
-		return false, "sub_115_only"
-	case "cms":
-		return false, "sub_cms_only"
-	default:
+	if subID == "" || subID == "manual" {
 		if !cfg.CMSAutoSyncEnabled {
-			return false, "disabled"
+			return "disabled", nil
 		}
-		return true, ""
+		return "", nil
+	}
+	sub, err := s.Store.GetRSSSubscription(ctx, subID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "subscription_removed", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	switch sub.DeliveryTarget {
+	case "both":
+		return "", nil
+	case "cms":
+		return "sub_cms_only", nil // already sent directly
+	default:
+		return "sub_115_only", nil
 	}
 }
 
-// QueueCMSSync schedules an asynchronous post-organize check & sync to CMS without blocking organize jobs.
-func (s *Service) QueueCMSSync(ctx context.Context, job *store.TransferJob, details *tmdb.Details, media []store.MediaEntry) {
-	if s == nil || s.Store == nil || job == nil || details == nil || len(media) == 0 {
-		return
+func cmsID(parts ...string) string {
+	hash := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return fmt.Sprintf("%x", hash[:16])
+}
+
+// A queued link must never follow a configuration edit to another recipient.
+func cmsTarget(c ExternalSourcesConfig) string {
+	if c.EffectiveCMSMode() == "wecom_forward" {
+		return cmsID("wecom_forward", c.CMSForwardURL, c.CMSWeComCorpID, c.CMSWeComToken, c.CMSWeComAESKey, c.CMSJellyfinURL)
+	}
+	return cmsID("open_api", c.CMSURL, c.CMSToken, c.CMSJellyfinURL)
+}
+
+func (s *Service) registerCMS(ctx context.Context, job *store.TransferJob, d *tmdb.Details, media []store.MediaEntry) (id, reason string, err error) {
+	if s == nil || s.Store == nil || job == nil || job.ID == "" {
+		return "", "empty_input", nil
+	}
+	q, subID, err := s.cmsOwner(ctx, job, d)
+	if err != nil {
+		return "", "", err
+	}
+	qbJob := ""
+	if q.Hash != "" {
+		qbJob = job.ID
 	}
 	cfg := s.ExternalConfig(ctx)
-	if ok, _ := s.shouldAutoSyncToCMS(ctx, cfg, job, details); !ok {
+	reason, err = s.cmsPolicy(ctx, cfg, subID)
+	if err != nil {
+		return "", "", err
+	}
+	ids := make([]string, 0, len(media))
+	seen := map[string]bool{}
+	for _, item := range media {
+		if rid := strings.TrimSpace(item.RemoteID); rid != "" && rid != "0" && !seen[rid] {
+			ids = append(ids, rid)
+			seen[rid] = true
+		}
+	}
+	if d == nil || d.ID <= 0 || (d.Kind != "tv" && d.Kind != "movie") {
+		reason = "missing_tmdb"
+	}
+	if len(ids) == 0 {
+		reason = "empty_input"
+	}
+	if reason != "" {
+		if qbJob != "" {
+			err = s.Store.RegisterCMSSync(ctx, nil, qbJob, nil)
+		}
+		return "", reason, err
+	}
+
+	title := nonEmpty(publicRSSText(d.Title), fmt.Sprintf("%s:%d", d.Kind, d.ID))
+	target := cmsTarget(cfg)
+	batch := "job:" + job.ID
+	t := &store.CMSSyncTask{
+		Title: title, Source: job.Source, FileCount: len(ids), Status: "queued", Message: "等待核对目标 Jellyfin",
+		Data: store.CMSSyncData{Kind: d.Kind, TMDBID: d.ID, Title: title, Year: d.Year, Target: target, SubscriptionID: subID},
+	}
+	if qbJob != "" {
+		batch = "qb:" + q.Hash + ":" + q.CreatedAt.UTC().Format(time.RFC3339Nano)
+		t.Source, t.Data.QBHash, t.FileCount = "qb", q.Hash, 0
+		t.Status, t.Message = "collecting", "等待 qB 整批上传与整理完成"
+	} else {
+		t.Data.RemoteIDs = ids
+		t.Data.OriginalURL, _, _ = Normalize115Share(job.ShareURL, job.ShareCode, "")
+	}
+	t.ID = cmsID(batch, d.Kind, fmt.Sprint(d.ID), target, subID)
+	return t.ID, "", s.Store.RegisterCMSSync(ctx, t, qbJob, ids)
+}
+
+// QueueCMSSync runs only for a new organize callback. Persist the receipt
+// before returning; never hold the library mutex during network calls.
+func (s *Service) QueueCMSSync(ctx context.Context, job *store.TransferJob, d *tmdb.Details, media []store.MediaEntry) {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	id, _, err := s.registerCMS(saveCtx, job, d, media)
+	if err != nil {
+		s.Store.Log(saveCtx, "cms_sync", "error", "登记 CMS 同步任务失败，请检查数据库及订阅归属")
 		return
 	}
-	// Copy inputs before leaving caller goroutine.
-	jobCopy := *job
-	detailsCopy := *details
-	mediaCopy := append([]store.MediaEntry(nil), media...)
-
-	go func() {
-		runCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		defer cancel()
-		if _, err := s.SyncJobToCMS(runCtx, &jobCopy, &detailsCopy, mediaCopy); err != nil {
-			s.Store.Log(runCtx, "cms_sync", "warning", fmt.Sprintf("自动同步 CMS 失败：%s（%v）", nonEmpty(detailsCopy.Title, jobCopy.Title), err))
-		}
-	}()
-}
-
-type epCoord struct {
-	season int
-	ep     int
-}
-
-// SyncJobToCMS verifies missing movies/episodes against the configured CMS Jellyfin library
-// (existence only, no quality/wash check), then either forwards the original 115 share URL
-// or packs all newly organized missing files into a single 1-day 115 share link for CMS.
-func (s *Service) SyncJobToCMS(ctx context.Context, job *store.TransferJob, details *tmdb.Details, media []store.MediaEntry) (CMSSyncResult, error) {
-	if s == nil || s.Store == nil || job == nil || details == nil || len(media) == 0 {
-		return CMSSyncResult{Action: "skipped", Reason: "empty_input"}, nil
+	if id != "" {
+		s.wakeCMSSync()
 	}
-	cfg := s.ExternalConfig(ctx)
-	if ok, reason := s.shouldAutoSyncToCMS(ctx, cfg, job, details); !ok {
+}
+
+// SyncJobToCMS runs the first step inline. A pending snapshot or receipt
+// stays in the same durable queue; this method never sleeps for a retry.
+func (s *Service) SyncJobToCMS(ctx context.Context, job *store.TransferJob, d *tmdb.Details, media []store.MediaEntry) (CMSSyncResult, error) {
+	id, reason, err := s.registerCMS(ctx, job, d, media)
+	if err != nil {
+		return CMSSyncResult{Action: "failed"}, err
+	}
+	if id == "" {
 		return CMSSyncResult{Action: "skipped", Reason: reason}, nil
 	}
-	if strings.TrimSpace(cfg.CMSJellyfinURL) == "" || strings.TrimSpace(cfg.CMSJellyfinAPIKey) == "" {
-		return CMSSyncResult{Action: "skipped", Reason: "cms_jellyfin_unconfigured"}, fmt.Errorf("已开启自动同步 CMS，但尚未配置 CMS Jellyfin 地址或 API Key")
-	}
-	if details.ID <= 0 || (details.Kind != "tv" && details.Kind != "movie") {
-		return CMSSyncResult{Action: "skipped", Reason: "missing_tmdb"}, nil
-	}
-
-	s.cmsSyncMu.Lock()
-	defer s.cmsSyncMu.Unlock()
-
-	jf := s.cmsJellyfinClient(cfg.CMSJellyfinURL, cfg.CMSJellyfinAPIKey)
-	presence := jf.PresenceByTMDB(ctx, details.Kind, details.ID)
-	if !presence.Configured || !presence.Reachable {
-		reason := nonEmpty(presence.Error, "CMS Jellyfin 不可达")
-		return CMSSyncResult{Action: "failed", Reason: "cms_jellyfin_unreachable"}, fmt.Errorf("无法校验 CMS Jellyfin 媒体库（已跳过推送避免重复）：%s", reason)
-	}
-
-	// Determine newly organized items missing from CMS Jellyfin and not pushed within 24h.
-	remoteIDs := make([]string, 0, len(media))
-	seenRemote := map[string]bool{}
-	dedupKeys := make([]string, 0, len(media))
-	seenDedup := map[string]bool{}
-	missingCoords := make([]epCoord, 0, len(media))
-
-	if details.Kind == "movie" {
-		if presence.HasMovie {
-			s.Store.Audit(ctx, "cms_sync", fmt.Sprintf("CMS Jellyfin 已收录电影，跳过同步：%s", details.Title))
-			return CMSSyncResult{Action: "skipped", Reason: "already_in_cms_jellyfin"}, nil
-		}
-		dk := fmt.Sprintf("cmssync:movie:%d", details.ID)
-		if active, err := s.Store.IsDedupActiveTTL(ctx, dk, CMSSyncDedupTTL); err == nil && active {
-			return CMSSyncResult{Action: "skipped", Reason: "recently_pushed"}, nil
-		}
-		dedupKeys = append(dedupKeys, dk)
-		for _, m := range media {
-			rid := strings.TrimSpace(m.RemoteID)
-			if rid != "" && !seenRemote[rid] {
-				seenRemote[rid] = true
-				remoteIDs = append(remoteIDs, rid)
-			}
-		}
-	} else {
-		for _, m := range media {
-			rid := strings.TrimSpace(m.RemoteID)
-			if rid == "" {
-				continue
-			}
-			link, lErr := s.Store.MediaLink(ctx, rid)
-			if lErr != nil || link == nil || link.Episode <= 0 {
-				continue
-			}
-			season := link.Season
-			if season <= 0 {
-				season = 1
-			}
-			endEp := link.EpisodeEnd
-			if endEp < link.Episode {
-				endEp = link.Episode
-			}
-			if endEp-link.Episode > 100 {
-				endEp = link.Episode
-			}
-			needFile := false
-			for ep := link.Episode; ep <= endEp; ep++ {
-				if presence.HasEpisode(season, ep) {
-					continue
-				}
-				dk := fmt.Sprintf("cmssync:tv:%d:S%02dE%02d", details.ID, season, ep)
-				if active, err := s.Store.IsDedupActiveTTL(ctx, dk, CMSSyncDedupTTL); err == nil && active {
-					continue
-				}
-				needFile = true
-				missingCoords = append(missingCoords, epCoord{season: season, ep: ep})
-				if !seenDedup[dk] {
-					seenDedup[dk] = true
-					dedupKeys = append(dedupKeys, dk)
-				}
-			}
-			if needFile && !seenRemote[rid] {
-				seenRemote[rid] = true
-				remoteIDs = append(remoteIDs, rid)
-			}
-		}
-		if len(remoteIDs) == 0 {
-			s.Store.Audit(ctx, "cms_sync", fmt.Sprintf("CMS Jellyfin 已收录全部本次入库集数（或 24h 内已推送），跳过同步：%s", details.Title))
-			return CMSSyncResult{Action: "skipped", Reason: "already_in_cms_jellyfin"}, nil
-		}
-	}
-
-	if len(remoteIDs) == 0 {
-		return CMSSyncResult{Action: "skipped", Reason: "no_remote_ids"}, nil
-	}
-
-	title := buildCMSSyncTitle(details, missingCoords)
-
-	// Branch 1: If the job originated from a 115 share link and it is still alive, forward the original link directly.
-	shareURL := ""
-	shareCode := ""
-	action := "shared"
-	if fullURL, key, code := Normalize115Share(job.ShareURL, job.ShareCode, ""); key != "" && strings.HasPrefix(key, "115:") {
-		if err := s.verify115ShareBeforeSubmit(ctx, SearchItem{
-			Kind:      "share115",
-			InfoHash:  key,
-			ShareURL:  fullURL,
-			ShareCode: code,
-		}); err == nil {
-			shareURL = fullURL
-			shareCode = strings.TrimPrefix(key, "115:")
-			action = "forwarded"
-		} else {
-			s.Store.Log(ctx, "cms_sync", "warning", fmt.Sprintf("原 115 分享链接已失效，改用 1 天打包分享：%s（%v）", title, err))
-		}
-	}
-
-	// Branch 2: No valid original 115 share URL (e.g. qB upload / GM-Team / magnet / PT offline) -> pack missing files into ONE 1-day share.
-	if shareURL == "" {
-		creator, ok := s.Pan.(pan115.ShareCreator)
-		if !ok || creator == nil {
-			return CMSSyncResult{Action: "failed", Reason: "share_creator_unavailable"}, fmt.Errorf("当前 115 客户端不支持生成分享链接")
-		}
-		packIDs := remoteIDs
-		if len(packIDs) > 100 {
-			packIDs = packIDs[:100]
-		}
-		created, err := creator.CreateShare(ctx, packIDs, pan115.CreateShareOptions{
-			Duration: CMSShareDurationDays,
-		})
-		if err != nil {
-			return CMSSyncResult{Action: "failed", Reason: "create_share_failed"}, fmt.Errorf("生成 1 天 115 分享链接失败：%w", err)
-		}
-		shareURL = created.ShareURL
-		shareCode = created.ShareCode
-		action = "shared"
-
-		// Do NOT push to CMS if the newly created share is still generating its 115 file snapshot.
-		probeFn := s.shareProbe
-		if probeFn == nil {
-			probeFn = func(pCtx context.Context, rawURL, code string) (ShareCheckStatus, bool) {
-				return CheckPublic115Share(pCtx, s.HTTP, rawURL, code)
-			}
-		}
-		st, _ := probeFn(ctx, shareURL, shareCode)
-		if !st.Alive {
-			reason := "share_not_ready"
-			if strings.Contains(st.Reason, "快照") {
-				reason = "share_snapshot_pending"
-			}
-			s.Store.Log(ctx, "cms_sync", "warning", fmt.Sprintf("115 分享尚未就绪（%s），本次不推送至 CMS：%s -> %s", nonEmpty(st.Reason, "不可用"), title, nonEmpty(shareCode, "share")))
-			return CMSSyncResult{
-				Action:    "skipped",
-				Reason:    reason,
-				ShareURL:  shareURL,
-				ShareCode: shareCode,
-				Title:     title,
-				ItemCount: len(remoteIDs),
-			}, nil
-		}
-	}
-
-	summary, err := PushItemsToCMSConfig(ctx, s.HTTP, cfg, []CMSPushItem{{
-		Title: title,
-		URL:   shareURL,
-		Kind:  details.Kind,
-	}})
+	t, err := s.runCMSJob(ctx, id, time.Now().UTC())
 	if err != nil {
-		return CMSSyncResult{Action: "failed", Reason: "cms_push_error", ShareURL: shareURL, ShareCode: shareCode, Title: title}, err
+		return CMSSyncResult{Action: "failed"}, err
 	}
-	pushedOK := summary.Submitted > 0 || (len(summary.Results) > 0 && summary.Results[0].OK)
-	if !pushedOK {
-		errMsg := "CMS 推送失败"
-		if len(summary.Results) > 0 && summary.Results[0].Error != "" {
-			errMsg = summary.Results[0].Error
+	res := CMSSyncResult{Title: t.Title, ItemCount: t.FileCount, ShareURL: t.Data.ShareURL}
+	res.ShareCode, _ = extractShareID(res.ShareURL)
+	switch t.Status {
+	case "failed", "retrying":
+		res.Action, res.Reason = "failed", t.Message
+		return res, errors.New(t.Message)
+	case "skipped", "stopped":
+		res.Action, res.Reason = "skipped", t.Message
+	case "submitted", "transferred", "indexed":
+		res.Action = "shared"
+		if len(t.Data.PackedIDs) == 0 {
+			res.Action = "forwarded"
 		}
-		return CMSSyncResult{Action: "failed", Reason: "cms_rejected", ShareURL: shareURL, ShareCode: shareCode, Title: title}, fmt.Errorf("%s", errMsg)
+	case "snapshot":
+		res.Action, res.Reason = "pending", "share_snapshot_pending"
+	default:
+		res.Action, res.Reason = "pending", t.Status
 	}
-
-	for _, dk := range dedupKeys {
-		_ = s.Store.MarkDedupTTL(ctx, dk)
-	}
-
-	modeLabel := "原链直转"
-	if action == "shared" {
-		modeLabel = fmt.Sprintf("1天打包分享（%d 个文件）", len(remoteIDs))
-	}
-	s.Store.Audit(ctx, "cms_sync", fmt.Sprintf("已同步至 CMS（%s）：%s -> %s", modeLabel, title, nonEmpty(shareCode, "share")))
-	return CMSSyncResult{
-		Action:    action,
-		ShareURL:  shareURL,
-		ShareCode: shareCode,
-		Title:     title,
-		ItemCount: len(remoteIDs),
-	}, nil
+	return res, nil
 }
 
-func buildCMSSyncTitle(details *tmdb.Details, coords []epCoord) string {
-	base := strings.TrimSpace(details.Title)
-	if base == "" {
-		base = fmt.Sprintf("%s:%d", details.Kind, details.ID)
+func cmsWorkTitle(d *store.CMSSyncData, eps []store.CMSEpisode) string {
+	if d.Kind == "movie" && d.Year > 0 {
+		return fmt.Sprintf("%s (%d)", d.Title, d.Year)
 	}
-	if details.Kind == "movie" {
-		if details.Year > 0 {
-			return fmt.Sprintf("%s (%d)", base, details.Year)
-		}
-		return base
+	if len(eps) == 0 {
+		return d.Title
 	}
-	if len(coords) == 0 {
-		return base
+	coords := make([]ProbedEpisode, len(eps))
+	for i, ep := range eps {
+		coords[i] = ProbedEpisode{Season: ep.Season, Episode: ep.Episode}
 	}
-	seen := map[epCoord]bool{}
-	uniq := make([]epCoord, 0, len(coords))
-	for _, c := range coords {
-		if !seen[c] {
-			seen[c] = true
-			uniq = append(uniq, c)
-		}
-	}
-	sort.Slice(uniq, func(i, j int) bool {
-		if uniq[i].season != uniq[j].season {
-			return uniq[i].season < uniq[j].season
-		}
-		return uniq[i].ep < uniq[j].ep
-	})
-	first, last := uniq[0], uniq[len(uniq)-1]
-	if len(uniq) == 1 {
-		return fmt.Sprintf("%s S%02dE%02d", base, first.season, first.ep)
-	}
-	if first.season == last.season {
-		return fmt.Sprintf("%s S%02dE%02d-E%02d（共%d集）", base, first.season, first.ep, last.ep, len(uniq))
-	}
-	return fmt.Sprintf("%s S%02dE%02d-S%02dE%02d（共%d集）", base, first.season, first.ep, last.season, last.ep, len(uniq))
+	return d.Title + " " + formatProbedEpisodesSummary(coords)
 }

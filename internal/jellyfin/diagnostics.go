@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/store"
 )
@@ -30,6 +29,8 @@ type PlaybackEvent struct {
 	Attempts      int       `json:"attempts,omitempty"`
 	ProbeStatus   int       `json:"probe_status,omitempty"`
 	Stage         string    `json:"stage,omitempty"`
+	Reason        string    `json:"reason,omitempty"`
+	RetryAfter    int       `json:"retry_after,omitempty"`
 	PositionTicks int64     `json:"position_ticks,omitempty"`
 	PlayMethod    string    `json:"play_method,omitempty"`
 	Updates       int       `json:"updates,omitempty"`
@@ -112,13 +113,20 @@ func (g *Gateway) recordDelivery(r *http.Request, id, mode string, status int, r
 		timing.mediaID = id
 	}
 	client := g.resolveClientName(r)
-	slog.Info("media delivery", "request_id", requestID, "media", id, "mode", mode, "cdn_host", host, "client", client, "status", status, "cache", result.Cache, "attempts", result.Attempts, "stage", result.Stage, "backend_probe", probe)
+	slog.Info("media delivery", "request_id", requestID, "media", id, "mode", mode, "cdn_host", host, "client", client, "status", status, "cache", result.Cache, "attempts", result.Attempts, "stage", result.Stage, "backend_probe", probe, "reason", result.Reason, "retry_reason", result.RetryReason, "retry_after", result.RetryAfter)
 	if probe {
 		return
 	}
-	e := PlaybackEvent{Time: time.Now().UTC(), MediaID: id, Client: client, Entry: mediaRoutePath(r.URL.Path), Mode: mode, Status: status, CDNHost: host, Cache: result.Cache, Attempts: result.Attempts, ProbeStatus: result.ProbeStatus, Stage: result.Stage}
+	e := PlaybackEvent{Time: time.Now().UTC(), MediaID: id, Client: client, Entry: mediaRoutePath(r.URL.Path), Mode: mode, Status: status, CDNHost: host, Cache: result.Cache, Attempts: result.Attempts, ProbeStatus: result.ProbeStatus, Stage: result.Stage, Reason: result.Reason, RetryAfter: result.RetryAfter}
 	g.addEvent(e)
-	g.trackDeliveryAlert(mode, client, result.Stage)
+	// Count a failed lookup once even when a prefetch or disconnected
+	// client originally started it and only a shared player receives it.
+	track := func() { g.trackDeliveryAlert(id, r.UserAgent(), mode, client, result, e.Time) }
+	if result.alertOnce != nil {
+		result.alertOnce.Do(track)
+	} else {
+		track()
+	}
 	if g.Store != nil {
 		elapsedMs := result.DownloadDuration.Milliseconds()
 		if elapsedMs == 0 && result.ProbeDuration > 0 {
@@ -136,33 +144,19 @@ func (g *Gateway) recordDelivery(r *http.Request, id, mode string, status int, r
 			CreatedAt: e.Time,
 		})
 	}
-	g.Store.Audit(r.Context(), "playback", fmt.Sprintf("%s media=%s client=%s status=%d cdn=%s stage=%s", mode, id, e.Client, status, host, result.Stage))
-}
-
-func (g *Gateway) trackDeliveryAlert(mode, client, stage string) {
-	if g.OnAlert == nil {
-		return
-	}
-	g.mu.Lock()
-	var streak int
-	switch mode {
-	case "cdn_redirect":
-		g.linkFailStreak = 0
-	case "link_failed":
-		g.linkFailStreak++
-		streak = g.linkFailStreak
-	}
-	g.mu.Unlock()
-	if streak >= 3 {
-		last := "获取直链失败"
-		if stage == "cdn_probe" {
-			last = "直链连通性检查失败"
+	if g.Store != nil {
+		msg := fmt.Sprintf("%s media=%s client=%s status=%d cdn=%s stage=%s attempts=%d", mode, id, e.Client, status, host, result.Stage, result.Attempts)
+		if result.RetryReason != "" {
+			msg += " 首次失败：" + result.RetryReason
 		}
-		if name := notice.Line(client); name != "" {
-			last = name + " " + last
+		if result.Reason != "" {
+			msg += fmt.Sprintf(" 原因：%s · %d 秒后重试", result.Reason, result.RetryAfter)
 		}
-		go g.OnAlert(context.Background(), "playback_fail", "gateway:link_failed", fmt.Sprintf("播放直链连续失败 %d 次", streak),
-			"最近一次 · "+last+"\n请到「诊断与观测 → 链路诊断」检查账号和网络。")
+		if mode == "link_failed" {
+			g.Store.Log(context.Background(), "playback", "warning", msg)
+		} else {
+			g.Store.Audit(r.Context(), "playback", msg)
+		}
 	}
 }
 

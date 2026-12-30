@@ -23,11 +23,12 @@ func (s *Server) updateScheduledJob(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		Enabled         *bool `json:"enabled"`
 		IntervalMinutes *int  `json:"interval_minutes"`
+		LookbackDays    *int  `json:"lookback_days"`
 	}
 	if !decodeJSON(w, r, &input) {
 		return
 	}
-	status, err := s.Scheduler.Configure(r.Context(), id, input.Enabled, input.IntervalMinutes)
+	status, err := s.Scheduler.ConfigureWindow(r.Context(), id, input.Enabled, input.IntervalMinutes, input.LookbackDays)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, 404, "not_found", "定时任务不存在")

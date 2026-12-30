@@ -42,6 +42,8 @@ type CMSPushItemResult struct {
 	Status  string `json:"status,omitempty"` // submitted | success | skipped | failed
 	Message string `json:"message,omitempty"`
 	Error   string `json:"error,omitempty"`
+	// A timeout or gateway error can occur after delivery. Verify before retrying.
+	uncertain bool
 }
 
 type CMSPushSummary struct {
@@ -77,8 +79,8 @@ func extractShareID(rawURL string) (shareID, code string) {
 	return "", ""
 }
 
-// CheckCMSPushConfig verifies connectivity and credential validity for either
-// V2-compatible WeCom encrypted forwarding or CMS Open API mode without mutating CMS state.
+// CheckCMSPushConfig checks connectivity and local key format without
+// submitting a transfer or claiming that CMS write access was verified.
 func CheckCMSPushConfig(ctx context.Context, client *http.Client, cfg ExternalSourcesConfig) CMSPushHealth {
 	mode := cfg.EffectiveCMSMode()
 	if client == nil {
@@ -116,18 +118,22 @@ func CheckCMSPushConfig(ctx context.Context, client *http.Client, cfg ExternalSo
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
 		resp.Body.Close()
 		elapsed := time.Since(started).Milliseconds()
-		if resp.StatusCode >= 500 {
-			return CMSPushHealth{OK: false, Mode: mode, URL: fwd, StatusCode: resp.StatusCode, LatencyMs: elapsed, Error: fmt.Sprintf("CMS 返回服务端错误 HTTP %d", resp.StatusCode)}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return CMSPushHealth{OK: false, Mode: mode, URL: fwd, StatusCode: resp.StatusCode, LatencyMs: elapsed, Error: fmt.Sprintf("CMS 回执接口返回 HTTP %d", resp.StatusCode)}
 		}
 		var listDoc struct {
-			Total int `json:"total"`
-			Code  int `json:"code"`
+			Total int               `json:"total"`
+			Code  int               `json:"code"`
+			Data  []json.RawMessage `json:"data"`
 		}
-		_ = json.Unmarshal(raw, &listDoc)
-		msg := fmt.Sprintf("CMS 企微转发连通正常（HTTP %d · %d ms）", resp.StatusCode, elapsed)
+		if err := json.Unmarshal(raw, &listDoc); err != nil || listDoc.Data == nil || (listDoc.Code != 0 && listDoc.Code != 200) {
+			return CMSPushHealth{OK: false, Mode: mode, URL: fwd, StatusCode: resp.StatusCode, LatencyMs: elapsed, Error: "CMS 回执接口响应异常，请检查转发地址及访问权限"}
+		}
+		msg := fmt.Sprintf("CMS 回执接口可达（HTTP %d · %d ms）", resp.StatusCode, elapsed)
 		if listDoc.Total > 0 {
-			msg = fmt.Sprintf("CMS 连通正常 · 已有 %d 条转存记录（%d ms）", listDoc.Total, elapsed)
+			msg = fmt.Sprintf("CMS 回执接口可达 · 已有 %d 条转存记录（%d ms）", listDoc.Total, elapsed)
 		}
+		msg += "，未提交转存或验证写入权限"
 		return CMSPushHealth{
 			OK:           true,
 			Mode:         mode,
@@ -171,10 +177,10 @@ func CheckCMSPush(ctx context.Context, client *http.Client, baseURL, token strin
 	resp.Body.Close()
 
 	elapsed := time.Since(started).Milliseconds()
-	if resp.StatusCode >= 500 {
-		return CMSPushHealth{OK: false, Mode: "open_api", URL: base, StatusCode: resp.StatusCode, LatencyMs: elapsed, Error: fmt.Sprintf("CMS 返回服务端错误 HTTP %d", resp.StatusCode)}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return CMSPushHealth{OK: false, Mode: "open_api", URL: base, StatusCode: resp.StatusCode, LatencyMs: elapsed, Error: fmt.Sprintf("CMS 首页返回 HTTP %d", resp.StatusCode)}
 	}
-	msg := fmt.Sprintf("CMS Open API 连通正常（HTTP %d · %d ms）", resp.StatusCode, elapsed)
+	msg := fmt.Sprintf("CMS 服务可达（HTTP %d · %d ms），未提交转存或验证写入权限", resp.StatusCode, elapsed)
 	if strings.TrimSpace(token) == "" {
 		msg += "，请确认已填写 CMS_API_TOKEN"
 	}
@@ -285,7 +291,7 @@ func pushItemsViaWeComForward(ctx context.Context, client *http.Client, forwardU
 		if err != nil {
 			cancel()
 			summary.Failed++
-			summary.Results = append(summary.Results, CMSPushItemResult{Title: it.Title, URL: rawURL, OK: false, Status: "failed", Error: err.Error()})
+			summary.Results = append(summary.Results, CMSPushItemResult{Title: it.Title, URL: rawURL, OK: false, Status: "failed", Error: err.Error(), uncertain: true})
 			continue
 		}
 		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
@@ -296,11 +302,12 @@ func pushItemsViaWeComForward(ctx context.Context, client *http.Client, forwardU
 		if resp.StatusCode >= 400 {
 			summary.Failed++
 			summary.Results = append(summary.Results, CMSPushItemResult{
-				Title:  it.Title,
-				URL:    rawURL,
-				OK:     false,
-				Status: "failed",
-				Error:  fmt.Sprintf("CMS 转发接口返回 HTTP %d", resp.StatusCode),
+				Title:     it.Title,
+				URL:       rawURL,
+				OK:        false,
+				Status:    "failed",
+				Error:     fmt.Sprintf("CMS 转发接口返回 HTTP %d", resp.StatusCode),
+				uncertain: resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout,
 			})
 			continue
 		}
@@ -364,6 +371,11 @@ func enrichCMSReceipts(ctx context.Context, client *http.Client, listURL string,
 	case <-ctx.Done():
 		return
 	}
+	readCMSReceipts(ctx, client, listURL, summary, indices)
+}
+
+// readCMSReceipts is also used for delayed, read-only reconciliation.
+func readCMSReceipts(ctx context.Context, client *http.Client, listURL string, summary *CMSPushSummary, indices []int) {
 	pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(pollCtx, http.MethodGet, listURL+"?page=1&page_size=20", nil)
@@ -375,13 +387,14 @@ func enrichCMSReceipts(ctx context.Context, client *http.Client, listURL string,
 		return
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return
 	}
 	var doc struct {
+		Code int                  `json:"code"`
 		Data []cmsShareDownRecord `json:"data"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&doc) != nil || len(doc.Data) == 0 {
+	if json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&doc) != nil || (doc.Code != 0 && doc.Code != 200) || len(doc.Data) == 0 {
 		return
 	}
 	for _, idx := range indices {
@@ -396,7 +409,11 @@ func enrichCMSReceipts(ctx context.Context, client *http.Client, listURL string,
 			if !strings.EqualFold(strings.TrimSpace(rec.ShareID), sid) {
 				continue
 			}
-			if spwd != "" && strings.EqualFold(strings.TrimSpace(rec.SharePwd), spwd) {
+			password := strings.TrimSpace(rec.SharePwd)
+			if spwd != "" && password != "" && !strings.EqualFold(password, spwd) {
+				continue
+			}
+			if spwd != "" && password != "" {
 				match = rec
 				break
 			}
@@ -421,10 +438,10 @@ func enrichCMSReceipts(ctx context.Context, client *http.Client, listURL string,
 			if cmsAlreadyExistsRE.MatchString(remark) {
 				res.Status = "skipped"
 				res.Message = "CMS 已存在该资源：" + nonEmpty(remark, name)
-			} else if remark != "" {
+			} else {
 				res.Status = "failed"
 				res.OK = false
-				res.Error = "CMS 回执失败：" + remark
+				res.Error = "CMS 回执失败：" + nonEmpty(remark, "转存未成功")
 				res.Message = ""
 				if summary.Submitted > 0 {
 					summary.Submitted--
@@ -492,7 +509,7 @@ func PushItemsToCMS(ctx context.Context, client *http.Client, baseURL, token str
 		if err != nil {
 			cancel()
 			summary.Failed++
-			summary.Results = append(summary.Results, CMSPushItemResult{Title: it.Title, URL: rawURL, OK: false, Status: "failed", Error: err.Error()})
+			summary.Results = append(summary.Results, CMSPushItemResult{Title: it.Title, URL: rawURL, OK: false, Status: "failed", Error: err.Error(), uncertain: true})
 			continue
 		}
 		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
@@ -505,11 +522,11 @@ func PushItemsToCMS(ctx context.Context, client *http.Client, baseURL, token str
 			Message string `json:"message"`
 			Detail  string `json:"detail"`
 		}
-		_ = json.Unmarshal(bodyBytes, &res)
+		validJSON := json.Unmarshal(bodyBytes, &res) == nil
 		msg := strings.TrimSpace(nonEmpty(res.Msg, nonEmpty(res.Message, res.Detail)))
 		httpOK := resp.StatusCode >= 200 && resp.StatusCode < 300
 		codeOK := res.Code == nil || *res.Code == 200 || *res.Code == 0
-		if httpOK && codeOK {
+		if httpOK && validJSON && codeOK {
 			if msg == "" {
 				msg = "已提交至 CMS 转存队列"
 			}
@@ -530,11 +547,12 @@ func PushItemsToCMS(ctx context.Context, client *http.Client, baseURL, token str
 			}
 			summary.Failed++
 			summary.Results = append(summary.Results, CMSPushItemResult{
-				Title:  it.Title,
-				URL:    rawURL,
-				OK:     false,
-				Status: "failed",
-				Error:  errText,
+				Title:     it.Title,
+				URL:       rawURL,
+				OK:        false,
+				Status:    "failed",
+				Error:     errText,
+				uncertain: (httpOK && !validJSON) || resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout,
 			})
 		}
 	}

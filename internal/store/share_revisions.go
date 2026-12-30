@@ -96,7 +96,7 @@ func (s *Store) CreateShareRevision(ctx context.Context, job *TransferJob, finge
 		if err := tx.QueryRowContext(ctx, `SELECT status FROM transfer_jobs WHERE id=?`, existing).Scan(&status); err != nil {
 			return nil, err
 		}
-		if status != "completed" && status != "cleaned" {
+		if status != "completed" && status != "cleaned" && status != "split" {
 			return duplicate(existing)
 		}
 	}

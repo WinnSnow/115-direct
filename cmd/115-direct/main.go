@@ -30,6 +30,7 @@ import (
 	"github.com/local/115-direct/internal/subtitles"
 	"github.com/local/115-direct/internal/syncer"
 	"github.com/local/115-direct/internal/tmdb"
+	"github.com/local/115-direct/internal/tvbox"
 	"github.com/local/115-direct/internal/uploader"
 	"github.com/local/115-direct/internal/wecom"
 )
@@ -110,6 +111,7 @@ func main() {
 	jellyClient.HTTP.Transport = netproxy.New(st, "jellyfin")
 	jobs := organize.NewService(st, pan, tmdbClient, secret, organize.DirectoryConfig{STRMPath: cfg.STRMPath(), PendingPath: cfg.PendingDir, GatewayURL: cfg.PublicURL})
 	jobs.Refresh = jellyClient.Refresh
+	jobs.RefreshRescraped = jellyClient.RefreshRescraped
 	jobs.Watched = jellyClient.WatchedByTMDB
 	wecomLoader := func(ctx context.Context) (wecom.Config, error) {
 		var value wecom.Config
@@ -150,11 +152,16 @@ func main() {
 	runCtx, runCancel := context.WithCancel(context.Background())
 	defer runCancel()
 	migrationReadOnly := cmsConfig.MigrationReadOnly
+	cmsWorkerDone := make(chan struct{})
 	subtitleManager := subtitles.New(jobs, netproxy.New(st, "pan"), jellyClient.RefreshSubtitles)
 	if !migrationReadOnly {
 		subtitleManager.Start(runCtx)
 		jobs.OnPublished = subtitleManager.Queue
 		jobs.OnOrganized = rssService.QueueCMSSync
+		go func() {
+			defer close(cmsWorkerDone)
+			rssService.RunCMSSync(runCtx)
+		}()
 		jobs.Start(runCtx)
 	}
 	syncService := syncer.New(st, pan, secret, organize.DirectoryConfig{STRMPath: cfg.STRMPath(), PendingPath: cfg.PendingDir, GatewayURL: cfg.PublicURL})
@@ -381,6 +388,18 @@ func main() {
 		},
 	})
 	sched.Register(scheduler.JobSpec{
+		ID:                  "tmdb_recent_metadata",
+		Name:                "TMDB 元数据定时补全",
+		Description:         "按单集播出日期补齐简介、缩略图和剧集、季海报，更新评分与时长。保留手动修改，仅通知 Jellyfin 刷新有变化的条目。",
+		Category:            "organize",
+		DefaultEnabled:      true,
+		DefaultInterval:     360,
+		MinInterval:         60,
+		MaxInterval:         10080,
+		DefaultLookbackDays: 30,
+		RunWithLookback:     jobs.RefreshRecentMetadata,
+	})
+	sched.Register(scheduler.JobSpec{
 		ID:              "received_organize",
 		Name:            "115 接收目录增量整理",
 		Description:     "扫描 115 接收目录中尚未归类的资源并自动提交刮削整理队列。",
@@ -458,13 +477,22 @@ func main() {
 
 	api := &httpapi.Server{CMS: cmsRuntime, CMSListen: cfg.CMSLegacyAddr, GatewayListen: cfg.GatewayAddr, MigrationReadOnly: migrationReadOnly, Store: st, Pan: pan, Jobs: jobs, TMDB: tmdbClient, Jellyfin: jellyClient, Gateway: gateway, WeCom: wecomHandler, Auth: auth, Sync: syncService, Upload: uploadService, RSS: rssService, QB: qbService, Scheduler: sched, Backup: backupMgr, STRMRoot: cfg.STRMPath(), DataDir: cfg.DataDir}
 	api.Subtitles = subtitleManager
+	sources, sourceErr := tvbox.New(st, cfg.PublicURL)
+	if sourceErr != nil {
+		slog.Error("影视源配置读取失败，已关闭订阅分发")
+	} else {
+		api.TVBox = sources
+		if !migrationReadOnly {
+			go sources.Run(runCtx)
+		}
+	}
 	if !migrationReadOnly {
 		if err := api.RecoverUploadSessions(context.Background()); err != nil {
 			slog.Error("upload session recovery", "error", err)
 		}
 	}
 	adminServer := &http.Server{Addr: cfg.ListenAddr, Handler: api.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
-	gatewayServer := &http.Server{Addr: cfg.GatewayAddr, Handler: gateway, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+	gatewayServer := &http.Server{Addr: cfg.GatewayAddr, Handler: sources.Gateway(gateway), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
 	legacyServer := &http.Server{Addr: cfg.CMSLegacyAddr, Handler: cmsRuntime, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 	go serve("cms-legacy", legacyServer)
 	go serve("admin", adminServer)
@@ -479,6 +507,12 @@ func main() {
 	_ = gatewayServer.Shutdown(ctx)
 	_ = legacyServer.Shutdown(ctx)
 	runCancel()
+	if !migrationReadOnly {
+		select {
+		case <-cmsWorkerDone:
+		case <-ctx.Done():
+		}
+	}
 	// Give background workers holding LibraryMu/SQLite a brief chance to wind down cleanly.
 	jobs.LibraryMutex().Lock()
 	jobs.LibraryMutex().Unlock()

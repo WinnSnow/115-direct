@@ -33,7 +33,11 @@ type uploadArchiveStep struct {
 	OldPath   string          `json:"old_path"`
 }
 
-func (s *Service) previewUploadArchive(ctx context.Context, c DirectoryConfig, m store.MediaEntry, l store.MediaLink, category, sub string, extraDirs []string, targetName string) (*uploadArchivePlan, error) {
+// Reuse one read of a shared upload directory per plan, never across the
+// preview/submit boundary where changes must invalidate the preview.
+type uploadSourceListings map[string][]pan115.Entry
+
+func (s *Service) previewUploadArchive(ctx context.Context, c DirectoryConfig, m store.MediaEntry, l store.MediaLink, category, sub string, extraDirs []string, targetName string, sources uploadSourceListings) (*uploadArchivePlan, error) {
 	if c.LibraryCID == "" || c.LibraryCID == c.InboxCID || sub == "" {
 		return nil, fmt.Errorf("上传分类需要有效的115整理目录及二级分类")
 	}
@@ -41,9 +45,13 @@ func (s *Service) previewUploadArchive(ctx context.Context, c DirectoryConfig, m
 	if err != nil {
 		return nil, fmt.Errorf("上传来源记录缺失: %w", err)
 	}
-	entries, err := s.Pan.List(ctx, task.TargetCID)
-	if err != nil {
-		return nil, err
+	entries, loaded := sources[task.TargetCID]
+	if !loaded {
+		entries, err = s.Pan.List(ctx, task.TargetCID)
+		if err != nil {
+			return nil, err
+		}
+		sources[task.TargetCID] = entries
 	}
 	found := false
 	for _, e := range entries {

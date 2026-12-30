@@ -50,6 +50,7 @@ const STATUS_LABELS: Record<string, string> = {
   queued: '排队中',
   transferring: '转存中',
   received: '已接收',
+  split: '已拆分',
   matching: '识别中',
   organizing: '整理中',
   verifying: '校验中',
@@ -106,10 +107,12 @@ export function sourceLabel(source?: string): string {
     wecom: '企业微信',
     rss: '自动追更',
     inbox: '接收目录',
+    collection: '合集影片',
     local: '本地目录',
     manual: '手动整理',
     upload: '本地上传',
     scrape: '全库刮削',
+    rescrape: '重新刮削',
     organization: '媒体整理',
   }
   return (source && map[source]) || source || '系统'

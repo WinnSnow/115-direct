@@ -28,6 +28,8 @@ type Client struct {
 	BaseURL   string
 	Token     func(context.Context) (string, error)
 	Cache     *store.Store
+	// Set only on a short-lived manual scrape client, never on the shared client.
+	refresh *MetadataRefresh
 
 	discoverMu    sync.RWMutex
 	discoverCache map[string]discoverCacheEntry
@@ -63,6 +65,7 @@ type Details struct {
 	OriginalTitle    string          `json:"original_title"`
 	Year             int             `json:"year"`
 	OriginalLanguage string          `json:"original_language,omitempty"`
+	SearchTitles     []string        `json:"-"` // Localized release names from this work's translations.
 	OriginCountries  []string        `json:"origin_countries,omitempty"`
 	GenreIDs         []int           `json:"genre_ids,omitempty"`
 	Genres           []string        `json:"genres,omitempty"`
@@ -291,10 +294,11 @@ func (c *Client) DetailsFresh(ctx context.Context, kind string, id int64, maxAge
 	return c.details(ctx, kind, id, maxAge, url.Values{"language": {"zh-CN"}})
 }
 
-// TVDetailsWithExternalIDs includes the series IMDb ID in the same request.
-// Unlike movies, TMDB's ordinary TV details do not contain imdb_id.
+// Include the IMDb ID and localized names in the same series lookup. A
+// Korean show's display and original names may both differ from its
+// English release name.
 func (c *Client) TVDetailsWithExternalIDs(ctx context.Context, id int64) (*Details, error) {
-	return c.details(ctx, "tv", id, 0, url.Values{"language": {"zh-CN"}, "append_to_response": {"external_ids"}})
+	return c.details(ctx, "tv", id, 0, url.Values{"language": {"zh-CN"}, "append_to_response": {"external_ids,translations"}})
 }
 
 func (c *Client) details(ctx context.Context, kind string, id int64, maxAge time.Duration, params url.Values) (*Details, error) {
@@ -350,6 +354,9 @@ func (c *Client) details(ctx context.Context, kind string, id int64, maxAge time
 		ExternalIDs struct {
 			IMDbID string `json:"imdb_id"`
 		} `json:"external_ids"`
+		Translations struct {
+			Items []translatedTitle `json:"translations"`
+		} `json:"translations"`
 	}
 	path := "/" + kind + "/" + strconv.FormatInt(id, 10)
 	if err := c.getWithMaxAge(ctx, path, params, maxAge, &response); err != nil {
@@ -378,6 +385,13 @@ func (c *Client) details(ctx context.Context, kind string, id int64, maxAge time
 		return nil, fmt.Errorf("invalid TMDB details for %s/%d", kind, id)
 	}
 	title = c.preferChineseTitle(ctx, kind, id, title)
+	var searchTitles []string
+	for _, tr := range response.Translations.Items {
+		name := strings.TrimSpace(tr.Data.Name)
+		if (tr.Language == "en" || tr.Language == "zh") && name != title && name != original {
+			searchTitles = appendUnique(searchTitles, name)
+		}
+	}
 	countries := uniqueUpper(response.OriginCountry)
 	for _, country := range response.Production {
 		countries = appendUnique(countries, strings.ToUpper(strings.TrimSpace(country.Code)))
@@ -403,6 +417,7 @@ func (c *Client) details(ctx context.Context, kind string, id int64, maxAge time
 	}
 	return &Details{
 		Kind: kind, ID: response.ID, Title: title, OriginalTitle: original, Year: parseYear(date),
+		SearchTitles: searchTitles,
 		OriginalLanguage: strings.ToLower(strings.TrimSpace(response.OriginalLanguage)),
 		OriginCountries:  countries, GenreIDs: genres,
 		Genres: genreNames, Overview: response.Overview, Tagline: strings.TrimSpace(response.Tagline),
@@ -672,6 +687,8 @@ func pickCertification(kind string, releases []struct {
 
 type EpisodeDetails struct {
 	ID         int64          `json:"id"`
+	ShowID     int64          `json:"show_id,omitempty"`
+	Season     *int           `json:"season_number,omitempty"`
 	Number     int            `json:"episode_number"`
 	Title      string         `json:"name"`
 	Overview   string         `json:"overview"`
@@ -735,6 +752,9 @@ func (c *Client) Image(ctx context.Context, path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.refresh != nil {
+		req.Header.Set("Cache-Control", "no-cache")
+	}
 	client := c.ImageHTTP
 	if client == nil {
 		client = c.HTTP
@@ -791,6 +811,9 @@ func (c *Client) getUncached(ctx context.Context, path string, params url.Values
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
+	if c.refresh != nil {
+		req.Header.Set("Cache-Control", "no-cache")
+	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return err
@@ -824,6 +847,9 @@ func (c *Client) get(ctx context.Context, path string, params url.Values, out an
 }
 
 func (c *Client) getWithMaxAge(ctx context.Context, path string, params url.Values, maxAge time.Duration, out any) error {
+	if c.refresh != nil {
+		return c.refresh.fetch(ctx, path, params, out)
+	}
 	token, err := c.Token(ctx)
 	if err != nil || strings.TrimSpace(token) == "" {
 		return fmt.Errorf("TMDB token is not configured")

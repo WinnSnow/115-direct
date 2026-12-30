@@ -91,14 +91,31 @@ func (s *Service) resumeImage(ctx context.Context, e *store.Execution) (result e
 }
 
 func (s *Service) writeOwnedNFO(ctx context.Context, root, path string, nfo metadataNFO, owners []string) error {
-	nfo.Generator = "115 Direct"
-	raw, err := xml.MarshalIndent(nfo, "", "  ")
+	raw, err := encodeNFO(nfo)
 	if err != nil {
 		return err
 	}
-	return s.writeAsset(ctx, root, path, append([]byte(xml.Header), append(raw, '\n')...), owners)
+	return s.writeAsset(ctx, root, path, raw, owners)
 }
+
+func encodeNFO(nfo metadataNFO) ([]byte, error) {
+	nfo.Generator = "115 Direct"
+	raw, err := xml.MarshalIndent(nfo, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(xml.Header), append(raw, '\n')...), nil
+}
+
 func (s *Service) writeAsset(ctx context.Context, root, path string, data []byte, owners []string) error {
+	return s.writeAssetIfUnchanged(ctx, root, path, data, owners, nil)
+}
+
+var errAssetChanged = errors.New("刮削期间文件已变化，保留用户文件")
+
+// A manual image download can take seconds. When supplied, before is the
+// content hash from before that request; an empty hash means missing.
+func (s *Service) writeAssetIfUnchanged(ctx context.Context, root, path string, data []byte, owners []string, before *string) error {
 	a, err := s.Store.Asset(ctx, path)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -118,14 +135,29 @@ func (s *Service) writeAsset(ctx context.Context, root, path string, data []byte
 			}
 		}
 	}
+	if before != nil {
+		fi, err := os.Lstat(path)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if (err == nil && (*before == "" || !fi.Mode().IsRegular() || fi.Size() > 12<<20 || oldHash != *before)) ||
+			(err != nil && *before != "") {
+			return errAssetChanged
+		}
+	}
 	existing, err := os.ReadFile(path)
 	if err == nil {
-		if a == nil || store.ContentHash(existing) != oldHash {
+		if a == nil || store.ContentHash(existing) != oldHash || (before != nil && *before == "") {
+			if before != nil {
+				return errAssetChanged
+			}
 			s.Store.Audit(ctx, "scrape", "保留用户元数据: "+path)
 			return nil
 		}
 	} else if !os.IsNotExist(err) {
 		return err
+	} else if before != nil && *before != "" {
+		return errAssetChanged
 	}
 	body, _ := json.Marshal(assetStep{path, data, oldHash, owners, root})
 	id := "asset:" + store.ContentHash(body)
@@ -139,15 +171,14 @@ func (s *Service) writeAsset(ctx context.Context, root, path string, data []byte
 		return err
 	}
 	if e.Status == "completed" {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			e.Status = "planned"
-			if err := s.Store.PutExecution(ctx, *e); err != nil {
-				return err
-			}
-		} else if err != nil {
-			return err
-		} else {
+		// A -> B -> A -> B can revisit a completed journal entry. Never
+		// record B's hash while A is still on disk.
+		if existing != nil && store.ContentHash(existing) == store.ContentHash(data) {
 			return s.Store.PutAsset(ctx, store.Asset{Path: path, Hash: store.ContentHash(data), Owners: owners})
+		}
+		e.Status = "planned"
+		if err := s.Store.PutExecution(ctx, *e); err != nil {
+			return err
 		}
 	}
 	return s.resumeAsset(ctx, e)

@@ -26,7 +26,7 @@ func (s *Service) recognizeID(ctx context.Context, h tmdb.Hint) (*tmdb.Details, 
 		details[kind] = d
 		candidates = append(candidates, tmdb.Candidate{ID: d.ID, Kind: d.Kind, Title: d.Title, OriginalTitle: d.OriginalTitle, Year: d.Year})
 	}
-	candidates = tmdb.Rank(h, candidates)
+	candidates = tmdb.RankWithDetails(h, candidates, details["tv"])
 	if h.Title == "" && h.Kind != "" && len(candidates) == 1 {
 		return details[h.Kind], candidates, nil
 	}

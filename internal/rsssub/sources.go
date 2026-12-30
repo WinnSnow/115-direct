@@ -220,6 +220,9 @@ type RawFeedItem struct {
 	IsPrivateTorrent     bool
 	TMDBHintKind         string
 	TMDBHintID           int64
+	torznabTMDBID        int64 // Untyped source IDs are only evidence for matching, not a new library binding.
+	imdbID               int64
+	noTitle              bool // The query was substituted for a missing feed title.
 }
 
 type xmlRSS struct {
@@ -703,6 +706,12 @@ func parseFeedXMLWithOptions(sourceID, sourceLabel string, body []byte, stripTra
 		}
 		for _, attr := range it.TorznabAttrs {
 			switch strings.ToLower(strings.TrimSpace(attr.Name)) {
+			case "tmdbid", "tmdb_id":
+				if id, err := strconv.ParseInt(strings.TrimSpace(attr.Value), 10, 64); err == nil && id > 0 {
+					item.torznabTMDBID = id
+				}
+			case "imdbid", "imdb_id":
+				item.imdbID = imdbNumber(attr.Value)
 			case "infohash":
 				if explicitHash == "" {
 					if h := CanonicalInfoHash(attr.Value); h != "" {

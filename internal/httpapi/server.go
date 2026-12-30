@@ -33,6 +33,7 @@ import (
 	"github.com/local/115-direct/internal/subtitles"
 	"github.com/local/115-direct/internal/syncer"
 	"github.com/local/115-direct/internal/tmdb"
+	"github.com/local/115-direct/internal/tvbox"
 	"github.com/local/115-direct/internal/uploader"
 	"github.com/local/115-direct/internal/wecom"
 )
@@ -45,6 +46,7 @@ type Server struct {
 	Pan               pan115.Provider
 	Jobs              *organize.Service
 	Subtitles         *subtitles.Manager
+	TVBox             *tvbox.Service
 	TMDB              *tmdb.Client
 	Jellyfin          *jellyfin.Client
 	Gateway           *jellyfin.Gateway
@@ -163,6 +165,10 @@ func (s *Server) Handler() http.Handler {
 		api.Post("/api/v1/organize/local/queue", s.queueLocalOrganize)
 		api.Post("/api/v1/organize/local/queue/full", s.queueLocalOrganizeFull)
 		api.Post("/api/v1/organize/library/scrape", s.scrapeLibrary)
+		api.Post("/api/v1/organize/rescrape/preview", s.previewRescrape)
+		api.Post("/api/v1/organize/rescrape/execute", s.executeRescrape)
+		api.Get("/api/v1/organize/rescrape/{id}", s.rescrapeStatus)
+		api.Get("/api/v1/organize/scrapes", s.scrapeProgress)
 		api.Get("/api/v1/tmdb/search", s.searchTMDB)
 		api.Get("/api/v1/tmdb/details", s.tmdbDetails)
 		api.Get("/api/v1/tmdb/seasons", s.tmdbSeason)
@@ -232,6 +238,7 @@ func (s *Server) Handler() http.Handler {
 
 		api.Group(func(admin chi.Router) {
 			admin.Use(s.Auth.RequireAdmin)
+			admin.Route("/api/v1/tvbox", s.tvboxRoutes)
 			admin.Get("/api/v1/subtitles", s.subtitleStatus)
 			admin.Put("/api/v1/subtitles/settings", s.subtitleSettings)
 			admin.Post("/api/v1/subtitles/sync", s.subtitleSync)
@@ -266,6 +273,11 @@ func (s *Server) Handler() http.Handler {
 			admin.Delete("/api/v1/backup/snapshots/{name}", s.deleteSnapshot)
 			admin.Get("/api/v1/backup/config-export", s.exportRuleConfig)
 			admin.Post("/api/v1/backup/config-import", s.importRuleConfig)
+			admin.Put("/api/v1/rss/cms/config", s.saveCMSSyncConfig)
+			admin.Get("/api/v1/rss/cms/sync", s.listCMSSync)
+			admin.Get("/api/v1/rss/cms/sync/legacy-qb", s.listLegacyCMSBatches)
+			admin.Post("/api/v1/rss/cms/sync/legacy-qb", s.repairLegacyCMS)
+			admin.Post("/api/v1/rss/cms/sync/{id}/retry", s.retryCMSSync)
 			admin.Post("/api/v1/cms/check", s.cmsCheck)
 			admin.Post("/api/v1/cms/parse", s.cmsParse)
 			admin.Post("/api/v1/cms/preview", s.cmsPreview)
@@ -527,6 +539,7 @@ func (s *Server) check115(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
+
 type panQRAppStarter interface {
 	StartQRWithApp(ctx context.Context, app string) (*pan115.QRSession, error)
 }
@@ -1123,21 +1136,12 @@ func (s *Server) searchTMDB(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_request", "请输入搜索词")
 		return
 	}
-	items, err := s.TMDB.Search(r.Context(), query)
+	result, err := s.TMDB.Lookup(r.Context(), query, kind)
 	if err != nil {
 		writeError(w, 502, "tmdb_failed", err.Error())
 		return
 	}
-	if kind != "" {
-		filtered := make([]tmdb.Candidate, 0, len(items))
-		for _, item := range items {
-			if item.Kind == kind {
-				filtered = append(filtered, item)
-			}
-		}
-		items = filtered
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	writeJSON(w, http.StatusOK, result)
 }
 func (s *Server) testJellyfin(w http.ResponseWriter, r *http.Request) {
 	info, err := s.Jellyfin.Test(r.Context())

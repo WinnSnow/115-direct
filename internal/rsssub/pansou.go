@@ -150,7 +150,8 @@ func fetchPanSou(ctx context.Context, client *http.Client, cfg ExternalSourcesCo
 				continue
 			}
 			cleanTitle := CleanMediaTitle(note)
-			if cleanTitle == "" {
+			noTitle := cleanTitle == ""
+			if noTitle {
 				cleanTitle = q
 			}
 			pub := parseRSSDate(item.Datetime)
@@ -172,6 +173,7 @@ func fetchPanSou(ctx context.Context, client *http.Client, cfg ExternalSourcesCo
 					SourceID:   "pansou",
 					SourceName: srcLabel,
 					Title:      cleanTitle,
+					noTitle:    noTitle,
 					Link:       shareURL,
 					ShareURL:   shareURL,
 					ShareCode:  code,
@@ -188,6 +190,7 @@ func fetchPanSou(ctx context.Context, client *http.Client, cfg ExternalSourcesCo
 					SourceID:   "pansou",
 					SourceName: srcLabel,
 					Title:      cleanTitle,
+					noTitle:    noTitle,
 					Magnet:     mag,
 					InfoHash:   hash,
 					PubDate:    pub,
@@ -196,6 +199,9 @@ func fetchPanSou(ctx context.Context, client *http.Client, cfg ExternalSourcesCo
 				full, key, fname, sz := NormalizeED2K(item.URL)
 				if key == "" {
 					continue
+				}
+				if noTitle {
+					cleanTitle = "" // The ed2k filename is better evidence than the query.
 				}
 				out = append(out, RawFeedItem{
 					Kind:       "magnet",

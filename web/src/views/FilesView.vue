@@ -21,6 +21,7 @@ import {
   Server,
   Share2,
   ShieldCheck,
+  Sparkles,
   Trash2,
   WandSparkles,
   Wifi,
@@ -29,10 +30,11 @@ import {
 } from 'lucide-vue-next'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { filesApi, ingestApi, organizeApi, panApi, playbackApi, settingsApi } from '../api/endpoints'
-import type { DirectorySettings, OrganizationRecord, PlaybackDiagnoseResult } from '../api/types'
+import type { DirectorySettings, OrganizationRecord, PlaybackDiagnoseResult, RescrapeSelection } from '../api/types'
 import FileOpModal, { type FileOpAction, type FileOpRequest } from '../components/FileOpModal.vue'
 import MatchCorrectionModal, { type MatchModalTarget } from '../components/MatchCorrectionModal.vue'
 import PathChain from '../components/PathChain.vue'
+import RescrapeModal from '../components/RescrapeModal.vue'
 import ShareLinkModal, { type ShareLinkTarget } from '../components/ShareLinkModal.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 import { navigateTo, route } from '../router'
@@ -109,6 +111,28 @@ const loading = ref(false)
 const filterText = ref('')
 
 const checkedPaths = ref<string[]>([])
+const rescrape = ref<RescrapeSelection | null>(null)
+let browseVersion = 0
+
+function canRescrape(entry: DisplayEntry) {
+  if (activeTab.value !== 'output') return false
+  return entry.directory ? entry.path.split('/').length >= 3 : /\.strm$/i.test(entry.name)
+}
+
+const canRescrapeHere = computed(() =>
+  activeTab.value === 'output' && localPath.value && !loading.value &&
+  (localPath.value.split('/').length >= 3 || entries.value.some(e =>
+    e.directory ? /^Season \d{1,2}$/i.test(e.name) : /(?:\.strm|^(tvshow|movie|season)\.nfo)$/i.test(e.name),
+  )),
+)
+const rescrapePaths = computed(() => entries.value.filter(e => checkedPaths.value.includes(e.path) && canRescrape(e)).map(e => e.path))
+
+function openRescrape(paths: string[]) {
+  if (!canWrite.value || activeTab.value !== 'output' || loading.value || !paths.length) return
+  modalEntry.value = null
+  rescrape.value = { paths: [...paths] }
+}
+
 const fileOp = ref<FileOpRequest | null>(null)
 const matchTarget = ref<MatchModalTarget | null>(null)
 
@@ -256,11 +280,13 @@ async function loadRecentSTRMs() {
 
 async function loadEntries() {
   if (activeTab.value === 'diagnose') return
+  const version = ++browseVersion
   loading.value = true
   checkedPaths.value = []
   try {
     if (activeTab.value === 'pan') {
       const res = await filesApi.browse115(panCID.value)
+      if (version !== browseVersion) return
       entries.value = (res.entries || []).map(item => ({
         name: item.name,
         path: item.id,
@@ -270,6 +296,7 @@ async function loadEntries() {
       }))
     } else {
       const res = await filesApi.browseSTRM(activeTab.value, localPath.value)
+      if (version !== browseVersion) return
       localPath.value = res.path || ''
       entries.value = (res.entries || []).map(item => ({
         name: item.name,
@@ -281,14 +308,16 @@ async function loadEntries() {
       }))
     }
   } catch (err) {
+    if (version !== browseVersion) return
     entries.value = []
     reportError(err, '读取目录失败')
   } finally {
-    loading.value = false
+    if (version === browseVersion) loading.value = false
   }
 }
 
 function switchScope(next: BrowserScope) {
+  if (next === browserScope.value) return
   filterText.value = ''
   if (next === 'pan') {
     panCID.value = '0'
@@ -300,6 +329,8 @@ function switchScope(next: BrowserScope) {
 }
 
 watch(activeTab, next => {
+  entries.value = []
+  rescrape.value = null
   if (next === 'diagnose') {
     void loadRecentSTRMs()
   } else {
@@ -457,7 +488,7 @@ async function triggerOrganizeItem(entry: DisplayEntry) {
       title: entry.name,
       sourceName: entry.name,
       remoteIds: [remoteId],
-      initialKind: link?.kind === 'tv' ? 'tv' : 'movie',
+      initialKind: link?.kind === 'tv' || link?.kind === 'movie' ? link.kind : undefined,
       initialTmdbId: link?.tmdb_id || 0,
     }
   } catch (err) {
@@ -604,6 +635,10 @@ onMounted(async () => {
             <Search :size="13" />
             <input v-model="filterText" class="input" placeholder="筛选当前目录…" />
           </label>
+          <button v-if="canRescrapeHere && !checkedPaths.length" type="button" class="btn btn-sm"
+            :disabled="!canWrite" title="重新刮削当前作品或季目录" @click="openRescrape([localPath])">
+            <Sparkles :size="14" /> 重新刮削当前目录
+          </button>
           <button type="button" class="btn btn-sm" :disabled="!canWrite" @click="startOp('mkdir')">
             <FolderPlus :size="13" /> 新建目录
           </button>
@@ -671,6 +706,10 @@ onMounted(async () => {
       <div v-if="checkedPaths.length > 0" class="selection-bar">
         <span>已勾选 <strong>{{ checkedPaths.length }}</strong> 项</span>
         <div class="page-actions">
+          <button v-if="activeTab === 'output' && rescrapePaths.length" type="button" class="btn btn-primary btn-sm"
+            :disabled="!canWrite || loading" @click="openRescrape(rescrapePaths)">
+            <Sparkles :size="13" /> 重新刮削所选（{{ rescrapePaths.length }}）
+          </button>
           <button
             v-if="activeTab === 'pan'"
             type="button"
@@ -735,6 +774,10 @@ onMounted(async () => {
 
             <!-- Hover-revealed right-aligned floating action bar -->
             <div class="row-hover-bar" @click.stop>
+              <button v-if="canRescrape(item)" type="button" class="row-act accent"
+                title="从 TMDB 重新刮削资料与图片" :disabled="!canWrite || loading" @click="openRescrape([item.path])">
+                <Sparkles :size="12" /> 重新刮削
+              </button>
               <button
                 v-if="activeTab === 'output' && !item.directory && item.name.toLowerCase().endsWith('.strm')"
                 type="button"
@@ -1101,6 +1144,10 @@ onMounted(async () => {
           </div>
         </div>
         <div class="modal-footer">
+          <button v-if="isModalSTRM && activeTab === 'output'" type="button" class="btn"
+            :disabled="!canWrite || loading" @click="openRescrape([modalEntry.path])">
+            <Sparkles :size="14" /> 重新刮削
+          </button>
           <button
             v-if="activeTab === 'pan' && modalEntry"
             type="button"
@@ -1136,6 +1183,7 @@ onMounted(async () => {
     </div>
 
     <FileOpModal :request="fileOp" @close="fileOp = null" @done="loadEntries" />
+    <RescrapeModal v-if="rescrape" :selection="rescrape" @close="rescrape = null" @done="loadEntries" />
     <MatchCorrectionModal :target="matchTarget" @close="matchTarget = null" @done="loadEntries" />
     <ShareLinkModal :target="shareTarget" @close="shareTarget = null" />
   </div>

@@ -73,7 +73,9 @@ type Service struct {
 	inspections     torrentInspectCache
 
 	syncMu              sync.Mutex
+	externalConfigMu    sync.Mutex
 	cmsSyncMu           sync.Mutex
+	cmsSyncWake         chan struct{}
 	offlineSnapMu       sync.RWMutex
 	offlineSnapAt       time.Time
 	offlineByHash       map[string]pan115.OfflineTask
@@ -98,11 +100,12 @@ func NewService(st *store.Store, pan pan115.Provider, jobs *organize.Service, ht
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
 	return &Service{
-		Store:   st,
-		Pan:     pan,
-		Jobs:    jobs,
-		HTTP:    httpClient,
-		tgCache: newTelegraphCache(),
+		Store:       st,
+		Pan:         pan,
+		Jobs:        jobs,
+		HTTP:        httpClient,
+		tgCache:     newTelegraphCache(),
+		cmsSyncWake: make(chan struct{}, 1),
 	}
 }
 
@@ -127,15 +130,25 @@ func (s *Service) ExternalConfig(ctx context.Context) ExternalSourcesConfig {
 }
 
 func (s *Service) SaveExternalConfig(ctx context.Context, cfg ExternalSourcesConfig) (ExternalSourcesConfig, error) {
-	prev := s.ExternalConfig(ctx)
-	cfg.PanSouURL = strings.TrimRight(strings.TrimSpace(cfg.PanSouURL), "/")
-	cfg.PanSouToken = strings.TrimSpace(cfg.PanSouToken)
-	if cfg.PanSouToken == "********" {
-		cfg.PanSouToken = prev.PanSouToken
-	}
-	if cfg.PanSouURL != "" {
-		if _, err := validateCustomRSSURL(cfg.PanSouURL); err != nil {
-			return cfg, fmt.Errorf("PanSou 地址无效，须为 http:// 或 https:// 开头")
+	return s.saveExternalConfig(ctx, cfg, false)
+}
+
+// SaveCMSConfig shares the external-source configuration, but a CMS-only
+// edit must not replace feeds, their credentials or the PanSou/TG settings.
+func (s *Service) SaveCMSConfig(ctx context.Context, cfg ExternalSourcesConfig) (ExternalSourcesConfig, error) {
+	return s.saveExternalConfig(ctx, cfg, true)
+}
+
+func (s *Service) saveExternalConfig(ctx context.Context, cfg ExternalSourcesConfig, cmsOnly bool) (ExternalSourcesConfig, error) {
+	s.externalConfigMu.Lock()
+	defer s.externalConfigMu.Unlock()
+	prev := DefaultExternalSourcesConfig()
+	if s.Store != nil {
+		var saved ExternalSourcesConfig
+		if err := s.Store.GetSetting(ctx, "rss_external_sources", &saved); err == nil {
+			prev = saved
+		} else if !store.IsMissingSetting(err) {
+			return cfg, fmt.Errorf("读取已保存的外部源配置失败")
 		}
 	}
 	cfg.CMSMode = cfg.EffectiveCMSMode()
@@ -172,6 +185,21 @@ func (s *Service) SaveExternalConfig(ctx context.Context, cfg ExternalSourcesCon
 	if cfg.CMSJellyfinURL != "" {
 		if _, err := validateCustomRSSURL(cfg.CMSJellyfinURL); err != nil {
 			return cfg, fmt.Errorf("CMS Jellyfin 地址无效，须为 http:// 或 https:// 开头")
+		}
+	}
+	if cmsOnly {
+		cfg.PanSouEnabled, cfg.PanSouURL, cfg.PanSouToken = prev.PanSouEnabled, prev.PanSouURL, prev.PanSouToken
+		cfg.CustomFeeds, cfg.TGChannels, cfg.AdBlockWords = prev.CustomFeeds, prev.TGChannels, prev.AdBlockWords
+		return s.persistExternalConfig(ctx, cfg)
+	}
+	cfg.PanSouURL = strings.TrimRight(strings.TrimSpace(cfg.PanSouURL), "/")
+	cfg.PanSouToken = strings.TrimSpace(cfg.PanSouToken)
+	if cfg.PanSouToken == "********" {
+		cfg.PanSouToken = prev.PanSouToken
+	}
+	if cfg.PanSouURL != "" {
+		if _, err := validateCustomRSSURL(cfg.PanSouURL); err != nil {
+			return cfg, fmt.Errorf("PanSou 地址无效，须为 http:// 或 https:// 开头")
 		}
 	}
 	cleanedCh := make([]string, 0, len(cfg.TGChannels))
@@ -240,7 +268,10 @@ func (s *Service) SaveExternalConfig(ctx context.Context, cfg ExternalSourcesCon
 		})
 	}
 	cfg.CustomFeeds = cleanedFeeds
+	return s.persistExternalConfig(ctx, cfg)
+}
 
+func (s *Service) persistExternalConfig(ctx context.Context, cfg ExternalSourcesConfig) (ExternalSourcesConfig, error) {
 	if s.Store != nil {
 		if err := s.Store.PutSetting(ctx, "rss_external_sources", cfg); err != nil {
 			return cfg, err
@@ -812,6 +843,8 @@ func (s *Service) PushToCMS(ctx context.Context, items []CMSPushItem) (CMSPushSu
 
 type SearchRequest struct {
 	Query              string   `json:"query"`
+	MediaTitle         string   `json:"media_title,omitempty"` // Selected work, independent of the editable feed query.
+	MediaAliases       []string `json:"media_aliases,omitempty"`
 	Sources            []string `json:"sources"`
 	CustomURL          string   `json:"custom_url"`
 	IncludeKeywords    []string `json:"include_keywords"`
@@ -1149,6 +1182,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	}
 	spec := &cf.spec
 	meta := s.resolveSearchTMDB(ctx, req, spec)
+	work := newWorkMatcher(req, spec, meta)
 	query := meta.query
 
 	customFeedByID := map[string]CustomRSSFeed{}
@@ -1370,7 +1404,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 					if it.SearchText != "" {
 						hay += " " + it.SearchText
 					}
-					if matchesAnyLocalTerm(hay, matchTerms) {
+					if matchesAnyLocalTerm(hay, matchTerms) || (work != nil && work.match(&it).reason() == "") {
 						filtered = append(filtered, it)
 					}
 				}
@@ -1419,9 +1453,11 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			if kind == "" {
 				kind = "magnet"
 			}
+			match := work.match(&raw)
 			existing, ok := byHash[raw.InfoHash]
 			if !ok {
 				it := &SearchItem{
+					work:         match,
 					Kind:         kind,
 					InfoHash:     raw.InfoHash,
 					Title:        raw.Title,
@@ -1449,10 +1485,15 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			if existing.PubDate == nil && raw.PubDate != nil {
 				existing.PubDate = raw.PubDate
 			}
+			if existing.work == workUnconfirmed && match.reason() == "" {
+				existing.Title, existing.Subtitle = raw.Title, raw.Subtitle
+				existing.Parsed = ParseRelease(raw.Title, req.Season, req.EpisodeOffset)
+			}
+			existing.work = max(existing.work, match)
 			existing.mergeFeedMetadata(raw)
 			// A yearless alias of the same hash must not hide a dated remake.
 			// For strict checks, conflicting years are grounds to skip the hash.
-			if spec.ExpectedYear > 0 && spec.TMDBKind == "movie" && existing.Title != raw.Title {
+			if spec.ExpectedYear > 0 && spec.TMDBKind == "movie" && existing.Title != raw.Title && match.reason() == "" {
 				year := detectReleaseYear(raw.Title)
 				if year > 0 && (existing.Parsed.DetectedYear == 0 || (spec.StrictYear && spec.yearMismatch(year))) {
 					existing.Title = raw.Title
@@ -1520,7 +1561,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	if libIdx != nil && libIdx.Kind == "tv" && len(libIdx.Episodes) > 0 && s.TMDB != nil {
 		hasSeasonPack := false
 		for _, h := range order {
-			if byHash[h].Parsed.IsSeasonPack {
+			if byHash[h].work.reason() == "" && byHash[h].Parsed.IsSeasonPack {
 				hasSeasonPack = true
 				break
 			}
@@ -1547,7 +1588,9 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	if spec.TMDBKind == "tv" && spec.TMDBID > 0 && spec.Season == 0 && spec.EpisodeOffset == 0 && s.TMDB != nil {
 		ptrList := make([]*SearchItem, 0, len(order))
 		for _, h := range order {
-			ptrList = append(ptrList, byHash[h])
+			if it := byHash[h]; it.work.reason() == "" {
+				ptrList = append(ptrList, it)
+			}
 		}
 		if meta.details != nil {
 			autoAlign, tmdbSeasons = alignWithTMDBDetails(ctx, s.TMDB, spec.TMDBID, meta.details, ptrList)

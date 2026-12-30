@@ -73,11 +73,19 @@ func (s *Service) reorganizeRecord(ctx context.Context, id, kindOverride string,
 	if err != nil {
 		return nil, err
 	}
+	var pending *store.TransferJob
 	for _, j := range jobs {
 		if j.Source != "local" && j.Source != "manual" {
 			continue
 		}
-		if j.Status != "queued" && j.Status != "matching" && j.Status != "organizing" && j.Status != "verifying" {
+		if j.Source == "local" && j.Status == "waiting_match" && j.TMDBID == 0 && tmdbIDOverride == 0 && l.TMDBID == 0 && l.OutputPath == "" {
+			var ids []string
+			if json.Unmarshal(j.Expected, &ids) == nil && len(ids) == 1 && ids[0] == remoteID &&
+				(pending == nil || j.CreatedAt.Before(pending.CreatedAt)) {
+				pending = &j
+			}
+		}
+		if j.Status != "queued" && j.Status != "retry" && j.Status != "received" && j.Status != "matching" && j.Status != "organizing" && j.Status != "verifying" {
 			continue
 		}
 		var ids []string
@@ -113,6 +121,15 @@ func (s *Service) reorganizeRecord(ctx context.Context, id, kindOverride string,
 			return nil, err
 		}
 		return nil, nil
+	}
+	// Reuse the original single-file upload task (including its qB receipt)
+	// instead of accumulating another pending task on each retry.
+	if pending != nil {
+		if err := s.retryLocked(ctx, pending.ID); err != nil {
+			return nil, err
+		}
+		s.Store.Audit(ctx, "organize", "重新识别待匹配文件："+remoteID+"，复用任务 "+pending.ID)
+		return s.Store.GetJob(ctx, pending.ID)
 	}
 	kind, tmdbID := l.Kind, l.TMDBID
 	if kindOverride != "" {

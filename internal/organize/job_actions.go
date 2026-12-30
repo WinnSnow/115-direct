@@ -141,7 +141,16 @@ func (s *Service) GetJobContext(ctx context.Context, id string) (*JobContext, er
 		_ = json.Unmarshal(job.Actual, &rawEntries)
 	}
 	var expEntries []pan115.Entry
-	if len(job.Expected) > 0 {
+	localIDs := map[string]bool{}
+	if job.Source == "local" || job.Source == "manual" {
+		// These jobs store selected remote IDs, not 115 directory entries.
+		var ids []string
+		if json.Unmarshal(job.Expected, &ids) == nil {
+			for _, id := range ids {
+				localIDs[id] = true
+			}
+		}
+	} else if len(job.Expected) > 0 {
 		_ = json.Unmarshal(job.Expected, &expEntries)
 	}
 	expSizeByName := map[string]int64{}
@@ -190,14 +199,16 @@ func (s *Service) GetJobContext(ctx context.Context, id string) (*JobContext, er
 	}
 
 	// Collect all media_entries linked to this job via StageCID / organize_plan
-	seenRemote := map[string]bool{}
-	if job.StageCID != "" {
+	if job.StageCID != "" || len(localIDs) > 0 {
 		if links, lErr := s.Store.ListLinks(ctx); lErr == nil {
 			for _, l := range links {
-				if l.InboxID != job.StageCID || l.Deleted != "" {
+				selected := job.StageCID != "" && l.InboxID == job.StageCID
+				if job.Source == "local" || job.Source == "manual" {
+					selected = localIDs[l.RemoteID]
+				}
+				if !selected || l.Deleted != "" {
 					continue
 				}
-				seenRemote[l.RemoteID] = true
 				f := JobContextFile{
 					RemoteID:   l.RemoteID,
 					SourcePath: l.SourcePath,
@@ -256,7 +267,7 @@ func (s *Service) GetJobContext(ctx context.Context, id string) (*JobContext, er
 	}
 	diag := JobContextDiagnosis{
 		Category:              "match_ambiguous",
-		CanDeleteLibraryFiles: unorgCount > 0 || (hasPlacement && len(pl.FileCopies) > 0),
+		CanDeleteLibraryFiles: job.Source != "local" && job.Source != "manual" && (unorgCount > 0 || (hasPlacement && len(pl.FileCopies) > 0)),
 		UnorganizedFileCount:  unorgCount,
 	}
 
@@ -267,8 +278,11 @@ func (s *Service) GetJobContext(ctx context.Context, id string) (*JobContext, er
 	} else if len(out.Files) > 0 {
 		sampleName = out.Files[0].Name
 	}
+	if sampleName == "" {
+		sampleName = job.Title
+	}
+	hint := tmdb.ExtractHint(sampleName)
 	if sampleName != "" {
-		hint := tmdb.ExtractHint(sampleName)
 		if strings.TrimSpace(hint.Title) != "" {
 			diag.SuggestedQuery = strings.TrimSpace(hint.Title)
 		} else {
@@ -309,6 +323,9 @@ func (s *Service) GetJobContext(ctx context.Context, id string) (*JobContext, er
 		diag.Summary = "系统未能自动锁定唯一 TMDB 条目，请核对上方实际接收文件后选择正确的影视作品，或直接废弃此任务。"
 		diag.SuggestedKind = job.TMDBKind
 	}
+	if diag.SuggestedKind == "" || diag.SuggestedKind == "unknown" {
+		diag.SuggestedKind = hint.Kind
+	}
 	out.Diagnosis = diag
 	return out, nil
 }
@@ -320,6 +337,9 @@ func (s *Service) DismissJob(ctx context.Context, id string, opts DismissJobOpti
 	job, err := s.Store.GetJob(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if job.Status == "split" {
+		return nil, fmt.Errorf("合集已拆分，请选择具体影片处理")
 	}
 	if job.Status == "organizing" || job.Status == "transferring" {
 		return nil, fmt.Errorf("任务正在执行中，请稍候完成后再操作")

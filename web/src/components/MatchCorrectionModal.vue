@@ -9,9 +9,10 @@ import type {
   TMDBCandidate,
   TMDBDetails,
   TMDBSeasonDetails,
+  TMDBSeasonSummary,
 } from '../api/types'
 import { pushToast, reportError } from '../stores/app'
-import { formatBytes, sourceLabel } from '../utils/format'
+import { formatBytes, formatSeasonEpisode, sourceLabel } from '../utils/format'
 
 export interface MatchModalTarget {
   mode: 'confirm-job' | 'correction' | 'manual-single' | 'batch-records'
@@ -19,7 +20,8 @@ export interface MatchModalTarget {
   jobId?: string
   recordId?: string
   remoteIds?: string[]
-  batchItems?: Array<{ jobId?: string; recordId?: string }>
+  batchItems?: Array<{ recordId: string; sourceName: string; initialSeason?: number }>
+  initialCandidates?: TMDBCandidate[]
   initialKind?: 'movie' | 'tv'
   initialTmdbId?: number
   initialSeason?: number
@@ -36,20 +38,27 @@ const emit = defineEmits<{
   done: []
 }>()
 
-const kind = ref<'movie' | 'tv'>('movie')
+const kind = ref<'movie' | 'tv' | ''>('')
 const tmdbIdInput = ref('')
 const query = ref('')
 const candidates = ref<TMDBCandidate[]>([])
 const searching = ref(false)
+const searchMessage = ref('')
+const searchError = ref('')
+let searchSeq = 0
 
 const details = ref<TMDBDetails | null>(null)
 const detailsLoading = ref(false)
+const detailsError = ref('')
 const posterFailed = ref(false)
 const backdropFailed = ref(false)
+let detailsSeq = 0
 
 const seasonDetails = ref<TMDBSeasonDetails | null>(null)
 const seasonLoading = ref(false)
 const stillFailed = ref(false)
+const seasonError = ref('')
+let seasonSeq = 0
 
 // Manual single-file organize params
 const manual = reactive({
@@ -66,6 +75,8 @@ const manualPreviewBusy = ref(false)
 let manualSeq = 0
 
 // Correction params
+const isBatch = computed(() => props.target?.mode === 'batch-records')
+const isCorrection = computed(() => isBatch.value || props.target?.mode === 'correction')
 const correctionScope = ref<'work' | 'season' | 'file'>('work')
 const correctionSeason = ref(1)
 const correctionPreview = ref<CorrectionPreviewResponse | null>(null)
@@ -74,6 +85,15 @@ const correctionError = ref('')
 let correctionSeq = 0
 
 const submitting = ref(false)
+
+const selectedSeason = computed(() => manual.season === '' ? undefined :
+  details.value?.seasons?.find(s => s.season_number === Number(manual.season)))
+
+function seasonLabel(s: TMDBSeasonSummary) {
+  const name = s.season_number === 0 ? '特别篇 (Season 00)' : `第 ${s.season_number} 季`
+  const subtitle = s.name && s.name.replace(/\s/g, '') !== name.replace(/\s/g, '') ? s.name : ''
+  return [name, subtitle, s.air_date?.slice(0, 4), s.episode_count ? `${s.episode_count} 集` : ''].filter(Boolean).join(' · ')
+}
 
 // Job real-file context & safe dismiss state
 const jobCtx = ref<JobContext | null>(null)
@@ -100,7 +120,7 @@ const modalTitle = computed(() => {
 
 const canSubmit = computed(() => {
   if (!props.target || !details.value || detailsLoading.value || submitting.value) return false
-  if (props.target.mode === 'correction') return Boolean(correctionPreview.value) && !correctionBusy.value
+  if (isCorrection.value) return Boolean(correctionPreview.value?.digest) && !correctionBusy.value
   if (props.target.mode === 'manual-single') return Boolean(manualPlan.value) && !manualPreviewBusy.value
   return true
 })
@@ -109,20 +129,42 @@ function parseSeasonEpisodeFromText(text?: string): { season?: number; episode?:
   if (!text) return {}
   const m = text.match(/(?:S|Season[ ._-]*)(\d{1,2})[\s._-]*(?:E|Episode[ ._-]*)(\d{1,3})/i)
   if (m) return { season: Number(m[1]), episode: Number(m[2]) }
+  const season = text.match(/(?:^|[^a-z0-9])(?:Season[ ._-]*|S)(\d{1,2})(?![a-z0-9])|第\s*(\d{1,2})\s*季/i)
+  if (season) return { season: Number(season[1] ?? season[2]) }
   return {}
 }
 
+function sourceSeason(t: MatchModalTarget, parsed?: number) {
+  if (t.mode !== 'batch-records') return t.initialSeason ?? parsed
+  const seasons = t.batchItems?.map(i => i.initialSeason ?? parseSeasonEpisodeFromText(i.sourceName).season) ?? []
+  // Keep mixed selections in auto mode. Never spread the first row's S/E
+  // or TMDB's first season across a whole batch.
+  return seasons.every(s => s === seasons[0]) ? seasons[0] : undefined
+}
+
 function resetState(t: MatchModalTarget | null) {
+  searchSeq++
+  detailsSeq++
+  seasonSeq++
   manualSeq++
   correctionSeq++
   jobCtxSeq++
   candidates.value = []
+  searching.value = false
+  searchMessage.value = ''
+  searchError.value = ''
+  detailsLoading.value = false
+  detailsError.value = ''
+  seasonLoading.value = false
+  seasonError.value = ''
   details.value = null
   seasonDetails.value = null
   posterFailed.value = false
   backdropFailed.value = false
   stillFailed.value = false
   manualPlan.value = null
+  manualPreviewBusy.value = false
+  correctionBusy.value = false
   correctionPreview.value = null
   correctionError.value = ''
   jobCtx.value = null
@@ -133,14 +175,15 @@ function resetState(t: MatchModalTarget | null) {
   dismissing.value = false
   if (!t) return
 
-  kind.value = t.initialKind || 'movie'
+  const parsed = parseSeasonEpisodeFromText(t.sourceName || t.title)
+  const initS = sourceSeason(t, parsed.season)
+  const initE = t.initialEpisode && t.initialEpisode > 0 ? t.initialEpisode : parsed.episode
+  kind.value = t.initialKind || (initS !== undefined || parsed.season !== undefined ? 'tv' : '')
   tmdbIdInput.value = t.initialTmdbId && t.initialTmdbId > 0 ? String(t.initialTmdbId) : ''
   query.value = t.title || ''
-  const parsed = parseSeasonEpisodeFromText(t.sourceName || t.title)
-  const initS = t.initialSeason !== undefined && t.initialSeason >= 0 ? t.initialSeason : parsed.season
-  const initE = t.initialEpisode && t.initialEpisode > 0 ? t.initialEpisode : parsed.episode
-  manual.season = initS !== undefined ? String(initS) : ''
-  manual.episode = initE !== undefined ? String(initE) : ''
+  candidates.value = (Array.isArray(t.initialCandidates) ? t.initialCandidates : []).filter(c => !kind.value || c.kind === kind.value)
+  manual.season = t.mode !== 'correction' && initS !== undefined ? String(initS) : ''
+  manual.episode = !isCorrection.value && initE !== undefined ? String(initE) : ''
   manual.offset = 0
   manual.target = ''
   manual.mode = ''
@@ -148,16 +191,16 @@ function resetState(t: MatchModalTarget | null) {
   manual.allowMulti = false
 
   correctionScope.value = t.recordId && !t.jobId ? 'file' : 'work'
-  correctionSeason.value = initS && initS > 0 ? initS : 1
+  correctionSeason.value = initS ?? 1
 
   if (t.jobId) {
     void loadJobContext(t.jobId)
   }
 
-  if (t.initialTmdbId && t.initialTmdbId > 0) {
+  if (t.initialTmdbId && t.initialTmdbId > 0 && kind.value) {
     void loadDetailsById()
-  } else if (t.mode === 'confirm-job' && query.value.trim()) {
-    void searchCandidates()
+  } else if (query.value.trim()) {
+    void searchCandidates(true)
   }
 }
 
@@ -170,7 +213,7 @@ async function loadJobContext(jobId: string) {
     jobCtx.value = res
     dismissDeleteLibrary.value = Boolean(res.diagnosis?.can_delete_library_files)
     // Auto-prefill season/episode from RSS context if filenames lack SxxExx
-    if (res.rss && res.job.tmdb_kind === 'tv') {
+    if (props.target?.mode === 'confirm-job' && res.rss && res.job.tmdb_kind === 'tv') {
       if (manual.season === '' && res.rss.season && res.rss.season > 0) {
         manual.season = String(res.rss.season)
       }
@@ -188,10 +231,10 @@ async function loadJobContext(jobId: string) {
 function searchByActualFile() {
   const diag = jobCtx.value?.diagnosis
   if (!diag?.suggested_query) return
+  clearSearch()
   if (diag.suggested_kind === 'movie' || diag.suggested_kind === 'tv') {
     kind.value = diag.suggested_kind
   }
-  tmdbIdInput.value = ''
   query.value = diag.suggested_query
   void searchCandidates()
 }
@@ -227,42 +270,106 @@ async function confirmDismissJob() {
 watch(() => props.target, resetState, { immediate: true })
 
 watch([kind, tmdbIdInput], () => {
+  detailsSeq++
+  detailsLoading.value = false
+  detailsError.value = ''
   details.value = null
   seasonDetails.value = null
   manualPlan.value = null
+  manualPreviewBusy.value = false
   correctionPreview.value = null
+  correctionBusy.value = false
+  correctionError.value = ''
   manualSeq++
   correctionSeq++
-})
+}, { flush: 'sync' })
 
 watch(
   [() => manual.season, () => manual.episode, () => manual.offset, () => manual.target, () => manual.mode, () => manual.allowSpecial, () => manual.allowMulti],
   () => {
     manualPlan.value = null
+    manualPreviewBusy.value = false
     manualSeq++
   },
 )
 
-watch([correctionScope, correctionSeason], () => {
-  if (props.target?.mode === 'correction' && details.value) {
-    void loadCorrectionPreview()
+watch([details, () => manual.season], () => {
+  seasonSeq++
+  seasonDetails.value = null
+  seasonError.value = ''
+  seasonLoading.value = false
+  const n = Number(manual.season)
+  if (details.value?.kind === 'tv' && manual.season !== '' && Number.isInteger(n) && n >= 0 && n <= 99) {
+    void loadSeason(details.value.id, n)
   }
 })
 
-async function searchCandidates() {
-  if (!query.value.trim()) return
+watch([details, correctionScope, correctionSeason, () => manual.season, () => manual.allowSpecial, () => manual.allowMulti], () => {
+  if (isCorrection.value && details.value) void loadCorrectionPreview()
+})
+
+function clearSearch() {
+  searchSeq++
+  searching.value = false
+  searchMessage.value = ''
+  searchError.value = ''
+  candidates.value = []
+  tmdbIdInput.value = ''
+}
+
+function changeKind() {
+  clearSearch()
+  if (query.value.trim()) void searchCandidates()
+}
+
+async function searchCandidates(initial = false) {
+  const q = query.value.trim()
+  if (!q) return
+  const seq = ++searchSeq
+  // Editing the query or kind clears these. A second click on the same
+  // search must not discard a known candidate if TMDB goes offline.
+  const saved = candidates.value
+  const fallback = initial ? '显示任务保存的候选。' : '保留上次查询的候选。'
+  searchMessage.value = ''
+  searchError.value = ''
   searching.value = true
   try {
-    const res = await organizeApi.tmdbSearch(query.value.trim(), kind.value)
-    candidates.value = res.items || []
+    const res = await organizeApi.tmdbSearch(q, kind.value)
+    if (seq !== searchSeq) return
+    query.value = res.query || q
+    if (res.season && (!initial || (!isBatch.value && manual.season === ''))) {
+      manual.season = String(res.season)
+    }
+    const items = res.items || []
+    if (!items.length) {
+      searchMessage.value = saved.length ? '本次搜索没有新结果，' + fallback :
+        `未找到「${query.value}」的${kind.value === 'movie' ? '电影' : kind.value === 'tv' ? '剧集' : ''}候选。请核对片名或切换媒体类型。`
+      return
+    }
+    // Search results contain no ranking. Keep the original task's explanation
+    // attached to the same TV/movie ID, not to its position in the list.
+    candidates.value = items.map(item => {
+      const previous = saved.find(c => c.kind === item.kind && c.id === item.id)
+      return previous?.reasons?.length ? { ...item, score: previous.score, reasons: previous.reasons } : item
+    })
+    // Open the season picker for a sole exact series without submitting it.
+    const only = items[0]
+    if (items.length === 1 && only.kind === 'tv' && !tmdbIdInput.value &&
+        [only.title, only.original_title].some(title => title?.toLowerCase() === query.value.toLowerCase())) {
+      void selectCandidate(only)
+    }
   } catch (err) {
-    reportError(err, 'TMDB 搜索失败')
+    if (seq === searchSeq) {
+      searchError.value = `TMDB 搜索失败：${err instanceof Error ? err.message : String(err)}${saved.length ? '。' + fallback : ''}`
+    }
   } finally {
-    searching.value = false
+    if (seq === searchSeq) searching.value = false
   }
 }
 
 async function selectCandidate(c: TMDBCandidate) {
+  searchSeq++
+  searching.value = false
   kind.value = c.kind === 'tv' ? 'tv' : 'movie'
   tmdbIdInput.value = String(c.id)
   await loadDetailsById()
@@ -275,41 +382,41 @@ async function loadDetailsById() {
     return
   }
   const expectedKind = kind.value
+  if (!expectedKind) {
+    detailsError.value = '按 ID 查询时，请先选择电影或电视剧。'
+    return
+  }
+  const seq = ++detailsSeq
   detailsLoading.value = true
+  detailsError.value = ''
+  details.value = null
   posterFailed.value = false
   backdropFailed.value = false
   try {
     const data = await organizeApi.tmdbDetails(expectedKind, id)
-    if (kind.value !== expectedKind || Number(tmdbIdInput.value) !== id) return
+    if (seq !== detailsSeq) return
+    if (data.kind !== expectedKind || data.id !== id) throw new Error('条目与所选类型或 ID 不符')
+    if (data.kind === 'movie' && correctionScope.value === 'season') correctionScope.value = 'work'
     details.value = data
-    seasonDetails.value = null
-    if (expectedKind === 'tv') {
-      const sNum = manual.season !== '' ? Number(manual.season) : data.seasons?.find(s => s.season_number > 0)?.season_number ?? 1
-      if (Number.isInteger(sNum) && sNum >= 0) {
-        if (manual.season === '') manual.season = String(sNum)
-        await loadSeason(id, sNum)
-      }
-    }
-    if (props.target?.mode === 'correction') {
-      await loadCorrectionPreview()
-    }
   } catch (err) {
-    details.value = null
-    reportError(err, '读取 TMDB 详情失败')
+    if (seq === detailsSeq) detailsError.value = `读取 TMDB 详情失败：${err instanceof Error ? err.message : String(err)}`
   } finally {
-    detailsLoading.value = false
+    if (seq === detailsSeq) detailsLoading.value = false
   }
 }
 
 async function loadSeason(tmdbId: number, seasonNum: number) {
+  const seq = ++seasonSeq
   seasonLoading.value = true
+  seasonError.value = ''
   stillFailed.value = false
   try {
-    seasonDetails.value = await organizeApi.tmdbSeason(tmdbId, seasonNum)
-  } catch {
-    seasonDetails.value = null
+    const data = await organizeApi.tmdbSeason(tmdbId, seasonNum)
+    if (seq === seasonSeq) seasonDetails.value = data
+  } catch (err) {
+    if (seq === seasonSeq) seasonError.value = `读取第 ${seasonNum} 季失败：${err instanceof Error ? err.message : String(err)}`
   } finally {
-    seasonLoading.value = false
+    if (seq === seasonSeq) seasonLoading.value = false
   }
 }
 
@@ -317,9 +424,6 @@ function onSeasonPickerChange(event: Event) {
   const val = (event.target as HTMLSelectElement).value
   manual.season = val
   manual.episode = ''
-  if (details.value && val !== '') {
-    void loadSeason(details.value.id, Number(val))
-  }
 }
 
 function onEpisodePickerChange(event: Event) {
@@ -328,17 +432,22 @@ function onEpisodePickerChange(event: Event) {
 
 function buildCorrectionPayload() {
   const t = props.target!
+  const tv = details.value!.kind === 'tv'
   return {
-    ...(t.recordId && (correctionScope.value === 'file' || !t.jobId) ? { record_id: t.recordId } : { job_id: t.jobId }),
+    ...(isBatch.value ? { record_ids: t.batchItems!.map(i => i.recordId) } :
+      t.recordId && (correctionScope.value === 'file' || !t.jobId) ? { record_id: t.recordId } : { job_id: t.jobId }),
     kind: details.value!.kind,
     tmdb_id: details.value!.id,
-    scope: correctionScope.value,
-    ...(correctionScope.value === 'season' ? { season: Number(correctionSeason.value) } : {}),
+    scope: isBatch.value ? 'records' : correctionScope.value,
+    ...(!isBatch.value && correctionScope.value === 'season' ? { season: Number(correctionSeason.value) } : {}),
+    ...(tv && manual.season !== '' ? { override_season: Number(manual.season) } : {}),
+    ...(tv && manual.allowSpecial ? { allow_special: true } : {}),
+    ...(tv && manual.allowMulti ? { allow_multi: true } : {}),
   }
 }
 
 async function loadCorrectionPreview() {
-  if (!props.target || props.target.mode !== 'correction' || !details.value) return
+  if (!isCorrection.value || !details.value) return
   const seq = ++correctionSeq
   correctionBusy.value = true
   correctionError.value = ''
@@ -396,18 +505,10 @@ async function submit() {
     if (t.mode === 'manual-single' && manualPlan.value) {
       await organizeApi.executePlan({ ...buildManualPayload(), digest: manualPlan.value.digest })
       pushToast('单文件手动整理任务已提交', 'ok')
-    } else if (t.mode === 'correction' && correctionPreview.value) {
-      await organizeApi.executeCorrection({ ...buildCorrectionPayload(), digest: correctionPreview.value.digest })
-      pushToast(`已提交 ${correctionPreview.value.total} 个文件的纠错整理`, 'ok')
-    } else if (t.mode === 'batch-records' && t.batchItems?.length) {
-      for (const item of t.batchItems) {
-        if (item.recordId) {
-          await organizeApi.retryRecord(item.recordId, { kind: details.value.kind, id: details.value.id })
-        } else if (item.jobId) {
-          await ingestApi.confirmJob(item.jobId, details.value.kind, details.value.id)
-        }
-      }
-      pushToast(`已为 ${t.batchItems.length} 条记录提交批量纠错`, 'ok')
+    } else if (isCorrection.value && correctionPreview.value) {
+      const { digest, total } = correctionPreview.value
+      await organizeApi.executeCorrection({ ...buildCorrectionPayload(), digest })
+      pushToast(`已提交 ${total} 个文件的纠错整理`, 'ok')
     } else if (t.jobId) {
       const opts: { season?: number; episode?: number; allow_special?: boolean; allow_multi?: boolean } = {}
       if (details.value.kind === 'tv') {
@@ -439,7 +540,7 @@ async function submit() {
         <div>
           <span class="page-kicker">TMDB WORKBENCH</span>
           <h2 class="card-title">{{ modalTitle }}</h2>
-          <p class="card-desc mono" style="overflow-wrap: anywhere">{{ target.sourceName || target.title }}</p>
+          <p class="card-desc mono" style="overflow-wrap: anywhere">{{ isBatch ? target.title : target.sourceName || target.title }}</p>
         </div>
         <button type="button" class="btn btn-ghost btn-icon" aria-label="关闭媒体整理弹窗" @click="emit('close')">
           <X :size="16" />
@@ -523,7 +624,8 @@ async function submit() {
         <div class="match-query-grid">
           <label class="field">
             <span class="field-label">媒体类型</span>
-            <select v-model="kind" class="select" aria-label="媒体类型">
+            <select v-model="kind" class="select" aria-label="媒体类型" @change="changeKind">
+              <option value="">全部类型</option>
               <option value="movie">电影</option>
               <option value="tv">电视剧</option>
             </select>
@@ -554,13 +656,16 @@ async function submit() {
             class="input"
             aria-label="关键词"
             placeholder="或按中文/外文片名搜索 TMDB 候选…"
-            @keyup.enter="searchCandidates"
+            @input="clearSearch"
+            @keyup.enter="searchCandidates()"
           />
-          <button type="button" class="btn" :disabled="searching" @click="searchCandidates">
+          <button type="button" class="btn" :disabled="searching || !query.trim()" @click="searchCandidates()">
             <Search :size="14" /> {{ searching ? '搜索中…' : '查询候选' }}
           </button>
         </div>
 
+        <div v-if="searchError" class="callout danger" role="alert">{{ searchError }}</div>
+        <div v-else-if="searchMessage" class="field-help" role="status">{{ searchMessage }}</div>
         <div v-if="candidates.length" class="candidate-grid">
           <button
             v-for="item in candidates.slice(0, 8)"
@@ -583,13 +688,15 @@ async function submit() {
             <div class="candidate-copy">
               <strong>{{ item.title }}</strong>
               <small>{{ item.year || '年份未知' }} · #{{ item.id }} · {{ item.kind === 'tv' ? '电视剧' : '电影' }}</small>
+              <small v-if="item.reasons?.length" :title="item.reasons.join('；')">原任务评分 {{ item.score }} · {{ item.reasons[1] || item.reasons[0] }}</small>
               <p v-if="item.overview">{{ item.overview }}</p>
             </div>
           </button>
         </div>
 
+        <div v-if="detailsError" class="callout danger" role="alert">{{ detailsError }}</div>
         <!-- Step 2: Rich TMDB Metadata Card -->
-        <div v-if="details" class="meta-card">
+        <div v-if="details" class="meta-card" :class="{ 'batch-meta': isBatch }">
           <div class="meta-poster">
             <img
               v-if="details.poster_path && !posterFailed"
@@ -633,6 +740,11 @@ async function submit() {
           </div>
         </div>
 
+        <div v-if="seasonError && details?.kind === 'tv'" class="callout danger" role="alert">
+          {{ seasonError }}
+          <button type="button" class="btn btn-sm" @click="loadSeason(details.id, Number(manual.season))">重新读取季信息</button>
+        </div>
+
         <!-- Step 3A-Job: Optional Season / Episode Override for confirm-job TV mode -->
         <div v-if="target.mode === 'confirm-job' && details && details.kind === 'tv'" class="sub-panel">
           <div class="sub-panel-head">
@@ -645,8 +757,7 @@ async function submit() {
               <select :value="manual.season" class="select" aria-label="选择季" @change="onSeasonPickerChange">
                 <option value="">自动识别</option>
                 <option v-for="s in details.seasons" :key="s.season_number" :value="String(s.season_number)">
-                  {{ s.season_number === 0 ? '特别篇 (Season 00)' : `第 ${s.season_number} 季` }}
-                  {{ s.name ? `· ${s.name}` : '' }} ({{ s.episode_count || 0 }} 集)
+                  {{ seasonLabel(s) }}
                 </option>
               </select>
             </label>
@@ -707,8 +818,7 @@ async function submit() {
               <select :value="manual.season" class="select" aria-label="选择季" @change="onSeasonPickerChange">
                 <option value="">自动识别</option>
                 <option v-for="s in details.seasons" :key="s.season_number" :value="String(s.season_number)">
-                  {{ s.season_number === 0 ? '特别篇 (Season 00)' : `第 ${s.season_number} 季` }}
-                  {{ s.name ? `· ${s.name}` : '' }} ({{ s.episode_count || 0 }} 集)
+                  {{ seasonLabel(s) }}
                 </option>
               </select>
             </label>
@@ -805,9 +915,13 @@ async function submit() {
         </div>
 
         <!-- Step 3B: Correction Scope Preview -->
-        <div v-if="target.mode === 'correction' && details" class="sub-panel">
+        <div v-if="isCorrection && details" class="sub-panel">
+          <div v-if="isBatch" class="sub-panel-head">
+            <strong>仅纠错已选的 {{ target.batchItems?.length }} 个文件</strong>
+            <span v-if="details.kind === 'tv'" class="field-help">TMDB 按整部剧返回候选。选择目标季后，逐个保留原集号。</span>
+          </div>
           <div class="form-grid">
-            <label class="field">
+            <label v-if="!isBatch" class="field">
               <span class="field-label">纠错范围</span>
               <select v-model="correctionScope" class="select" :disabled="submitting">
                 <option value="work">整部作品（含已跳过文件）</option>
@@ -815,14 +929,35 @@ async function submit() {
                 <option v-if="target.recordId" value="file">仅当前文件</option>
               </select>
             </label>
-            <label v-if="correctionScope === 'season'" class="field">
-              <span class="field-label">指定季号</span>
+            <label v-if="!isBatch && correctionScope === 'season'" class="field">
+              <span class="field-label">原季号（筛选文件）</span>
               <input v-model.number="correctionSeason" class="input mono" type="number" min="0" max="99" />
+            </label>
+            <label v-if="details.kind === 'tv'" class="field">
+              <span class="field-label">目标季（保留各自集号）</span>
+              <select v-if="details.seasons?.length" v-model="manual.season" class="select" aria-label="目标季" :disabled="submitting">
+                <option value="">自动识别，保留每个文件的季号</option>
+                <option v-if="manual.season !== '' && !selectedSeason" :value="manual.season" disabled>第 {{ manual.season }} 季（TMDB 未收录）</option>
+                <option v-for="s in details.seasons" :key="s.season_number" :value="String(s.season_number)">
+                  {{ seasonLabel(s) }}
+                </option>
+              </select>
+              <input v-else v-model="manual.season" class="input mono" aria-label="目标季" type="number" min="0" max="99" placeholder="留空自动识别" />
+            </label>
+          </div>
+          <div v-if="details.kind === 'tv'" class="check-inline-row">
+            <label class="check-label">
+              <input v-model="manual.allowSpecial" type="checkbox" />
+              确认归入特别篇（Season 00）
+            </label>
+            <label class="check-label">
+              <input v-model="manual.allowMulti" type="checkbox" />
+              确认多集合集范围文件
             </label>
           </div>
           <div class="toolbar">
             <button type="button" class="btn btn-sm" :disabled="correctionBusy" @click="loadCorrectionPreview">
-              <RefreshCw :size="13" :class="{ spin: correctionBusy }" /> 刷新纠错范围
+              <RefreshCw :size="13" :class="{ spin: correctionBusy }" /> {{ correctionBusy ? '正在预览…' : '刷新纠错预览' }}
             </button>
             <span v-if="correctionPreview" class="field-help">
               共 {{ correctionPreview.total }} 个文件，其中 {{ correctionPreview.already_correct }} 个已匹配正确
@@ -833,10 +968,17 @@ async function submit() {
           <div v-if="correctionPreview?.items?.length" class="plan-list">
             <div v-for="item in correctionPreview.items" :key="item.remote_id" class="plan-item">
               <div class="plan-item-head">
-                <strong>{{ item.name }}</strong>
+                <strong class="correction-name">{{ item.name }}</strong>
                 <span class="badge" :class="item.skip ? 'neutral' : 'info'">{{ item.skip || '重新整理' }}</span>
               </div>
-              <div class="field-help mono">{{ item.output }}</div>
+              <strong v-if="details.kind === 'tv'">
+                {{ formatSeasonEpisode(item.season, item.episode, item.episode_end) }}
+                <template v-if="item.season === seasonDetails?.season_number">
+                  {{ seasonDetails.episodes?.find(e => e.episode_number === item.episode)?.name }}
+                </template>
+              </strong>
+              <div v-if="item.archive" class="field-help mono">115 归档：{{ item.archive }}</div>
+              <div class="field-help mono">成品：{{ item.output }}</div>
             </div>
           </div>
         </div>
@@ -894,11 +1036,17 @@ async function submit() {
 }
 
 .candidate-grid {
+  /* A scrollable grid can otherwise shrink to zero once details appear. */
+  flex-shrink: 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   max-height: 220px;
   overflow-y: auto;
+}
+
+.candidate-card:only-child {
+  grid-column: 1 / -1;
 }
 
 .candidate-card {
@@ -1025,6 +1173,13 @@ async function submit() {
   line-height: 1.55;
 }
 
+.batch-meta .meta-overview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
 .backdrop-details summary {
   font-size: 12px;
   color: var(--accent);
@@ -1120,7 +1275,10 @@ async function submit() {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  overflow-wrap: anywhere;
 }
+
+.correction-name { min-width: 0; }
 
 .plan-item-head {
   display: flex;
@@ -1278,9 +1436,24 @@ async function submit() {
 @media (max-width: 720px) {
   .match-query-grid,
   .candidate-grid,
-  .meta-card,
   .episode-preview {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .meta-card {
+    grid-template-columns: 56px minmax(0, 1fr);
+    gap: 10px;
+    padding: 10px;
+  }
+
+  .meta-poster img,
+  .meta-poster-fallback {
+    width: 56px;
+    height: 84px;
+  }
+
+  .batch-meta .meta-overview {
+    display: none;
   }
 }
 </style>

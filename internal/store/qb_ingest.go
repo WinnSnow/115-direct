@@ -10,9 +10,19 @@ import (
 // TrackQBIngestUpload runs before Enqueue, not at the end of the torrent scan:
 // a rapid upload may already be organized while the next file is being hashed.
 func (s *Store) TrackQBIngestUpload(ctx context.Context, hash, uploadID string) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO qb_ingest_files(hash,upload_id,created_at)
-		VALUES(?,?,?) ON CONFLICT(hash,upload_id) DO NOTHING`,
-		strings.ToLower(strings.TrimSpace(hash)), uploadID, time.Now().UTC())
+	return s.trackQBIngest(ctx, hash, uploadID, "")
+}
+
+// Single-file torrents use the normal per-file notification. Retain the
+// upload -> job association for subscription routing, even on rapid uploads.
+func (s *Store) TrackQBSingleUpload(ctx context.Context, hash, uploadID string) error {
+	return s.trackQBIngest(ctx, hash, uploadID, "individual")
+}
+
+func (s *Store) trackQBIngest(ctx context.Context, hash, uploadID, reported string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO qb_ingest_files(hash,upload_id,reported,created_at)
+		VALUES(?,?,?,?) ON CONFLICT(hash,upload_id) DO NOTHING`,
+		strings.ToLower(strings.TrimSpace(hash)), uploadID, reported, time.Now().UTC())
 	return err
 }
 
@@ -52,7 +62,7 @@ func (s *Store) BindQBIngestJob(ctx context.Context, jobID, remoteID string) err
 func (s *Store) IsQBIngestJob(ctx context.Context, jobID string) (bool, error) {
 	var found bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
-		SELECT 1 FROM qb_ingest_files WHERE job_id<>'' AND job_id=?)`, jobID).Scan(&found)
+		SELECT 1 FROM qb_ingest_files WHERE job_id<>'' AND job_id=? AND reported<>'individual')`, jobID).Scan(&found)
 	return found, err
 }
 
@@ -105,8 +115,8 @@ func pendingQBIngest(ctx context.Context, tx *sql.Tx) ([]QBIngestReport, error) 
 		JOIN qb_ingest_files f ON f.hash=q.hash AND f.upload_id=m.value
 		JOIN upload_tasks u ON u.id=f.upload_id
 		LEFT JOIN transfer_jobs j ON j.id=f.job_id
-		WHERE q.status<>'downloading' AND q.hash IN (
-			SELECT hash FROM qb_ingest_files WHERE reported NOT IN ('completed','skipped')
+		WHERE q.status<>'downloading' AND f.reported<>'individual' AND q.hash IN (
+			SELECT hash FROM qb_ingest_files WHERE reported NOT IN ('completed','skipped') AND reported<>'individual'
 		) ORDER BY q.hash, m.key`)
 	if err != nil {
 		return nil, err

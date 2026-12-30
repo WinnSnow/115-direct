@@ -60,12 +60,13 @@ type SearchItem struct {
 	TMDBHintKind         string        `json:"tmdb_hint_kind,omitempty"`
 	TMDBHintID           int64         `json:"tmdb_hint_id,omitempty"`
 	Parsed               ParsedRelease `json:"parsed"`
-	YearMismatch         bool          `json:"year_mismatch,omitempty"`
+	YearMismatch         bool          `json:"year_mismatch"` // false is an explicit verdict, not a missing field
 	Matched              bool          `json:"matched"`
 	FilterReason         string        `json:"filter_reason,omitempty"`
 	LibraryStatus        string        `json:"library_status"` // new | in_library | upgrade | seen_hash
 	LibraryNote          string        `json:"library_note,omitempty"`
 	Actionable           bool          `json:"actionable"` // Matched && (new || upgrade)
+	work                 workMatch
 }
 
 type LibrarySummary struct {
@@ -268,6 +269,13 @@ func (spec *FilterSpec) yearMismatch(year int) bool {
 }
 
 func (cf *compiledFilter) evaluate(item *SearchItem, lib *LibraryIndex, seenHashes map[string]string, seenEpisodes map[int]map[int]string, failedEpisodes map[int]map[int]bool, shareCache *shareCheckCache) {
+	// Keep unrelated releases in "全部" without attributing this work's
+	// year, library episodes or upgrade status to them.
+	if reason := item.work.reason(); reason != "" {
+		item.Matched, item.Actionable = false, false
+		item.FilterReason, item.LibraryStatus = reason, "new"
+		return
+	}
 	titleLower := strings.ToLower(item.Title)
 	matched := true
 	reason := ""

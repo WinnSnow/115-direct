@@ -58,10 +58,11 @@ func TestSearchMediaAndResourceRoutes(t *testing.T) {
 		case "/3/movie/9":
 			http.NotFound(w, r)
 		case "/3/tv/9":
-			if r.URL.Query().Get("append_to_response") != "external_ids" {
-				t.Error("TV lookup omitted external IDs")
+			if r.URL.Query().Get("append_to_response") != "external_ids,translations" {
+				t.Error("TV lookup omitted external IDs or localized names")
 			}
-			_, _ = io.WriteString(w, `{"id":9,"name":"怒火救援","first_air_date":"2023-07-01","external_ids":{"imdb_id":"tt1000009"}}`)
+			_, _ = io.WriteString(w, `{"id":9,"name":"怒火救援","first_air_date":"2023-07-01","external_ids":{"imdb_id":"tt1000009"},
+				"translations":{"translations":[{"iso_639_1":"en","data":{"name":"Man on Fire"}},{"iso_639_1":"zh","data":{"name":"怒火救援"}}]}}`)
 		case "/feed":
 			id := r.URL.Query().Get("imdb")
 			if (id != "tt1234567" && id != "tt0328107") || r.URL.Query().Get("q") != "Man on Fire" {
@@ -205,6 +206,11 @@ func TestSearchMediaAndResourceRoutes(t *testing.T) {
 	if got := search("tmdb:movie:226", "&kind=tv"); len(got.Items) != 0 {
 		t.Errorf("conflicting kinds must not return a film: %+v", got.Items)
 	}
+	var tv rsssub.DiscoverDetailResponse
+	call(http.MethodGet, "/api/v1/rss/discover/detail?kind=tv&id=9", "", &tv)
+	if tv.IMDbID != "tt1000009" || len(tv.Aka) != 1 || tv.Aka[0] != "Man on Fire" {
+		t.Errorf("series identity and release aliases lost: %v, %v", tv.IMDbID, tv.Aka)
+	}
 	var paired rsssub.DiscoverDetailResponse
 	call(http.MethodGet, "/api/v1/rss/discover/detail?kind=movie&id=226&douban_id=100226&year=2026&title="+url.QueryEscape("怒火救援"), "", &paired)
 	if paired.Year != 2026 || paired.DoubanID != "100226" || paired.TMDBID != 226 || paired.IMDbID != "tt1234567" ||
@@ -228,7 +234,7 @@ func TestSearchMediaAndResourceRoutes(t *testing.T) {
 			} `json:"parsed"`
 			Matched    bool  `json:"matched"`
 			Actionable bool  `json:"actionable"`
-			Mismatch   bool  `json:"year_mismatch"`
+			Mismatch   *bool `json:"year_mismatch"`
 			Private    bool  `json:"is_private_torrent"`
 			Deferred   bool  `json:"deferred_torrent"`
 			Bytes      int64 `json:"size_bytes"`
@@ -236,13 +242,16 @@ func TestSearchMediaAndResourceRoutes(t *testing.T) {
 	}
 	call(http.MethodPost, "/api/v1/rss/search", `{
 		"query":"怒火救援","sources":["rss:pt"],"tmdb_kind":"movie","tmdb_id":226,
-		"expected_year":2026,"imdb_id":"tt1234567","original_title":"Man on Fire","strict_year":true
+		"expected_year":2026,"imdb_id":"tt1234567","media_title":"怒火救援","media_aliases":["Man on Fire"],"original_title":"Man on Fire","strict_year":true
 	}`, &releases)
 	if len(releases.Items) != 2 || releases.Items[0].Parsed.Year != 2026 || !releases.Items[0].Matched {
 		t.Fatalf("unexpected resources: %+v", releases.Items)
 	}
+	if mismatch := releases.Items[0].Mismatch; mismatch == nil || *mismatch {
+		t.Error("matched year must explicitly return year_mismatch: false")
+	}
 	old := releases.Items[1]
-	if !old.Mismatch || !old.Private || !old.Deferred || old.Bytes != 15032385536 || old.Parsed.Year != 2004 || old.Matched || old.Actionable {
+	if old.Mismatch == nil || !*old.Mismatch || !old.Private || !old.Deferred || old.Bytes != 15032385536 || old.Parsed.Year != 2004 || old.Matched || old.Actionable {
 		t.Errorf("wrong metadata for old version: %+v", old)
 	}
 	if detailCalls.Load() != before+1 {

@@ -37,12 +37,12 @@ function makeItems(kind) {
   })
 }
 
-async function fixture(viewport, kind) {
+async function fixture(viewport, kind, options = {}) {
   const page = await browser.newPage({ viewport, reducedMotion: 'reduce', serviceWorkers: 'block' })
   page.setDefaultTimeout(15000)
   const errors = [], requests = []
-  const media = { ...work, kind }
-  const items = makeItems(kind)
+  const media = options.media || { ...work, kind }
+  const items = options.items || makeItems(kind)
   page.on('pageerror', e => errors.push(e.message))
   await page.addInitScript(theme => localStorage.setItem('direct-frost-theme', theme), viewport.width < 900 ? 'dark' : 'light')
   await page.route('**/*', async route => {
@@ -58,8 +58,8 @@ async function fixture(viewport, kind) {
     if (pathname === '/api/v1/search/media') json = { items: [media] }
     if (pathname === '/api/v1/rss/discover/detail') {
       json = {
-        ...media, tmdb_resolved: true, suggested_query: media.title,
-        seasons: kind === 'tv' ? [{ season_number: 1, episode_count: 48 }] : [],
+        ...media, tmdb_resolved: Boolean(media.tmdb_id), suggested_query: media.title,
+        seasons: options.seasons || (kind === 'tv' ? [{ season_number: 1, episode_count: 48 }] : []),
       }
     }
     if (pathname === '/api/v1/rss/search') {
@@ -68,9 +68,9 @@ async function fixture(viewport, kind) {
     }
     return route.fulfill({ json })
   })
-  await page.goto(base + '/search?q=' + encodeURIComponent(work.title))
+  await page.goto(base + '/search?q=' + encodeURIComponent(media.title))
   await page.getByRole('button', { name: '找资源', exact: true }).click()
-  const modal = page.getByRole('dialog', { name: work.title })
+  const modal = page.getByRole('dialog', { name: media.title })
   await modal.locator('.mrr-row').first().waitFor({ state: 'attached' })
   const shot = async name => {
     if (process.env.SCREENSHOT_DIR) {
@@ -111,14 +111,20 @@ async function verify(viewport, kind) {
   const backgroundScroll = await page.evaluate(() => window.scrollY)
   await button('筛选').click()
   await panel.waitFor()
+  if (wide) {
+    // The tray is attached before the dialog finishes widening. Measure both
+    // edges in the same frame, even when screenshots are disabled.
+    await page.waitForFunction(() => {
+      const main = document.querySelector('.media-work-modal .mre-root')
+      const side = main?.querySelector('.mre-filter-tray')
+      return side && side.getBoundingClientRect().left >= main.getBoundingClientRect().right
+    })
+  }
   await shot('filters')
   await noOverflow()
   assert.equal(await trigger.getAttribute('aria-expanded'), 'true')
   assert.ok((await visibleResultsHeight()) >= before - 45)
   if (wide) {
-    const side = await panel.boundingBox()
-    const main = await scroller.boundingBox()
-    assert.ok(side.x >= main.x + main.width)
     assert.ok(await firstRowVisible())
     await panelContent.hover()
     await page.mouse.wheel(0, 250)
@@ -211,7 +217,88 @@ async function verify(viewport, kind) {
   console.log(kind, viewport.width, 'filters, wheel scrolling, sources and tab switch passed')
 }
 
+async function verifySeasonYears(viewport) {
+  const media = {
+    source: 'tmdb', kind: 'tv', tmdb_id: 64840, title: '信号', year: 2016,
+    original_title: '시그널', imdb_id: 'tt5332206', aka: ['Signal', '信號'],
+  }
+  const seasons = [{ season_number: 1, episode_count: 16 }, { season_number: 2, episode_count: 8 }]
+  // An older server omits false. Both wire formats must keep a late season selectable.
+  const items = [
+    ['S01E01', 2016, false], ['S02E01', 2026, false], ['S02E02', 2026], ['S02E03', 2014],
+  ].map(([label, year, mismatch], i) => ({
+    kind: 'magnet', info_hash: String(i + 1).repeat(40), title: `Signal.${year}.${label}.1080p`,
+    sources: ['rss:1'], source_names: ['测试源'], matched: true, actionable: true, library_status: 'new',
+    year_mismatch: mismatch,
+    parsed: {
+      season: Number(label.slice(1, 3)), episode: Number(label.slice(4)), episode_label: label,
+      has_episode: true, detected_year: year, quality: { resolution: 1080 },
+    },
+  }))
+  for (const [i, title] of ['谷雨 (2026) 第5-6集 · 展开灭口的信号', '心动的信号 第二季', '识骨寻踪 · 信号中断'].entries()) {
+    items.push({
+      ...items[0], title, info_hash: '115:unrelated' + i, kind: 'share115', share_url: 'https://fixture.invalid/' + i,
+      matched: false, actionable: false, filter_reason: '片名与所选作品不符',
+      parsed: { season: 2, episode: i + 4, has_episode: true, quality: {} },
+    })
+  }
+  const { page, modal, requests, errors, shot } = await fixture(viewport, 'tv', { media, items, seasons })
+  const rows = modal.locator('.mrr-row')
+  assert.equal(await rows.count(), 3)
+  assert.equal(await modal.getByRole('button', { name: /^验链/ }).count(), 0)
+  assert.equal(await rows.filter({ hasText: /谷雨|心动的信号|识骨寻踪/ }).count(), 0)
+  await modal.getByRole('button', { name: '全部 (7)', exact: true }).click()
+  assert.equal(await rows.filter({ hasText: /谷雨|心动的信号|识骨寻踪/ }).count(), 3)
+  assert.equal(await modal.getByText('片名与所选作品不符', { exact: true }).count(), 3)
+  await modal.getByRole('button', { name: '匹配 (3)', exact: true }).click()
+  assert.deepEqual(await modal.locator('.mrr-year-warn').allTextContents(), ['年份不符 · 2014'])
+  await rows.first().getByRole('checkbox').check()
+  await modal.getByRole('button', { name: '全选当前有效' }).click()
+  assert.deepEqual(await modal.locator('.mrr-row.selected .mrr-ep-badge').allTextContents(), ['S02E01', 'S02E02'])
+  await modal.getByRole('button', { name: '清空', exact: true }).click()
+  await modal.getByRole('button', { name: '隐藏错年 (1)' }).click()
+  assert.deepEqual(await rows.locator('.mrr-ep-badge').allTextContents(), ['S02E01', 'S02E02'])
+  await shot('signal-season-two')
+  await modal.getByRole('button', { name: /第 1 季/ }).click()
+  assert.deepEqual(await rows.locator('.mrr-ep-badge').allTextContents(), ['S01E01'])
+  await modal.getByRole('button', { name: '全部季' }).click()
+  assert.equal(await rows.count(), 3)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].expected_year, 2016)
+  assert.equal(requests[0].tmdb_id, media.tmdb_id)
+  assert.equal(requests[0].media_title, media.title)
+  assert.equal(requests[0].original_title, media.original_title)
+  assert.deepEqual(requests[0].media_aliases, media.aka)
+  await Promise.all([
+    page.waitForResponse(r => r.url().endsWith('/api/v1/rss/search') && r.request().postDataJSON().query === 'Signal'),
+    modal.getByRole('button', { name: 'Signal', exact: true }).click(),
+  ])
+  assert.equal(requests.at(-1).media_title, media.title)
+  assert.equal(requests.at(-1).tmdb_id, media.tmdb_id)
+  assert.deepEqual(errors, [])
+  await page.close()
+  console.log('work identity, raw results, long-gap season, year filtering and batch selection passed', viewport.width)
+}
+
+async function verifyMovieYearsWithoutTmdbId() {
+  const media = { source: 'douban', kind: 'movie', douban_id: '100226', title: '怒火救援', year: 2026 }
+  const items = makeItems('movie').slice(0, 2)
+  items[0].title = 'Man.on.Fire.2026.1080p'
+  items[1].title = 'Man.on.Fire.2004.2160p'
+  const { page, modal, requests, errors } = await fixture({ width: 1280, height: 720 }, 'movie', { media, items })
+  assert.equal(requests[0].tmdb_id, undefined)
+  assert.equal(requests[0].tmdb_kind, 'movie')
+  assert.equal(requests[0].expected_year, 2026)
+  assert.deepEqual(await modal.locator('.mrr-year-warn').allTextContents(), ['年份不符 · 2004'])
+  assert.deepEqual(errors, [])
+  await page.close()
+  console.log('movie year guard without TMDB ID passed')
+}
+
 try {
+  await verifySeasonYears({ width: 1366, height: 768 })
+  await verifySeasonYears({ width: 390, height: 844 })
+  await verifyMovieYearsWithoutTmdbId()
   await verify({ width: 1366, height: 768 }, 'tv')
   await verify({ width: 390, height: 844 }, 'tv')
   await verify({ width: 1280, height: 720 }, 'movie')

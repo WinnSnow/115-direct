@@ -667,10 +667,12 @@ func (s *Service) enqueueTorrentUpload(ctx context.Context, cfg Config, t *store
 		if enqErr != nil {
 			return fmt.Errorf("加入 115 上传队列失败 %s: %w", info.Name(), enqErr)
 		}
-		if len(files) > 1 {
-			if err := s.Store.TrackQBIngestUpload(ctx, t.Hash, ut.ID); err != nil {
-				return fmt.Errorf("登记 qB 多文件入库批次失败: %w", err)
-			}
+		track := s.Store.TrackQBIngestUpload
+		if len(files) == 1 {
+			track = s.Store.TrackQBSingleUpload
+		}
+		if err := track(ctx, t.Hash, ut.ID); err != nil {
+			return fmt.Errorf("登记 qB 入库批次失败: %w", err)
 		}
 		if ut.Status != "completed" {
 			s.Upload.Enqueue(ut.ID)

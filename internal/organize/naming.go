@@ -10,9 +10,10 @@ import (
 )
 
 var (
-	episodeRE  = regexp.MustCompile(`(?i)S(\d{1,2})E(\d{1,3})\b(?:\s*[-~]\s*E?(\d{1,3})\b)?`)
-	qualityRE  = regexp.MustCompile(`(?i)(2160p|1080p|720p|4K|UHD|BluRay|WEB[- .]?DL|WEBRip|HDTV|REMUX|HDR10\+?|HDR|DV|DoVi|x26[45]|H\.26[45]|HEVC|AVC|TrueHD|Atmos|DTS(?:-HD)?|AAC)`)
-	languageRE = regexp.MustCompile(`(?i)(zh[-_.]?(?:cn|hans|hant)|chs|cht|eng|jpn|kor|forced|sdh)`)
+	episodeRE     = regexp.MustCompile(`(?i)S(\d{1,2})E(\d{1,3})\b(?:\s*[-~]\s*E?(\d{1,3})\b)?`)
+	episodeOnlyRE = regexp.MustCompile(`(?i)(?:第\s*(\d{1,3})\s*集|(?:^|[^a-z0-9])EP?[ ._-]*(\d{1,3})\b(?:\s*[-~]\s*(?:EP?)?(\d{1,3})\b)?)`)
+	qualityRE     = regexp.MustCompile(`(?i)(2160p|1080p|720p|4K|UHD|BluRay|WEB[- .]?DL|WEBRip|HDTV|REMUX|HDR10\+?|HDR|DV|DoVi|x26[45]|H\.26[45]|HEVC|AVC|TrueHD|Atmos|DTS(?:-HD)?|AAC)`)
+	languageRE    = regexp.MustCompile(`(?i)(zh[-_.]?(?:cn|hans|hant)|chs|cht|eng|jpn|kor|forced|sdh)`)
 )
 
 var videoExt = map[string]bool{".mkv": true, ".mp4": true, ".avi": true, ".ts": true, ".m2ts": true, ".mov": true, ".wmv": true, ".webm": true, ".iso": true}
@@ -155,7 +156,7 @@ type Episode struct{ Season, Start, End int }
 func parseEpisode(name string) (Episode, bool) {
 	match := episodeRE.FindStringSubmatch(name)
 	if len(match) == 0 {
-		return Episode{}, false
+		return episodeWithSeason(name, nil)
 	}
 	var ep Episode
 	fmt.Sscanf(match[1], "%d", &ep.Season)
@@ -165,6 +166,30 @@ func parseEpisode(name string) (Episode, bool) {
 		fmt.Sscanf(match[3], "%d", &ep.End)
 	}
 	return ep, true
+}
+
+// A season override can supply the missing half of EP03 or 第3集. Never
+// derive the episode from file order, a year, a resolution or an "全8集" tag.
+func episodeWithSeason(name string, override *int) (Episode, bool) {
+	season, ok := tmdb.SeasonNumber(name)
+	if override != nil {
+		season, ok = *override, true
+	}
+	if !ok {
+		return Episode{}, false
+	}
+	matches := episodeOnlyRE.FindAllStringSubmatch(name, 2)
+	if len(matches) != 1 {
+		return Episode{}, false
+	}
+	match := matches[0]
+	ep := Episode{Season: season}
+	fmt.Sscanf(first(match[1], match[2]), "%d", &ep.Start)
+	ep.End = ep.Start
+	if match[3] != "" {
+		fmt.Sscanf(match[3], "%d", &ep.End)
+	}
+	return ep, ep.Start > 0
 }
 
 func episodeName(details *tmdb.Details, ep Episode, original string) string {

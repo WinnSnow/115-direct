@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -879,6 +880,9 @@ func (s *Service) GetDiscoverDetail(ctx context.Context, req DiscoverDetailReque
 			out.TMDBID = tmdbDet.ID
 			out.IMDbID = tmdbDet.IMDbID
 			out.Title = tmdbDet.Title
+			if len(tmdbDet.SearchTitles) > 0 {
+				out.Aka = cleanSlice(slices.Concat(tmdbDet.SearchTitles, out.Aka))
+			}
 			if tmdbDet.OriginalTitle != "" {
 				out.OriginalTitle = tmdbDet.OriginalTitle
 			}

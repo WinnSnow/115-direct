@@ -1,11 +1,11 @@
 import { reactive } from 'vue'
 
-export type RouteSection = 'dashboard' | 'discover' | 'search' | 'ingest' | 'library' | 'policies' | 'observability' | 'settings' | 'demo'
+export type RouteSection = 'dashboard' | 'discover' | 'search' | 'ingest' | 'library' | 'sources' | 'policies' | 'observability' | 'settings' | 'demo'
 export type IngestTab = 'transfers' | 'subscriptions' | 'offline' | 'qbit' | 'uploads' | 'sync'
 export type LibraryTab = 'records' | 'files' | 'attention'
 export type PoliciesTab = 'version' | 'templates' | 'classification' | 'subtitles' | 'scheduler'
 export type ObservabilityTab = 'diagnose' | 'health' | 'playback' | 'logs'
-export type SettingsTab = 'pan' | 'qbit' | 'jellyfin' | 'tmdb' | 'wecom' | 'system' | 'users'
+export type SettingsTab = 'pan' | 'qbit' | 'cms-sync' | 'jellyfin' | 'tmdb' | 'wecom' | 'system' | 'users'
 
 export interface RouteState {
   section: RouteSection
@@ -19,9 +19,10 @@ const VALID_TABS: Record<RouteSection, string[]> = {
   search: [''],
   ingest: ['transfers', 'subscriptions', 'offline', 'qbit', 'uploads', 'sync'],
   library: ['records', 'files', 'attention'],
+  sources: ['', 'live', 'clients', 'settings'],
   policies: ['version', 'templates', 'classification', 'subtitles', 'scheduler'],
   observability: ['diagnose', 'health', 'playback', 'logs'],
-  settings: ['pan', 'qbit', 'jellyfin', 'tmdb', 'wecom', 'system', 'users'],
+  settings: ['pan', 'qbit', 'cms-sync', 'jellyfin', 'tmdb', 'wecom', 'system', 'users'],
   demo: ['subscriptions', 'transfers', 'frost', 'obsidian', 'linear'],
 }
 

@@ -226,8 +226,8 @@ func TestSyncJobToCMS(t *testing.T) {
 	}
 	pushesBefore := len(pushedURLs)
 	res, err = svc.SyncJobToCMS(ctx, &store.TransferJob{ID: "j5", Source: "local"}, details, []store.MediaEntry{{RemoteID: "rid-112"}})
-	if err != nil || res.Action != "skipped" || res.Reason != "share_snapshot_pending" {
-		t.Fatalf("expected skipped due to snapshot pending, got res=%+v err=%v", res, err)
+	if err != nil || res.Action != "pending" || res.Reason != "share_snapshot_pending" {
+		t.Fatalf("expected retry of the same snapshot, got res=%+v err=%v", res, err)
 	}
 	if len(pushedURLs) != pushesBefore {
 		t.Fatalf("must NOT push to CMS while snapshot is generating, pushed=%d before=%d", len(pushedURLs), pushesBefore)
@@ -294,5 +294,26 @@ func TestSyncJobToCMS(t *testing.T) {
 	probeSt, transient := CheckPublic115Share(ctx, snapSrv.Client(), "https://115cdn.com/s/swsnap01?password=abcd", "abcd")
 	if probeSt.Alive || !transient {
 		t.Fatalf("expected alive=false transient=true for snapshot pending, got st=%+v transient=%v", probeSt, transient)
+	}
+}
+
+func TestCMSManualDoesNotInheritUnrelatedSubscription(t *testing.T) {
+	ctx := t.Context()
+	st := newTestStore(t)
+	svc := NewService(st, nil, nil, nil)
+	if err := st.PutRSSSubscription(ctx, &store.RSSSubscription{
+		ID: "sub", TMDBID: 223386, TMDBKind: "tv", DeliveryTarget: "both", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SaveExternalConfig(ctx, ExternalSourcesConfig{CMSEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{"web", "local", "wecom"} {
+		id, reason, err := svc.registerCMS(ctx, &store.TransferJob{ID: source, Source: source},
+			&tmdb.Details{ID: 223386, Kind: "tv"}, []store.MediaEntry{{RemoteID: "f"}})
+		if err != nil || id != "" || reason != "disabled" {
+			t.Errorf("manual %s inherited another subscription: id=%s reason=%s err=%v", source, id, reason, err)
+		}
 	}
 }

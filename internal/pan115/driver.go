@@ -493,18 +493,13 @@ func (p *DriverProvider) beginMutation(ctx context.Context) error {
 
 func (p *DriverProvider) DownloadURL(ctx context.Context, pickCode, userAgent string) (string, map[string]string, error) {
 	if err := p.checkCooldown(); err != nil {
-		return "", nil, err
+		return "", nil, &DownloadError{reason: "115 风控冷静期中"}
 	}
 	if err := p.waitDownloadGate(ctx); err != nil {
 		return "", nil, err
 	}
-	c, _, err := p.current()
+	info, err := p.downloadInfo(ctx, pickCode, userAgent)
 	if err != nil {
-		return "", nil, err
-	}
-	info, err := callContext(ctx, func() (*driver.DownloadInfo, error) { return c.DownloadWithUA(pickCode, userAgent) })
-	if err != nil {
-		p.observeError(err)
 		return "", nil, err
 	}
 	headers := map[string]string{}

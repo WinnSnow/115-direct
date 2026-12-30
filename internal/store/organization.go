@@ -40,6 +40,8 @@ type OrganizationRecord struct {
 	Error           string    `json:"error,omitempty"`
 	RetryBlocked    string    `json:"retry_blocked,omitempty"`
 	UpdatedAt       time.Time `json:"updated_at"`
+	// Project via the HTTP layer's typed TMDB fields, never raw job JSON.
+	MatchCandidates json.RawMessage `json:"-"`
 }
 type organizationItem struct {
 	Media MediaEntry `json:"media"`
@@ -106,6 +108,22 @@ func (s *Store) OrganizationJobs(ctx context.Context) ([]TransferJob, error) {
 		jobs = append(jobs, *j)
 	}
 	return jobs, rows.Err()
+}
+
+// A manual selection or a successful retry can resolve earlier attempts for
+// the exact same single file. Do not settle a whole directory by matching one
+// member, or touch unrelated jobs that merely share a staging directory.
+func (s *Store) CompleteLocalMatch(ctx context.Context, sourceID, title string, link MediaLink) error {
+	if sourceID == "" || link.RemoteID == "" || link.TMDBID <= 0 || link.OutputPath == "" {
+		return nil
+	}
+	original, _ := json.Marshal([]string{sourceID})
+	published, _ := json.Marshal([]string{link.RemoteID})
+	_, err := s.db.ExecContext(ctx, `UPDATE transfer_jobs
+		SET status='completed',expected=?,title=?,tmdb_kind=?,tmdb_id=?,candidates=NULL,error='',updated_at=?
+		WHERE source='local' AND status='waiting_match' AND tmdb_id=0 AND expected=?`,
+		published, title, link.Kind, link.TMDBID, time.Now().UTC(), original)
+	return err
 }
 
 func (s *Store) OrganizationRecords(ctx context.Context, filter RecordFilter) ([]OrganizationRecord, int, error) {
@@ -181,6 +199,7 @@ func (s *Store) OrganizationRecords(ctx context.Context, filter RecordFilter) ([
 		case "waiting_match":
 			r.Status = "unrecognized"
 			r.Error = Redact(j.Error)
+			r.MatchCandidates = j.Candidates
 			if j.TMDBID > 0 {
 				r.Status = "needs_confirmation"
 			}

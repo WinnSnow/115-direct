@@ -19,21 +19,22 @@ import (
 )
 
 type OrganizeRequest struct {
-	IDs          []string `json:"ids"`
-	Kind         string   `json:"kind"`
-	TMDBID       int64    `json:"tmdb_id"`
-	Target       string   `json:"target"`
-	Mode         string   `json:"mode"`
-	Season       *int     `json:"season,omitempty"`
-	Episode      *int     `json:"episode,omitempty"`
-	EpisodeEnd   *int     `json:"episode_end,omitempty"`
-	Offset       int      `json:"offset"`
+	IDs                []string `json:"ids"`
+	Kind               string   `json:"kind"`
+	TMDBID             int64    `json:"tmdb_id"`
+	Target             string   `json:"target"`
+	Mode               string   `json:"mode"`
+	Season             *int     `json:"season,omitempty"`
+	Episode            *int     `json:"episode,omitempty"`
+	EpisodeEnd         *int     `json:"episode_end,omitempty"`
+	Offset             int      `json:"offset"`
 	AllowSpecial       bool     `json:"allow_special"`
 	AllowMulti         bool     `json:"allow_multi"`
+	PreserveEpisodes   bool     `json:"preserve_episodes,omitempty"`
 	AllowUpgrade       bool     `json:"allow_upgrade,omitempty"`
 	SkipWatchedUpgrade bool     `json:"skip_watched_upgrade,omitempty"`
 	Manual             bool     `json:"manual"`
-	Digest       string   `json:"digest,omitempty"`
+	Digest             string   `json:"digest,omitempty"`
 }
 type PlanItem struct {
 	Media    store.MediaEntry   `json:"media"`
@@ -124,6 +125,8 @@ func (s *Service) buildPlan(ctx context.Context, c DirectoryConfig, r OrganizeRe
 		watched = s.Watched(ctx, d.Kind, d.ID)
 	}
 	seen := map[string]bool{}
+	uploadSources := make(uploadSourceListings)
+	episodeRegex := regexp.MustCompile(o.EpisodeRegex)
 	for _, id := range r.IDs {
 		if seen[id] {
 			return nil, fmt.Errorf("重复文件选择")
@@ -187,18 +190,23 @@ func (s *Service) buildPlan(ctx context.Context, c DirectoryConfig, r OrganizeRe
 		}
 		ep := Episode{}
 		if d.Kind == "tv" {
-			re := regexp.MustCompile(o.EpisodeRegex)
-			if len(re.FindAllStringSubmatch(m.Name, -1)) > 1 && r.Episode == nil {
+			matches := episodeRegex.FindAllStringSubmatch(m.Name, 2)
+			if r.PreserveEpisodes && r.Manual && l.Kind == "tv" && l.Episode > 0 {
+				// Batch correction changes the work/season, not the individual
+				// episode assignments (including earlier manual corrections).
+				ep = Episode{l.Season, l.Episode, max(l.Episode, l.EpisodeEnd)}
+			} else if len(matches) > 1 && r.Episode == nil {
 				return nil, fmt.Errorf("多个季集标记不明确，请人工指定单文件季集")
-			}
-			matches := re.FindStringSubmatch(m.Name)
-			if len(matches) >= 3 {
-				fmt.Sscanf(matches[1], "%d", &ep.Season)
-				fmt.Sscanf(matches[2], "%d", &ep.Start)
+			} else if len(matches) > 0 {
+				match := matches[0]
+				fmt.Sscanf(match[1], "%d", &ep.Season)
+				fmt.Sscanf(match[2], "%d", &ep.Start)
 				ep.End = ep.Start
-				if len(matches) > 3 && matches[3] != "" {
-					fmt.Sscanf(matches[3], "%d", &ep.End)
+				if len(match) > 3 && match[3] != "" {
+					fmt.Sscanf(match[3], "%d", &ep.End)
 				}
+			} else if o.EpisodeRegex == episodeRE.String() {
+				ep, _ = episodeWithSeason(m.Name, r.Season)
 			}
 			if r.Season != nil {
 				ep.Season = *r.Season
@@ -375,7 +383,7 @@ func (s *Service) buildPlan(ctx context.Context, c DirectoryConfig, r OrganizeRe
 			ext := filepath.Ext(m.Name)
 			stem := strings.TrimSuffix(filepath.Base(relSlash), filepath.Ext(relSlash))
 			targetName := safeName(stem) + ext
-			upload, err := s.previewUploadArchive(ctx, c, *m, *l, category, sub, extraDirs, targetName)
+			upload, err := s.previewUploadArchive(ctx, c, *m, *l, category, sub, extraDirs, targetName, uploadSources)
 			if err != nil {
 				return nil, err
 			}
@@ -625,7 +633,14 @@ func (s *Service) processManual(ctx context.Context, c DirectoryConfig, j *store
 			return fail(err)
 		}
 	}
+	// executePlan may have adopted a classified copy with a new remote ID.
+	// Don't undo persistArchivedPlan when saving the final job status.
+	j.Actual, _ = json.Marshal(p)
+	j.Expected, _ = json.Marshal(p.Request.IDs)
 	if err := s.refreshLibrary(ctx); err != nil {
+		return fail(err)
+	}
+	if err := s.completeLocalMatches(ctx, &p); err != nil {
 		return fail(err)
 	}
 	j.Status = "completed"
@@ -668,17 +683,39 @@ func (s *Service) finishModern(ctx context.Context, c DirectoryConfig, j *store.
 	if err := s.refreshLibrary(ctx); err != nil {
 		return fail(err)
 	}
+	if j.Source == "local" {
+		j.Expected, _ = json.Marshal(p.Request.IDs)
+		if err := s.completeLocalMatches(ctx, &p); err != nil {
+			return fail(err)
+		}
+	}
 	j.Status = "completed"
 	j.Error = ""
 	j.CleanupAt = nil
 	if err := s.Store.UpdateJob(ctx, j); err != nil {
 		return err
 	}
-	if j.Source == "wecom" || j.Source == "web" || j.Source == "rss" || j.Source == "local" {
+	if j.Source == "wecom" || j.Source == "web" || j.Source == "rss" || j.Source == "local" || j.Source == "collection" {
 		s.notifyOrganized(ctx, j, d, items)
 	}
 	if s.Options(ctx).ReceiveCleanupMode == "immediate" && j.StageCID != "" && j.Source != "local" && j.Source != "scrape" {
 		_, _ = s.cleanupReceivedLocked(ctx)
+	}
+	return nil
+}
+
+func (s *Service) completeLocalMatches(ctx context.Context, plan *OrganizePlan) error {
+	for _, item := range plan.Items {
+		if item.Skip != "" {
+			continue
+		}
+		sourceID := item.Link.RemoteID
+		if item.Upload != nil {
+			sourceID = item.Upload.OriginalID
+		}
+		if err := s.Store.CompleteLocalMatch(ctx, sourceID, plan.Details.Title, item.Link); err != nil {
+			return err
+		}
 	}
 	return nil
 }
