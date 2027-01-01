@@ -626,6 +626,14 @@ func (h *Handler) reply(ctx context.Context, user, content string) {
 }
 
 func (h *Handler) Send(ctx context.Context, user, content string) error {
+	return h.sendToUser(ctx, user, content, nil)
+}
+
+func (h *Handler) SendNotice(ctx context.Context, user string, msg notice.Message) error {
+	return h.sendToUser(ctx, user, msg.Text(), h.mediaArticle(ctx, msg, "🎬"))
+}
+
+func (h *Handler) sendToUser(ctx context.Context, user, content string, article *newsArticle) error {
 	appID, realUser := splitSender(user)
 	rootCfg, err := h.Config(ctx)
 	if err != nil {
@@ -638,7 +646,7 @@ func (h *Handler) Send(ctx context.Context, user, content string) error {
 	if strings.TrimSpace(realUser) == "" {
 		realUser = AlertRecipients(cfg)
 	}
-	return h.sendWithConfig(ctx, cfg, realUser, content)
+	return h.sendWithConfig(ctx, cfg, realUser, content, article)
 }
 
 func (h *Handler) PushMessage(ctx context.Context, appID, user, content string) error {
@@ -663,15 +671,24 @@ func (h *Handler) PushMessage(ctx context.Context, appID, user, content string) 
 	if target == "" {
 		target = AlertRecipients(cfg)
 	}
-	return h.sendWithConfig(ctx, cfg, target, content)
+	return h.sendWithConfig(ctx, cfg, target, content, nil)
 }
 
-func (h *Handler) sendWithConfig(ctx context.Context, cfg Config, user, content string) error {
+func (h *Handler) sendWithConfig(ctx context.Context, cfg Config, user, content string, article *newsArticle) error {
 	token, err := h.token(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	payload, _ := json.Marshal(map[string]any{"touser": user, "msgtype": "text", "agentid": cfg.AgentID, "text": map[string]string{"content": content}, "safe": 0})
+	message := map[string]any{"touser": user, "agentid": cfg.AgentID}
+	if article != nil {
+		message["msgtype"] = "news"
+		message["news"] = map[string]any{"articles": []*newsArticle{article}}
+	} else {
+		message["msgtype"] = "text"
+		message["text"] = map[string]string{"content": content}
+		message["safe"] = 0
+	}
+	payload, _ := json.Marshal(message)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token="+url.QueryEscape(token), strings.NewReader(string(payload)))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := h.HTTP.Do(req)
@@ -694,6 +711,11 @@ func (h *Handler) sendWithConfig(ctx context.Context, cfg Config, user, content 
 	if *result.ErrCode != 0 {
 		if *result.ErrCode == 40014 || *result.ErrCode == 42001 {
 			h.invalidateTokenKey(cfg.CorpID, cfg.Secret)
+		}
+		// Retry only an explicitly rejected card. An ambiguous response or
+		// partial delivery could otherwise duplicate a successful receipt.
+		if article != nil && result.InvalidUser == "" && result.UnlicensedUser == "" {
+			return h.sendWithConfig(ctx, cfg, user, content, nil)
 		}
 		return fmt.Errorf("WeCom send: %d %s", *result.ErrCode, result.ErrMsg)
 	}

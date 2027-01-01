@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/tmdb"
@@ -16,8 +17,8 @@ type qbReceipt struct{ category, key, title, body string }
 
 func captureQBReceipts(s *Service) *[]qbReceipt {
 	var out []qbReceipt
-	s.Alert = func(_ context.Context, category, key, title, body string) {
-		out = append(out, qbReceipt{category, key, title, body})
+	s.Alert = func(_ context.Context, category, key string, msg notice.Message) {
+		out = append(out, qbReceipt{category, key, msg.Title, msg.Body})
 	}
 	return &out
 }
@@ -275,7 +276,7 @@ func TestQBIngestUnnumberedAndPersonalNotice(t *testing.T) {
 	jobs := seedQBNoticeJobs(t, s, "pack", "queued", "queued")
 	notes := captureQBReceipts(s)
 	var personal string
-	s.Notify = func(_ context.Context, recipient, message string) { personal = recipient + ":" + message }
+	s.Notify = func(_ context.Context, recipient string, msg notice.Message) { personal = recipient + ":" + msg.Text() }
 	jobs[0].Sender = "user1"
 	d := &tmdb.Details{Kind: "tv", Title: "小城良方"}
 	media := []store.MediaEntry{{Name: "Show.S01E03.mkv"}}
@@ -284,11 +285,12 @@ func TestQBIngestUnnumberedAndPersonalNotice(t *testing.T) {
 	if !strings.HasPrefix(personal, "user1:") || !strings.Contains(personal, "第 3 集") || len(*notes) != 1 || (*notes)[0].key != "done:local" {
 		t.Fatalf("non-batch notices changed: %q %+v", personal, *notes)
 	}
-	_, _, body := s.qbIngestText(ctx, store.QBIngestReport{
+	_, msg := s.qbIngestNotice(ctx, store.QBIngestReport{
 		Title: "小城良方 S01 jackett_apikey=private", Files: []store.QBIngestFile{
 			{Status: "completed", Filename: "Show.1080p.mkv"}, {Status: "completed", Filename: "Show.1080p.mp4"},
 		},
 	})
+	body := msg.Body
 	if !strings.Contains(body, "新增 2 个视频") || strings.Contains(body, "private") || strings.Contains(body, "第 1") || strings.Contains(body, "全季") {
 		t.Fatalf("invented episode range or leaked credentials: %q", body)
 	}
@@ -300,7 +302,7 @@ func TestQBIngestLoopRecoversAndWakesOnCompletion(t *testing.T) {
 	pending := seedQBNoticeJobs(t, s, "pending", "completed", "queued")
 	ctx, cancel := context.WithCancel(t.Context())
 	received := make(chan string, 3)
-	s.Alert = func(ctx context.Context, _, key, _, _ string) {
+	s.Alert = func(ctx context.Context, _, key string, _ notice.Message) {
 		// Delivery must not hold a transaction on the single SQLite connection.
 		if _, err := s.Store.GetQBTask(ctx, strings.TrimPrefix(key, "done:qb:")); err != nil {
 			t.Errorf("notification before commit: %v", err)
@@ -375,5 +377,34 @@ func TestQBIngestPartialScanFailureAndManifestRetry(t *testing.T) {
 	flushQB(t, s, time.Now())
 	if len(*notes) != 2 || (*notes)[1].title != "qB 补充入库" || !strings.Contains((*notes)[1].body, "第 1 季第 2 集") {
 		t.Fatalf("wrong scan retry receipt: %+v", *notes)
+	}
+}
+
+func TestQBIngestPosterOnlyForOneCompletedWork(t *testing.T) {
+	ctx := t.Context()
+	s := &Service{Store: reconcileStore(t)}
+	var r store.QBIngestReport
+	for i, id := range []int64{77, 77, 88} {
+		jobID := fmt.Sprintf("job%d", i)
+		d := &tmdb.Details{Kind: "tv", ID: id, Title: "小城良方", Year: 2026, BackdropPath: "/back.jpg"}
+		if i == 1 {
+			d.PosterPath = "/poster.jpg"
+		}
+		p := OrganizePlan{Details: d, Items: []PlanItem{{}}}
+		if err := s.Store.PutSetting(ctx, "organize_plan:"+jobID, p); err != nil {
+			t.Fatal(err)
+		}
+		r.Files = append(r.Files, store.QBIngestFile{JobID: jobID, Status: "completed", Filename: fmt.Sprintf("Show.S01E%02d.mkv", i+1)})
+	}
+	if _, mixed := s.qbIngestNotice(ctx, r); mixed.Artwork != (notice.Artwork{}) {
+		t.Fatal("mixed batch picked a single poster")
+	}
+	r.Files = r.Files[:2]
+	if _, single := s.qbIngestNotice(ctx, r); single.Artwork.PosterPath != "/poster.jpg" || single.Artwork.TMDBID != 77 || !strings.Contains(single.Body, "新增 2 集") {
+		t.Fatalf("missing grouped receipt: %+v", single)
+	}
+	r.Files[0].Status = "failed"
+	if _, failed := s.qbIngestNotice(ctx, r); failed.Artwork != (notice.Artwork{}) {
+		t.Fatal("issue report should stay text-only")
 	}
 }

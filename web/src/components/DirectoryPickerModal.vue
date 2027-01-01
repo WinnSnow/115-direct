@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ArrowLeft, Check, ChevronRight, Cloud, File, Folder, HardDrive, RefreshCw, X } from 'lucide-vue-next'
-import { computed, reactive, watch } from 'vue'
+import { computed, reactive, ref, toRef, watch } from 'vue'
+import ListPager from './ListPager.vue'
+import { useDirectoryPage } from '../utils/directory'
 import { filesApi } from '../api/endpoints'
 import { appStore, closeDirectoryPicker, reportError } from '../stores/app'
 
@@ -18,6 +20,11 @@ const state = reactive({
   entries: [] as PickerEntry[],
 })
 
+const { page, size, filterText, filtered, rows, change, reset } = useDirectoryPage(toRef(state, 'entries'))
+const list = ref<HTMLElement | null>(null)
+watch([page, filterText], () => list.value?.scrollTo(0, 0))
+watch([() => state.cid, () => state.localPath], reset)
+let loadID = 0
 const picker = computed(() => appStore.directoryPicker)
 const folderCount = computed(() => state.entries.filter(e => e.directory).length)
 const canGoUp = computed(() => (picker.value.source === 'pan' ? state.crumbs.length > 1 : Boolean(state.localPath)))
@@ -30,28 +37,34 @@ const currentDisplay = computed(() => {
 })
 
 async function load() {
+  const id = ++loadID
   state.loading = true
   try {
     if (picker.value.source === 'pan') {
       const res = await filesApi.browse115(state.cid)
+      if (id !== loadID) return
       state.entries = (res.entries || []).map(item => ({ name: item.name, path: item.id, directory: item.directory }))
     } else {
       const res = await filesApi.browseSTRM(picker.value.localScope, state.localPath)
+      if (id !== loadID) return
       state.localPath = res.path || ''
       state.entries = (res.entries || []).map(item => ({ name: item.name, path: item.path, directory: item.directory }))
     }
   } catch (err) {
+    if (id !== loadID) return
     state.entries = []
     reportError(err, '读取目录失败')
   } finally {
-    state.loading = false
+    if (id === loadID) state.loading = false
   }
 }
 
 watch(
   () => picker.value.open,
   open => {
+    loadID++
     if (!open) return
+    reset()
     state.cid = '0'
     state.crumbs = [{ id: '0', name: '115 根目录' }]
     state.localPath = ''
@@ -125,14 +138,15 @@ function confirmSelection() {
             <RefreshCw :size="14" :class="{ spin: state.loading }" /> 刷新
           </button>
         </div>
-        <div class="picker-list">
+        <input v-model="filterText" class="input" placeholder="筛选当前目录…" aria-label="筛选可选目录" />
+        <div ref="list" class="picker-list">
           <button
-            v-for="item in state.entries"
+            v-for="item in rows"
             :key="item.path || item.name"
             type="button"
             class="picker-row"
             :class="{ disabled: !item.directory }"
-            :disabled="!item.directory"
+            :disabled="!item.directory || state.loading"
             @click="enter(item)"
           >
             <span class="picker-name">
@@ -143,11 +157,12 @@ function confirmSelection() {
             <span class="picker-meta">{{ item.directory ? '进入目录' : '文件' }}</span>
             <ChevronRight v-if="item.directory" :size="14" />
           </button>
-          <div v-if="!state.entries.length && !state.loading" class="empty-state">
-            <strong>当前目录为空</strong>
+          <div v-if="!rows.length && !state.loading" class="empty-state">
+            <strong>{{ filterText.trim() ? '没有匹配项' : '当前目录为空' }}</strong>
             <span>仍可直接点击下方按钮选择此目录。</span>
           </div>
         </div>
+        <ListPager :page="page" :size="size" :total="filtered.length" :disabled="state.loading" @change="change" />
       </div>
       <div class="modal-footer">
         <button type="button" class="btn" @click="closeDirectoryPicker">取消</button>

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/store"
 )
@@ -55,7 +56,9 @@ func (s *Service) notifyRSSItems(ctx context.Context, sub *store.RSSSubscription
 		}
 		body.WriteString(line)
 	}
-	s.Alert(ctx, "ingest_done", keyPrefix+sub.ID+":"+items[0].InfoHash, title, body.String())
+	s.Alert(ctx, "ingest_done", keyPrefix+sub.ID+":"+items[0].InfoHash, notice.Message{
+		Title: title, Body: body.String(), Artwork: organize.RSSArtwork(sub, items[0]),
+	})
 }
 
 type offlineNotices struct {
@@ -94,6 +97,6 @@ func (s *Service) notifyOfflineFailures(ctx context.Context, id string, failed [
 	}
 	if len(lines) > 0 {
 		lines = append(lines, "请到「追更订阅」检查资源和离线任务。")
-		s.Alert(ctx, "download_fail", "rss:failed:"+id+":"+failed[0].InfoHash, "115 离线下载失败", strings.Join(lines, "\n"))
+		s.Alert(ctx, "download_fail", "rss:failed:"+id+":"+failed[0].InfoHash, notice.Message{Title: "115 离线下载失败", Body: strings.Join(lines, "\n")})
 	}
 }

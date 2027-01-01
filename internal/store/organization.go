@@ -127,7 +127,17 @@ func (s *Store) CompleteLocalMatch(ctx context.Context, sourceID, title string, 
 }
 
 func (s *Store) OrganizationRecords(ctx context.Context, filter RecordFilter) ([]OrganizationRecord, int, error) {
-	f := recordPage(filter)
+	return s.organizationRecords(ctx, recordPage(filter), nil)
+}
+
+// Job previews and retry checks need all matching files, not a UI page.
+// Scope before de-duplicating outputs that may also appear on another job.
+func (s *Store) JobOrganizationRecords(ctx context.Context, job *TransferJob) ([]OrganizationRecord, error) {
+	items, _, err := s.organizationRecords(ctx, RecordFilter{Search: job.ID}, job)
+	return items, err
+}
+
+func (s *Store) organizationRecords(ctx context.Context, f RecordFilter, job *TransferJob) ([]OrganizationRecord, int, error) {
 	execs, err := s.listExecutions(ctx, `SELECT id,kind,status,body,error,updated_at FROM execution_steps WHERE kind='organize' ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, 0, err
@@ -437,7 +447,11 @@ func (s *Store) OrganizationRecords(ctx context.Context, filter RecordFilter) ([
 		if f.Status != "" && r.Status != f.Status {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(r.Name+" "+r.SourcePath+" "+r.OutputPath+" "+r.FileID+" "+r.RemoteID+" "+r.ID+" "+r.VersionGroup), q) {
+		if job != nil {
+			if r.TaskID != job.ID && (r.TaskID != "" || job.StageCID == "" || r.InboxID != job.StageCID) {
+				continue
+			}
+		} else if q != "" && !strings.Contains(strings.ToLower(r.Name+" "+r.SourcePath+" "+r.OutputPath+" "+r.FileID+" "+r.RemoteID+" "+r.ID+" "+r.VersionGroup), q) {
 			continue
 		}
 		filtered = append(filtered, r)
@@ -458,6 +472,9 @@ func (s *Store) OrganizationRecords(ctx context.Context, filter RecordFilter) ([
 	}
 	filtered = unique
 	total := len(filtered)
+	if job != nil {
+		return filtered, total, nil
+	}
 	if f.Offset > total {
 		f.Offset = total
 	}

@@ -15,38 +15,36 @@ import {
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { organizeApi } from '../../api/endpoints'
 import type { ExecutionStep } from '../../api/types'
+import ListPager from '../../components/ListPager.vue'
+import { useQueuePage } from '../../utils/queuePage'
 import StatusBadge from '../../components/StatusBadge.vue'
 import { route } from '../../router'
 import { canWrite, pushToast, refreshGlobalSummary, reportError } from '../../stores/app'
 import { formatDateTime } from '../../utils/format'
 
-const items = ref<ExecutionStep[]>([])
-const loading = ref(false)
+const { items, stats, filter, loading, page, size, total, change, select, load } =
+  useQueuePage(organizeApi.executionPage, 'attention', '读取执行步骤失败')
 const busyId = ref('')
 const retryingAll = ref(false)
 const clearingAll = ref(false)
-const filter = ref<'attention' | 'all'>('attention')
 const expandedIds = ref<string[]>([])
 const focusedId = ref('')
 
 const attentionItems = computed(() => items.value.filter(i => i.status !== 'completed' || Boolean(i.error)))
 const retryableAttentionItems = computed(() => attentionItems.value.filter(i => i.status !== 'completed' && i.retryable !== false))
-const filtered = computed(() => (filter.value === 'attention' ? attentionItems.value : items.value))
 
 function isHttpUrl(v?: string) {
   return Boolean(v && /^https?:\/\//i.test(v))
 }
 
-function focusStepFromRoute() {
+async function focusStepFromRoute() {
   const target = route.query?.exec
-  if (!target) return
+  if (!target) return load()
+  await change(1, size.value, 'all', target)
+  if (route.query?.exec !== target) return
   focusedId.value = target
   if (!expandedIds.value.includes(target)) {
     expandedIds.value.push(target)
-  }
-  const hit = items.value.find(i => i.id === target)
-  if (hit && hit.status === 'completed' && !hit.error) {
-    filter.value = 'all'
   }
   void nextTick(() => {
     const el = document.querySelector(`[data-exec-id="${CSS.escape(target)}"]`)
@@ -69,26 +67,13 @@ function toggleExpand(id: string) {
   else expandedIds.value.push(id)
 }
 
-async function load() {
-  loading.value = true
-  try {
-    const res = await organizeApi.executions()
-    items.value = res.items || []
-    focusStepFromRoute()
-    void refreshGlobalSummary()
-  } catch (err) {
-    reportError(err, '读取执行步骤失败')
-  } finally {
-    loading.value = false
-  }
-}
-
 async function retry(step: ExecutionStep) {
   busyId.value = step.id
   try {
     await organizeApi.retryExecution(step.id)
     pushToast(`已重试：${step.title || step.id} · ${step.item || step.kind_label || step.kind}`, 'ok')
     await load()
+    void refreshGlobalSummary()
   } catch (err) {
     reportError(err, '重试执行步骤失败')
   } finally {
@@ -117,6 +102,7 @@ async function retryAllAttention() {
       4500,
     )
     await load()
+    void refreshGlobalSummary()
   } finally {
     retryingAll.value = false
   }
@@ -126,7 +112,7 @@ async function dismissStep(step: ExecutionStep) {
   busyId.value = step.id
   try {
     await organizeApi.deleteExecution(step.id)
-    items.value = items.value.filter(i => i.id !== step.id)
+    await load()
     pushToast('已标为已读并清理', 'ok', 2200)
     void refreshGlobalSummary()
   } catch (err) {
@@ -137,13 +123,14 @@ async function dismissStep(step: ExecutionStep) {
 }
 
 async function clearAllAttention() {
-  if (!attentionItems.value.length) return
-  if (!window.confirm(`确认将全部 ${attentionItems.value.length} 条异常通知标为已读并清理？仅清理通知记录，不会删除任何媒体文件。`)) return
+  if (!stats.value.failed) return
+  if (!window.confirm(`确认将全部 ${stats.value.failed} 条异常通知标为已读并清理？仅清理通知记录，不会删除任何媒体文件。`)) return
   clearingAll.value = true
   try {
     const res = await organizeApi.clearExecutions()
     pushToast(`已一键已读清理 ${res.cleared} 条异常通知`, 'ok')
     await load()
+    void refreshGlobalSummary()
   } catch (err) {
     reportError(err, '批量清理失败')
   } finally {
@@ -151,30 +138,30 @@ async function clearAllAttention() {
   }
 }
 
-onMounted(() => void load())
+onMounted(() => void focusStepFromRoute())
 </script>
 
 <template>
   <div class="page-stack">
     <div class="toolbar">
       <div class="pill-row">
-        <button type="button" class="pill" :class="{ active: filter === 'attention' }" @click="filter = 'attention'">
-          未完成 / 失败 <span class="num">{{ attentionItems.length }}</span>
+        <button type="button" class="pill" :class="{ active: filter === 'attention' }" @click="select('attention')">
+          未完成 / 失败 <span class="num">{{ stats.attention }}</span>
         </button>
-        <button type="button" class="pill" :class="{ active: filter === 'all' }" @click="filter = 'all'">
-          全部执行步 <span class="num">{{ items.length }}</span>
+        <button type="button" class="pill" :class="{ active: filter === 'all' }" @click="select('all')">
+          全部执行步 <span class="num">{{ stats.all }}</span>
         </button>
       </div>
       <div class="page-actions">
         <button
-          v-if="attentionItems.length > 0"
+          v-if="stats.failed > 0"
           type="button"
           class="btn btn-sm"
           :disabled="!canWrite || clearingAll || retryingAll"
           @click="clearAllAttention"
         >
           <CheckCheck :size="13" />
-          {{ clearingAll ? '清理中…' : `全部已读清理（${attentionItems.length}）` }}
+          {{ clearingAll ? '清理中…' : `全部已读清理（${stats.failed}）` }}
         </button>
         <button
           v-if="retryableAttentionItems.length > 0"
@@ -184,7 +171,7 @@ onMounted(() => void load())
           @click="retryAllAttention"
         >
           <RefreshCw :size="13" :class="{ spin: retryingAll }" />
-          {{ retryingAll ? '批量重试中…' : `一键重试可恢复项（${retryableAttentionItems.length}）` }}
+          {{ retryingAll ? '批量重试中…' : `重试本页可恢复项（${retryableAttentionItems.length}）` }}
         </button>
         <button type="button" class="btn btn-sm" :disabled="loading" @click="load">
           <RefreshCw :size="13" :class="{ spin: loading }" /> 刷新
@@ -192,9 +179,9 @@ onMounted(() => void load())
       </div>
     </div>
 
-    <div v-if="filtered.length" class="exec-list">
+    <div v-if="items.length" class="exec-list">
       <article
-        v-for="step in filtered"
+        v-for="step in items"
         :key="step.id"
         :data-exec-id="step.id"
         class="card card-compact exec-card"
@@ -305,6 +292,7 @@ onMounted(() => void load())
       <strong>{{ filter === 'attention' ? '所有持久化执行步骤均已完成' : '暂无执行步骤记录' }}</strong>
       <span>文件写入、旧版清理、目录移动与元数据刮削的断点记录会在此追踪。</span>
     </div>
+    <ListPager :page="page" :size="size" :total="total" :disabled="loading" @change="change" />
   </div>
 </template>
 

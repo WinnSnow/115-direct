@@ -50,8 +50,8 @@ type Service struct {
 	OnPublished      func(...string)
 	OnOrganized      func(ctx context.Context, job *store.TransferJob, details *tmdb.Details, media []store.MediaEntry)
 	Watched          func(ctx context.Context, kind string, tmdbID int64) store.WatchedState
-	Notify           func(context.Context, string, string)
-	Alert            func(ctx context.Context, category, dedupKey, title, body string)
+	Notify           func(ctx context.Context, user string, message notice.Message)
+	Alert            func(ctx context.Context, category, dedupKey string, message notice.Message)
 	queue            chan string
 	qbNoticeWake     chan struct{}
 	queueOverflow    atomic.Bool
@@ -474,23 +474,18 @@ func (s *Service) process(ctx context.Context, id string) error {
 	// have been cleaned up).  OrganizationRecords projects those links back to
 	// the task through MediaLink.InboxID/StageCID.
 	if job.Status == "retry" && job.Source != "local" && job.Source != "manual" {
-		records, _, recordErr := s.Store.OrganizationRecords(ctx, store.RecordFilter{Search: job.ID, Limit: 500})
+		records, recordErr := s.Store.JobOrganizationRecords(ctx, job)
 		if recordErr != nil {
 			return fail(recordErr)
 		}
-		matchedCount := 0
 		allReady := true
 		for _, record := range records {
-			if record.TaskID != job.ID && (record.TaskID != "" || job.StageCID == "" || record.InboxID != job.StageCID) {
-				continue
-			}
-			matchedCount++
 			if record.RemoteID == "" || record.OutputPath == "" || (record.Status != "success" && record.Status != "completed" && record.Status != "cleaned") {
 				allReady = false
 				break
 			}
 		}
-		if matchedCount > 0 && allReady {
+		if len(records) > 0 && allReady {
 			if err := s.refreshLibrary(ctx); err != nil {
 				return fail(err)
 			}
@@ -1396,9 +1391,9 @@ func (s *Service) writeSTRM(ctx context.Context, cfg DirectoryConfig, media stor
 	return nil
 }
 
-func (s *Service) notify(job *store.TransferJob, title, body string) {
+func (s *Service) notify(job *store.TransferJob, message notice.Message) {
 	if s.Notify != nil && job.Source != "inbox" && job.Sender != "" {
-		s.Notify(context.Background(), job.Sender, notice.Text(title, body))
+		s.Notify(context.Background(), job.Sender, message)
 	}
 }
 

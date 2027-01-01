@@ -221,7 +221,8 @@ const saveForm = reactive({
 // History records for slide-over detail drawer
 const historyLoading = ref(false)
 const historyItems = ref<RSSItemRecord[]>([])
-const historyFilter = ref<'all' | 'active' | 'organized' | 'failed' | 'skipped'>('all')
+const historyQuery = ref({ status: 'all', limit: 25, offset: 0 })
+const historyStats = ref({ all: 0, failed: 0, total: 0 })
 const shareTarget = ref<ShareLinkTarget | null>(null)
 const copiedKey = ref('')
 const checkingShares = ref(false)
@@ -530,19 +531,10 @@ async function toggleSmartSchedule(sub: RSSSubscription) {
 
 async function openSubDetail(sub: RSSSubscription) {
   detailSubId.value = sub.id
-  historyFilter.value = 'all'
   await loadSubHistory(sub.id)
 }
 
-const drawerHistoryRef = ref<HTMLElement | null>(null)
 const clearingFailedItems = ref(false)
-
-function focusFailedHistory() {
-  historyFilter.value = 'failed'
-  void nextTick(() => {
-    drawerHistoryRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  })
-}
 
 async function clearDetailFailedItems() {
   const sub = detailSub.value
@@ -593,22 +585,6 @@ async function clearAllCompleted() {
   await loadSubscriptions()
   pushToast(`已清理 ${list.length} 项已完成订阅`, 'ok')
 }
-
-const filteredHistoryItems = computed(() => {
-  const list = historyItems.value
-  switch (historyFilter.value) {
-    case 'active':
-      return list.filter(i => i.status === 'queued' || i.status === 'downloading' || i.status === 'organizing')
-    case 'organized':
-      return list.filter(i => i.status === 'organized' || i.status === 'completed')
-    case 'failed':
-      return list.filter(i => i.status === 'failed')
-    case 'skipped':
-      return list.filter(i => i.status === 'skipped')
-    default:
-      return list
-  }
-})
 
 const hasActiveSubs = computed(() =>
   subscriptions.value.some(
@@ -2341,17 +2317,27 @@ watch(detailSubId, () => {
   historyRequest = undefined
   historyLoading.value = false
   historyItems.value = []
+  historyQuery.value = { status: 'all', limit: 25, offset: 0 }
+  historyStats.value = { all: 0, failed: 0, total: 0 }
 }, { flush: 'sync' })
 
-async function loadSubHistory(subID: string, silent = false) {
+async function loadSubHistory(subID: string, silent = false, query = historyQuery.value): Promise<void> {
   if (configRequest.signal.aborted || detailSubId.value !== subID || (silent && historyRequest)) return
   historyRequest?.abort()
   const current = new AbortController()
   historyRequest = current
   if (!silent) historyLoading.value = true
   try {
-    const res = await rssApi.listItems(subID, 200, current.signal)
-    if (!current.signal.aborted) historyItems.value = res.items || []
+    const res = await rssApi.listItems(subID, query, current.signal)
+    if (current.signal.aborted) return
+    const items = res.items || []
+    const stats = res.stats || { total: items.length, all: items.length, failed: items.filter(i => i.status === 'failed').length }
+    if (query.offset && query.offset >= stats.total) {
+      return loadSubHistory(subID, false, { ...query, offset: Math.floor(Math.max(0, stats.total - 1) / query.limit) * query.limit })
+    }
+    historyStats.value = stats
+    historyQuery.value = query
+    historyItems.value = items
   } catch (err) {
     if (!silent && !current.signal.aborted) reportError(err, '读取订阅历史记录失败')
   } finally {
@@ -4056,6 +4042,9 @@ onMounted(() => {
         :cms-enabled="cmsEnabledSaved"
         :busy="busyId === detailSub.id"
         :history-items="historyItems"
+        :history-stats="historyStats"
+        :history-query="historyQuery"
+        @history-page="query => loadSubHistory(detailSubId, false, query)"
         :history-loading="historyLoading"
         :clearing-failed-items="clearingFailedItems"
         @close="closeSubDetail"

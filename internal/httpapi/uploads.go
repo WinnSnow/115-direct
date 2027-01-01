@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,34 +37,16 @@ func (s *Server) uploads(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "请先登录")
 		return
 	}
-	items, err := s.Store.ListUploadTasks(r.Context(), 200)
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit < 1 || limit > 500 {
+		limit = 200
+	}
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	items, counts, err := s.Store.UploadPage(r.Context(), identity.Username, identity.Role == "admin", q.Get("status"), limit, offset)
 	if err != nil {
 		writeInternal(w, err)
 		return
-	}
-	if items == nil {
-		items = []store.UploadTask{}
-	}
-	if identity.Role != "admin" {
-		sessions, err := s.Store.ListUploadSessions(r.Context(), identity.Username, false, 500)
-		if err != nil {
-			writeInternal(w, err)
-			return
-		}
-		owned := make(map[string]bool, len(sessions))
-		for _, session := range sessions {
-			if session.UploadTaskID != "" {
-				owned[session.UploadTaskID] = true
-			}
-		}
-		filtered := make([]store.UploadTask, 0, len(owned))
-		for _, item := range items {
-			if owned[item.ID] {
-				item.LocalPath = ""
-				filtered = append(filtered, item)
-			}
-		}
-		items = filtered
 	}
 	type taskView struct {
 		store.UploadTask
@@ -73,7 +56,7 @@ func (s *Server) uploads(w http.ResponseWriter, r *http.Request) {
 	for _, item := range items {
 		views = append(views, taskView{item, s.Upload.Progress(item)})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": views})
+	writeJSON(w, http.StatusOK, map[string]any{"items": views, "counts": counts})
 }
 
 func (s *Server) retryUpload(w http.ResponseWriter, r *http.Request) {
@@ -89,17 +72,10 @@ func (s *Server) retryUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if identity.Role != "admin" {
-		sessions, err := s.Store.ListUploadSessions(r.Context(), identity.Username, false, 500)
+		allowed, err := s.Store.OwnsUpload(r.Context(), identity.Username, task.ID)
 		if err != nil {
 			writeInternal(w, err)
 			return
-		}
-		allowed := false
-		for _, session := range sessions {
-			if session.UploadTaskID == task.ID {
-				allowed = true
-				break
-			}
 		}
 		if !allowed {
 			writeError(w, http.StatusForbidden, "upload_forbidden", "没有权限重试该上传任务")

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/pan115"
 )
@@ -98,7 +99,7 @@ func TestQBSyncBindsBatchBeforeFirstRapidUpload(t *testing.T) {
 			}
 			s.Upload = uploads
 			var events []string
-			s.Alert = func(_ context.Context, cat, _, _, _ string) { events = append(events, cat) }
+			s.Alert = func(_ context.Context, cat, _ string, _ notice.Message) { events = append(events, cat) }
 			if _, err := s.Sync(ctx); err != nil {
 				t.Fatal(err)
 			}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/tmdb"
@@ -128,8 +129,8 @@ func TestUploadedTVCanonicalPlacementImmediateCleanupAndWeComNotify(t *testing.T
 	}
 
 	var alertTitle, alertBody string
-	s.Alert = func(_ context.Context, _, _, title, body string) {
-		alertTitle, alertBody = title, body
+	s.Alert = func(_ context.Context, _, _ string, msg notice.Message) {
+		alertTitle, alertBody = msg.Title, msg.Body
 	}
 
 	name := "The.Demon.Hunter.S01E02.2160p.WEB-DL-FLUX.mkv"

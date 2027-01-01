@@ -64,11 +64,62 @@ func (s *Store) FindUploadTaskByDigest(ctx context.Context, targetCID, sha1 stri
 	return scanUploadTask(row)
 }
 
+type UploadCounts struct {
+	All       int `json:"all"`
+	Active    int `json:"active"`
+	Completed int `json:"completed"`
+	Failed    int `json:"failed"`
+}
+
+// Apply ownership before both counting and paging. Never page the global
+// queue first: that would hide an owner's older tasks and leak totals.
+func (s *Store) UploadPage(ctx context.Context, owner string, admin bool, status string, limit, offset int) ([]UploadTask, UploadCounts, error) {
+	var counts UploadCounts
+	where := " WHERE 1=1"
+	var args []any
+	if !admin {
+		where += " AND id IN (SELECT upload_task_id FROM upload_sessions WHERE owner_username=?)"
+		args = append(args, owner)
+	}
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN status='completed' THEN 1 END),
+		COUNT(CASE WHEN status='failed' THEN 1 END) FROM upload_tasks`+where, args...).Scan(&counts.All, &counts.Completed, &counts.Failed)
+	if err != nil {
+		return nil, counts, err
+	}
+	counts.Active = counts.All - counts.Completed - counts.Failed
+	switch status {
+	case "active":
+		where += " AND status NOT IN ('completed','failed')"
+	case "unfinished":
+		where += " AND status!='completed'"
+	case "completed", "failed":
+		where += " AND status=?"
+		args = append(args, status)
+	}
+	items, err := s.uploadPage(ctx, where, args, limit, offset)
+	if !admin {
+		for i := range items {
+			items[i].LocalPath = ""
+		}
+	}
+	return items, counts, err
+}
+
+func (s *Store) OwnsUpload(ctx context.Context, owner, id string) (bool, error) {
+	var owned bool
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM upload_sessions WHERE owner_username=? AND upload_task_id=?)", owner, id).Scan(&owned)
+	return owned, err
+}
+
 func (s *Store) ListUploadTasks(ctx context.Context, limit int) ([]UploadTask, error) {
+	return s.uploadPage(ctx, "", nil, limit, 0)
+}
+
+func (s *Store) uploadPage(ctx context.Context, where string, args []any, limit, offset int) ([]UploadTask, error) {
 	if limit < 1 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,local_path,target_cid,filename,size,sha1,pre_sha1,channel,status,remote_id,pick_code,rapid,attempts,error,created_at,updated_at,finished_at FROM upload_tasks ORDER BY created_at DESC LIMIT ?`, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,local_path,target_cid,filename,size,sha1,pre_sha1,channel,status,remote_id,pick_code,rapid,attempts,error,created_at,updated_at,finished_at FROM upload_tasks`+where+` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`, append(args, limit, max(offset, 0))...)
 	if err != nil {
 		return nil, err
 	}

@@ -72,6 +72,10 @@ func AlertRecipients(cfg Config) string {
 }
 
 func (h *Handler) NotifyAlert(ctx context.Context, category, dedupKey, title, body string) {
+	h.Alert(ctx, category, dedupKey, notice.Message{Title: title, Body: body})
+}
+
+func (h *Handler) Alert(ctx context.Context, category, dedupKey string, msg notice.Message) {
 	if h == nil || h.Config == nil {
 		return
 	}
@@ -101,8 +105,8 @@ func (h *Handler) NotifyAlert(ctx context.Context, category, dedupKey, title, bo
 	recordCompletion := h.Store != nil && (category == "qb_upload_done" || category == "qb_download_done" || (category == "ingest_done" && strings.HasPrefix(dedupKey, "done:")))
 	summary := ""
 	if recordCompletion {
-		label, _, _ := strings.Cut(body, "\n")
-		summary = strings.TrimSpace(notice.Line(title) + " " + notice.Line(label))
+		label, _, _ := strings.Cut(msg.Body, "\n")
+		summary = strings.TrimSpace(notice.Line(msg.Title) + " " + notice.Line(label))
 	}
 	if len(targets) == 0 {
 		if recordCompletion {
@@ -136,9 +140,22 @@ func (h *Handler) NotifyAlert(ctx context.Context, category, dedupKey, title, bo
 		h.alertCooldowns[dedupKey] = now
 		h.mu.Unlock()
 	}
-	content := notice.Text(title, body)
+	icon := "🎬"
+	switch category {
+	case "qb_download_done":
+		icon = "⬇️"
+	case "qb_upload_done":
+		icon = "⬆️"
+	case "ingest_done":
+		if strings.HasPrefix(dedupKey, "rss:") || strings.HasPrefix(dedupKey, "sub:") {
+			icon = "🔎"
+		}
+	case "pan_auth", "playback_fail", "organize_fail", "download_fail":
+		msg.Title = "⚠️ " + msg.Title
+	}
+	content, article := msg.Text(), h.mediaArticle(ctx, msg, icon)
 	for _, t := range targets {
-		err := h.sendWithConfig(ctx, t.cfg, AlertRecipients(t.cfg), content)
+		err := h.sendWithConfig(ctx, t.cfg, AlertRecipients(t.cfg), content, article)
 		if h.Store == nil {
 			continue
 		}
@@ -179,7 +196,7 @@ func (h *Handler) SendTestAlertForApp(ctx context.Context, appID string) error {
 		audience = "全部成员"
 	}
 	msg := notice.Text("推送测试成功", fmt.Sprintf("%s · %s · %s", notice.Line(appName), audience, time.Now().Format("1 月 2 日 15:04")))
-	return h.sendWithConfig(ctx, cfg, recipients, msg)
+	return h.sendWithConfig(ctx, cfg, recipients, msg, nil)
 }
 
 func (h *Handler) handleCommand(ctx context.Context, sender, raw string) bool {

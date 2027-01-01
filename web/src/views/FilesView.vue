@@ -32,6 +32,8 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { filesApi, ingestApi, organizeApi, panApi, playbackApi, settingsApi } from '../api/endpoints'
 import type { DirectorySettings, OrganizationRecord, PlaybackDiagnoseResult, RescrapeSelection } from '../api/types'
 import FileOpModal, { type FileOpAction, type FileOpRequest } from '../components/FileOpModal.vue'
+import ListPager from '../components/ListPager.vue'
+import { useDirectoryPage } from '../utils/directory'
 import MatchCorrectionModal, { type MatchModalTarget } from '../components/MatchCorrectionModal.vue'
 import PathChain from '../components/PathChain.vue'
 import RescrapeModal from '../components/RescrapeModal.vue'
@@ -90,7 +92,7 @@ watch(
   () => route.query.scope,
   next => {
     if (next === 'output' || next === 'pending' || next === 'pan') {
-      browserScope.value = next
+      switchScope(next)
     }
   },
 )
@@ -108,7 +110,16 @@ const panCrumbs = ref<Array<{ id: string; name: string }>>([{ id: '0', name: '11
 const localPath = ref('')
 const entries = ref<DisplayEntry[]>([])
 const loading = ref(false)
-const filterText = ref('')
+const { page, size, filterText, filtered: filteredEntries, rows, change, reset } = useDirectoryPage(entries)
+const listTop = ref<HTMLElement | null>(null)
+
+function changePage(next: number, limit: number) {
+  change(next, limit)
+  if (listTop.value && listTop.value.getBoundingClientRect().top < 0) listTop.value.scrollIntoView()
+}
+
+watch([activeTab, localPath, panCID], reset)
+watch(filterText, () => { checkedPaths.value = [] })
 
 const checkedPaths = ref<string[]>([])
 const rescrape = ref<RescrapeSelection | null>(null)
@@ -201,11 +212,6 @@ const uaPresets = [
   { label: 'VidHub', value: 'VidHub/1.6' },
   { label: 'mpv / Jellyfin', value: 'mpv 0.38.0' },
 ]
-
-const filteredEntries = computed(() => {
-  const q = filterText.value.trim().toLowerCase()
-  return entries.value.filter(e => !q || e.name.toLowerCase().includes(q))
-})
 
 const localBreadcrumbs = computed(() => {
   if (!localPath.value) return []
@@ -341,6 +347,7 @@ watch(activeTab, next => {
 function jumpPanRoot(cid: string, name: string) {
   panCID.value = cid
   panCrumbs.value = cid === '0' ? [{ id: '0', name }] : [{ id: '0', name: '115 网盘根目录' }, { id: cid, name }]
+  entries.value = []
   void loadEntries()
 }
 
@@ -352,6 +359,7 @@ function enterFolder(entry: DisplayEntry) {
   } else {
     localPath.value = entry.path
   }
+  entries.value = []
   void loadEntries()
 }
 
@@ -373,17 +381,20 @@ function goUp() {
     parts.pop()
     localPath.value = parts.join('/')
   }
+  entries.value = []
   void loadEntries()
 }
 
 function jumpPanCrumb(idx: number) {
   panCrumbs.value = panCrumbs.value.slice(0, idx + 1)
   panCID.value = panCrumbs.value[idx].id
+  entries.value = []
   void loadEntries()
 }
 
 function jumpLocalCrumb(path: string) {
   localPath.value = path
+  entries.value = []
   void loadEntries()
 }
 
@@ -680,7 +691,7 @@ onMounted(async () => {
       </div>
 
       <!-- Breadcrumb Bar -->
-      <div class="crumb-bar">
+      <div ref="listTop" class="crumb-bar">
         <button type="button" class="btn btn-ghost btn-sm" :disabled="!canGoUp" @click="goUp">
           <ArrowLeft :size="13" /> 上一级
         </button>
@@ -699,12 +710,14 @@ onMounted(async () => {
             <button type="button" class="crumb-btn" @click="jumpLocalCrumb(c.path)">{{ c.name }}</button>
           </template>
         </template>
-        <span class="crumb-count num">共 {{ filteredEntries.length }} 项</span>
+        <span class="crumb-count num">{{ filterText.trim() ? '匹配 ' + filteredEntries.length + ' / ' : '' }}共 {{ entries.length }} 项</span>
       </div>
+
+      <ListPager :page="page" :size="size" :total="filteredEntries.length" :disabled="loading" @change="changePage" />
 
       <!-- Batch Action Strip (only when checkboxes are checked) -->
       <div v-if="checkedPaths.length > 0" class="selection-bar">
-        <span>已勾选 <strong>{{ checkedPaths.length }}</strong> 项</span>
+        <span>已勾选 <strong>{{ checkedPaths.length }}</strong> 项<span v-if="checkedPaths.some(path => !rows.some(row => row.path === path))">（含其他页）</span></span>
         <div class="page-actions">
           <button v-if="activeTab === 'output' && rescrapePaths.length" type="button" class="btn btn-primary btn-sm"
             :disabled="!canWrite || loading" @click="openRescrape(rescrapePaths)">
@@ -744,9 +757,9 @@ onMounted(async () => {
           <span class="col-time">更新时间</span>
         </div>
 
-        <div v-if="filteredEntries.length" class="file-list-body">
+        <div v-if="rows.length" class="file-list-body">
           <div
-            v-for="item in filteredEntries"
+            v-for="item in rows"
             :key="item.path || item.name"
             class="file-row"
             :class="{ 'is-dir': item.directory }"
@@ -824,9 +837,11 @@ onMounted(async () => {
         </div>
 
         <div v-else-if="!loading" class="empty-state">
-          <strong>当前目录为空或暂不可访问</strong>
+          <strong>{{ filterText.trim() ? '当前目录没有匹配项' : '当前目录为空或暂不可访问' }}</strong>
         </div>
       </div>
+
+      <ListPager :page="page" :size="size" :total="filteredEntries.length" :disabled="loading" @change="changePage" />
 
       <p v-if="activeTab === 'pan'" class="field-help" style="margin-top: 10px">
         安全边界：仅 115 分类目录内支持重命名、移动、复制与关联删除；根目录与接收目录仅支持浏览与新建目录。
@@ -1254,6 +1269,8 @@ onMounted(async () => {
 }
 
 /* Full-Width Spacious File List */
+.crumb-bar { scroll-margin-top: 90px; }
+
 .file-list-box {
   margin-top: 10px;
   border: 1px solid var(--border-subtle);

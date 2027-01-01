@@ -112,7 +112,29 @@ func (s *Store) GetQBTask(ctx context.Context, hash string) (*QBTask, error) {
 	return scanQBTask(row)
 }
 
+func (s *Store) QBTaskCounts(ctx context.Context) (map[string]int, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT status, COUNT(*) FROM qb_tasks GROUP BY status")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[string]int{}
+	for rows.Next() {
+		var status string
+		var count int
+		if err := rows.Scan(&status, &count); err != nil {
+			return nil, err
+		}
+		counts[status] = count
+	}
+	return counts, rows.Err()
+}
+
 func (s *Store) ListQBTasks(ctx context.Context, status string, limit int) ([]QBTask, error) {
+	return s.QBTasksPage(ctx, status, limit, 0)
+}
+
+func (s *Store) QBTasksPage(ctx context.Context, status string, limit, offset int) ([]QBTask, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
@@ -122,9 +144,9 @@ func (s *Store) ListQBTasks(ctx context.Context, status string, limit int) ([]QB
 		err  error
 	)
 	if status == "" || status == "all" {
-		rows, err = s.db.QueryContext(ctx, `SELECT `+qbTaskColumns+` FROM qb_tasks ORDER BY created_at DESC LIMIT ?`, limit)
+		rows, err = s.db.QueryContext(ctx, `SELECT `+qbTaskColumns+` FROM qb_tasks ORDER BY created_at DESC, hash DESC LIMIT ? OFFSET ?`, limit, max(offset, 0))
 	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT `+qbTaskColumns+` FROM qb_tasks WHERE status=? ORDER BY created_at DESC LIMIT ?`, status, limit)
+		rows, err = s.db.QueryContext(ctx, `SELECT `+qbTaskColumns+` FROM qb_tasks WHERE status=? ORDER BY created_at DESC, hash DESC LIMIT ? OFFSET ?`, status, limit, max(offset, 0))
 	}
 	if err != nil {
 		return nil, err

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
 )
@@ -92,7 +93,8 @@ func TestShareUpdatesFirstDuplicateNewEpisodeAndPreservedFiles(t *testing.T) {
 	s, p := shareUpdatesFixture(t)
 	options := ShareSubmissionOptions{CheckUpdates: true}
 	notifications := 0
-	s.Notify = func(_ context.Context, user, text string) {
+	s.Notify = func(_ context.Context, user string, msg notice.Message) {
+		text := msg.Text()
 		if user != "user1" || !strings.HasPrefix(text, "【115 Direct · 剧集已入库】") {
 			t.Fatal("incorrect completion notification")
 		}

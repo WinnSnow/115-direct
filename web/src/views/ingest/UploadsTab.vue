@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { Cloud, FileVideo, Folder, Plus, RefreshCw, Settings, Trash2, Upload, X } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ingestApi } from '../../api/endpoints'
 import type { UploadConfig, UploadSession, UploadTask } from '../../api/types'
+import ListPager from '../../components/ListPager.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
 import UploadProgress from '../../components/UploadProgress.vue'
 import { canWrite, openDirectoryPicker, pushToast, reportError } from '../../stores/app'
@@ -34,28 +35,20 @@ const overrideDirLabel = computed(() => {
   return config.target_cid ? `默认接收目录 · ${config.target_cid}` : '未配置默认目录'
 })
 
-const taskCounts = computed(() => {
-  let active = 0
-  let completed = 0
-  let failed = 0
-  for (const t of tasks.value) {
-    if (t.status === 'completed') completed++
-    else if (t.status === 'failed') failed++
-    else active++
-  }
-  return { all: tasks.value.length, active, completed, failed }
-})
+const taskCounts = ref({ all: 0, active: 0, completed: 0, failed: 0 })
+const page = ref(1)
+const pageSize = ref(25)
+const status = computed(() => taskFilter.value === 'all' && hideCompleted.value ? 'unfinished' : taskFilter.value)
+const total = computed(() => status.value === 'unfinished'
+  ? taskCounts.value.all - taskCounts.value.completed : taskCounts.value[status.value])
 
-const filteredTasks = computed(() => {
-  let list = tasks.value
-  if (taskFilter.value === 'active') list = list.filter(t => t.status !== 'completed' && t.status !== 'failed')
-  else if (taskFilter.value === 'completed') list = list.filter(t => t.status === 'completed')
-  else if (taskFilter.value === 'failed') list = list.filter(t => t.status === 'failed')
-  if (hideCompleted.value && taskFilter.value === 'all') {
-    list = list.filter(t => t.status !== 'completed')
-  }
-  return list
-})
+function goPage(next: number, size: number) {
+  page.value = next
+  pageSize.value = size
+  void loadTasks().catch(err => reportError(err, '读取上传任务失败'))
+}
+
+watch(status, () => goPage(1, pageSize.value))
 const dragging = ref(false)
 const showConfigModal = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -107,12 +100,19 @@ function canCancel(session: UploadSession): boolean {
 let refreshId = 0
 let loadingTasks = false
 
-async function loadTasks() {
+async function loadTasks(): Promise<void> {
   const id = ++refreshId
   loadingTasks = true
   try {
-    const response = await ingestApi.listUploads()
-    if (id === refreshId) tasks.value = response.items || []
+    const response = await ingestApi.listUploads(status.value, pageSize.value, (page.value - 1) * pageSize.value)
+    if (id !== refreshId) return
+    tasks.value = response.items || []
+    if (response.counts) taskCounts.value = response.counts
+    const last = Math.max(1, Math.ceil(total.value / pageSize.value))
+    if (page.value > last) {
+      page.value = last
+      return loadTasks()
+    }
   } finally {
     if (id === refreshId) loadingTasks = false
   }
@@ -469,7 +469,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
         </div>
       </div>
 
-      <div v-if="filteredTasks.length" class="table-wrap">
+      <div v-if="tasks.length" class="table-wrap">
         <table class="data-table remote-uploads">
           <thead>
             <tr>
@@ -482,7 +482,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
             </tr>
           </thead>
           <tbody>
-            <tr v-for="t in filteredTasks" :key="t.id">
+            <tr v-for="t in tasks" :key="t.id">
               <td class="upload-name">
                 <strong>{{ t.filename }}</strong>
                 <UploadProgress v-if="t.upload_progress && t.status !== 'completed'" :progress="t.upload_progress" />
@@ -514,11 +514,12 @@ onBeforeUnmount(() => window.clearInterval(timer))
       </div>
       <div v-else class="empty-state">
         <Folder :size="20" />
-        <strong>{{ tasks.length ? '当前筛选下暂无上传任务' : '暂无 115 后台上传任务' }}</strong>
-        <button v-if="tasks.length" type="button" class="btn btn-sm" @click="taskFilter = 'all'; hideCompleted = false">
-          显示全部 ({{ tasks.length }})
+        <strong>{{ taskCounts.all ? '当前筛选下暂无上传任务' : '暂无 115 后台上传任务' }}</strong>
+        <button v-if="taskCounts.all" type="button" class="btn btn-sm" @click="taskFilter = 'all'; hideCompleted = false">
+          显示全部 ({{ taskCounts.all }})
         </button>
       </div>
+      <ListPager :page="page" :size="pageSize" :total="total" @change="goPage" />
     </section>
   </div>
 </template>

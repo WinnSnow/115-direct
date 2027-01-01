@@ -123,7 +123,7 @@ func (s *Store) TransferRecords(ctx context.Context, filter RecordFilter) ([]Tra
 		return nil, 0, err
 	}
 	args = append(args, f.Limit, f.Offset)
-	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM transfer_jobs`+where+` ORDER BY created_at DESC LIMIT ? OFFSET ?`, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM transfer_jobs`+where+` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -180,7 +180,7 @@ func (s *Store) SyncRecords(ctx context.Context, filter RecordFilter) ([]SyncRec
 		return nil, 0, err
 	}
 	args = append(args, f.Limit, f.Offset)
-	rows, err := s.db.QueryContext(ctx, `SELECT id,mode,trigger,library_cid,status,files,created,unavailable,error,started_at,finished_at FROM sync_records`+where+` ORDER BY started_at DESC LIMIT ? OFFSET ?`, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,mode,trigger,library_cid,status,files,created,unavailable,error,started_at,finished_at FROM sync_records`+where+` ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -292,7 +292,7 @@ func (s *Store) CacheEntries(ctx context.Context, filter RecordFilter) ([]CacheE
 		return nil, 0, err
 	}
 	args = append(args, f.Limit, f.Offset)
-	rows, err := s.db.QueryContext(ctx, `SELECT key,kind,label,hits,length(body),created_at,expires_at,last_used_at FROM recognition_cache`+where+` ORDER BY last_used_at DESC LIMIT ? OFFSET ?`, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT key,kind,label,hits,length(body),created_at,expires_at,last_used_at FROM recognition_cache`+where+` ORDER BY last_used_at DESC, key DESC LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, 0, err
 	}

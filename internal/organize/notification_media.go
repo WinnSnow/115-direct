@@ -46,6 +46,14 @@ func resolution(labels ...string) int {
 	return 0
 }
 
+// RSSArtwork identifies only explicitly bound works, never a guess from a filename.
+func RSSArtwork(sub *store.RSSSubscription, item store.RSSItem) notice.Artwork {
+	if sub.TMDBID <= 0 {
+		return notice.Artwork{}
+	}
+	return notice.Artwork{Kind: sub.TMDBKind, TMDBID: sub.TMDBID, Label: notice.Name(RSSMediaTitle(sub, item), 0)}
+}
+
 // RSSItemLabel uses the mapped season and episode, and the actual release
 // resolution rather than the subscription's requested minimum.
 func RSSItemLabel(sub *store.RSSSubscription, it store.RSSItem) string {
@@ -178,11 +186,14 @@ func (s *Service) mediaSummary(ctx context.Context, details *tmdb.Details, media
 		}
 		groups.add(res, ep)
 	}
-	year := 0
+	return strings.Join(groups.lines(mediaLabel(details), details.Kind == "movie"), "\n")
+}
+
+func mediaLabel(details *tmdb.Details) string {
 	if details.Kind == "movie" {
-		year = details.Year
+		return notice.Name(details.Title, details.Year)
 	}
-	return strings.Join(groups.lines(notice.Name(details.Title, year), details.Kind == "movie"), "\n")
+	return notice.Name(details.Title, 0)
 }
 
 // shareSummary reads only the selected delta. Don't turn a file count into

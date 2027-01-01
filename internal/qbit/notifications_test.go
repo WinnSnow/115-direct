@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/store"
 )
 
@@ -73,7 +74,7 @@ func TestQBSyncNoticesPersistAndRecover(t *testing.T) {
 	if _, err := s.SaveConfig(ctx, Config{Enabled: true, URL: server.URL, Tag: "115-direct", RemoteDownloadDir: "/downloads", LocalDownloadDir: t.TempDir(), Username: "user", Password: "test"}); err != nil {
 		t.Fatal(err)
 	}
-	sub := &store.RSSSubscription{ID: "show", TMDBTitle: "塔尔萨之王"}
+	sub := &store.RSSSubscription{ID: "show", TMDBKind: "tv", TMDBID: 123, TMDBTitle: "塔尔萨之王"}
 	if err := st.PutRSSSubscription(ctx, sub); err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +94,8 @@ func TestQBSyncNoticesPersistAndRecover(t *testing.T) {
 		t.Fatal("wrong upload owner")
 	}
 	var messages []string
-	capture := func(_ context.Context, cat, key, title, body string) {
+	capture := func(_ context.Context, cat, key string, msg notice.Message) {
+		body := msg.Body
 		if !s.syncMu.TryLock() {
 			t.Fatal("qB sync lock held during delivery")
 		}
@@ -104,6 +106,9 @@ func TestQBSyncNoticesPersistAndRecover(t *testing.T) {
 		job, err := st.GetQBTask(ctx, hash)
 		if err != nil || (cat == "qb_upload_done" && job.UploadedAt == nil) || (cat == "download_fail" && job.Error == "") {
 			t.Fatal("not persisted")
+		}
+		if (msg.Artwork.TMDBID == 123) != (cat == "qb_upload_done") {
+			t.Fatalf("unexpected artwork for %s: %+v", cat, msg.Artwork)
 		}
 		messages = append(messages, cat)
 	}

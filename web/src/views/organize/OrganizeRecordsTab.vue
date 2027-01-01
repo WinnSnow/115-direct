@@ -19,6 +19,7 @@ import MatchCorrectionModal, { type MatchModalTarget } from '../../components/Ma
 import PathChain from '../../components/PathChain.vue'
 import RescrapeModal from '../../components/RescrapeModal.vue'
 import ShareLinkModal, { type ShareLinkTarget } from '../../components/ShareLinkModal.vue'
+import ListPager from '../../components/ListPager.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
 import { route } from '../../router'
 import { canWrite, pushToast, refreshGlobalSummary, reportError } from '../../stores/app'
@@ -71,7 +72,9 @@ function openRescrape(rows: OrganizationRecord[]) {
   rescrape.value = { remote_ids: [...new Set(rows.map(r => r.remote_id))] }
 }
 
-async function loadRecords() {
+let requestId = 0
+async function loadRecords(): Promise<void> {
+  const id = ++requestId
   loading.value = true
   try {
     const res = await organizeApi.records({
@@ -80,16 +83,22 @@ async function loadRecords() {
       limit: pageSize.value,
       offset: (page.value - 1) * pageSize.value,
     })
-    records.value = res.items || []
+    if (id !== requestId) return
     total.value = res.total || 0
+    if (page.value > totalPages.value) {
+      page.value = totalPages.value
+      return loadRecords()
+    }
+    records.value = res.items || []
+    selectedIds.value = selectedIds.value.filter(id => records.value.some(r => r.id === id))
     if (inspected.value) {
       inspected.value = records.value.find(r => r.id === inspected.value?.id) || inspected.value
     }
     void refreshGlobalSummary()
   } catch (err) {
-    reportError(err, '读取媒体整理记录失败')
+    if (id === requestId) reportError(err, '读取媒体整理记录失败')
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
@@ -275,15 +284,10 @@ async function openDeletePreview(rows: OrganizationRecord[]) {
   }
 }
 
-function goPage(next: number) {
-  page.value = Math.min(totalPages.value, Math.max(1, next))
+function goPage(next: number, limit: number) {
+  pageSize.value = limit
+  page.value = next
   selectedIds.value = []
-  void loadRecords()
-}
-
-function onPageSizeChange(e: Event) {
-  pageSize.value = Number((e.target as HTMLSelectElement).value) || 25
-  page.value = 1
   void loadRecords()
 }
 
@@ -484,22 +488,7 @@ onBeforeUnmount(() => window.clearTimeout(searchTimer))
       </div>
     </div>
 
-    <!-- Pagination -->
-    <div v-if="total > 0" class="pagination">
-      <span class="num">共 {{ total }} 条 · 第 {{ page }} / {{ totalPages }} 页</span>
-      <div class="pagination-controls">
-        <label style="display: inline-flex; align-items: center; gap: 6px">
-          每页
-          <select :value="pageSize" class="select" style="width: 74px; min-height: 30px; padding: 2px 6px" @change="onPageSizeChange">
-            <option :value="25">25</option>
-            <option :value="50">50</option>
-            <option :value="100">100</option>
-          </select>
-        </label>
-        <button type="button" class="btn btn-sm" :disabled="page <= 1" @click="goPage(page - 1)">上一页</button>
-        <button type="button" class="btn btn-sm" :disabled="page >= totalPages" @click="goPage(page + 1)">下一页</button>
-      </div>
-    </div>
+    <ListPager :total="total" :page="page" :size="pageSize" :disabled="loading" @change="goPage" />
 
     <!-- Right Inspector Drawer -->
     <div v-if="inspected" class="drawer-backdrop" @click.self="inspected = null">

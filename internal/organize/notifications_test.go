@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/tmdb"
 )
@@ -25,11 +26,11 @@ func TestOrganizedNotificationEpisodeSummary(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got string
-			s := &Service{Notify: func(_ context.Context, user, text string) {
+			s := &Service{Notify: func(_ context.Context, user string, msg notice.Message) {
 				if user != "user1" {
 					t.Fatalf("incorrect recipient: %s", user)
 				}
-				got = text
+				got = msg.Text()
 			}}
 			var media []store.MediaEntry
 			for _, file := range tc.files {
@@ -53,7 +54,7 @@ func TestOrganizedNotificationUsesCorrectedEpisodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got string
-	s := &Service{Store: st, Notify: func(_ context.Context, _, text string) { got = text }}
+	s := &Service{Store: st, Notify: func(_ context.Context, _ string, msg notice.Message) { got = msg.Text() }}
 	s.notifyOrganized(ctx, &store.TransferJob{Sender: "user1"}, &tmdb.Details{Title: "Show", Kind: "tv", ID: 123}, []store.MediaEntry{{RemoteID: "corrected", Name: "Original.S01E01.mkv", STRMPath: "/library/custom.strm"}})
 	if !strings.Contains(got, "第 2 季第 7–8 集") || strings.Contains(got, "第 1 季") {
 		t.Fatalf("notification ignored the corrected episodes: %s", got)
@@ -76,7 +77,9 @@ func TestIngestNoticeQualityGroups(t *testing.T) {
 		t.Fatal(body)
 	}
 	var notes []string
-	s.Alert = func(_ context.Context, cat, key, title, body string) { notes = append(notes, title+"\n"+body) }
+	s.Alert = func(_ context.Context, cat, key string, msg notice.Message) {
+		notes = append(notes, msg.Title+"\n"+msg.Body)
+	}
 	job := &store.TransferJob{ID: "movie-1"}
 	d := &tmdb.Details{Kind: "movie", Title: "盗梦空间", Year: 2010}
 	s.notifyOrganized(ctx, job, d, []store.MediaEntry{{Name: "Inception.2010.2160p.mkv"}})
@@ -91,11 +94,11 @@ func TestMatchAndFailureNotices(t *testing.T) {
 	st := reconcileStore(t)
 	s := &Service{Store: st}
 	var title, body string
-	s.Alert = func(_ context.Context, category, key, head, txt string) {
+	s.Alert = func(_ context.Context, category, key string, msg notice.Message) {
 		if category != "organize_fail" {
 			t.Fatal(category)
 		}
-		title, body = head, txt
+		title, body = msg.Title, msg.Body
 	}
 	candidates := []tmdb.Candidate{{Title: "沙丘", Kind: "movie", Year: 2021}, {Title: "沙丘", Kind: "movie", Year: 1984}}
 	job := &store.TransferJob{ID: "job111", Title: "沙丘", Status: "waiting_match"}
@@ -146,11 +149,32 @@ func TestShareUpdateAlertContainsOnlyDelta(t *testing.T) {
 		t.Fatal(err)
 	}
 	var texts []string
-	s.Alert = func(_ context.Context, cat, key, title, body string) { texts = append(texts, title+"\n"+body) }
+	s.Alert = func(_ context.Context, cat, key string, msg notice.Message) {
+		texts = append(texts, msg.Title+"\n"+msg.Body)
+	}
 	if _, _, err := s.CheckSubscription(ctx, sub.ID); err != nil {
 		t.Fatal(err)
 	}
 	if len(texts) != 1 || texts[0] != "追更已提交 115 分享转存\n《沧元图》第 1 季第 2–3 集 · 1080P" {
 		t.Fatal(texts)
+	}
+}
+
+func TestIngestArtworkOnlyForNewMedia(t *testing.T) {
+	var replies, alerts []notice.Message
+	s := &Service{
+		Notify: func(_ context.Context, _ string, msg notice.Message) { replies = append(replies, msg) },
+		Alert:  func(_ context.Context, _, _ string, msg notice.Message) { alerts = append(alerts, msg) },
+	}
+	d := &tmdb.Details{Kind: "tv", ID: 77, Title: "小城良方", Year: 2026, PosterPath: "/poster.jpg", BackdropPath: "/back.jpg"}
+	media := []store.MediaEntry{{Name: "Show.S01E01.1080p.mkv"}}
+	job := &store.TransferJob{ID: "one", Sender: "bob"}
+	s.notifyOrganized(t.Context(), job, d, media)
+	s.notifyOrganized(t.Context(), job, d, nil)
+	job.Sender = ""
+	s.notifyOrganized(t.Context(), job, d, media)
+	want := notice.Artwork{Kind: "tv", TMDBID: 77, Label: "《小城良方》", PosterPath: "/poster.jpg", BackdropPath: "/back.jpg"}
+	if len(replies) != 2 || len(alerts) != 1 || replies[0].Artwork != want || alerts[0].Artwork != want || replies[1].Artwork != (notice.Artwork{}) {
+		t.Fatalf("replies=%+v alerts=%+v", replies, alerts)
 	}
 }

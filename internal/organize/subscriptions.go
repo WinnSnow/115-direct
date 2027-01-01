@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
 )
@@ -127,8 +128,10 @@ func (s *Service) CheckSubscription(ctx context.Context, id string) (*store.Shar
 		sub.LastMessage = fmt.Sprintf("发现 %d 个新视频，已自动加入转存整理队列", count)
 		s.Store.Audit(ctx, "subscription", fmt.Sprintf("分享追更发现更新：%s · 新增 %d 个视频 · 任务 %s", first(sub.Name, sub.ShareURL), count, job.ID))
 		if s.Alert != nil {
-			s.Alert(ctx, "ingest_done", "sub:"+sub.ID+":"+job.ID, "追更已提交 115 分享转存",
-				s.shareSummary(ctx, job, sub.Name, sel))
+			s.Alert(ctx, "ingest_done", "sub:"+sub.ID+":"+job.ID, notice.Message{
+				Title: "追更已提交 115 分享转存", Body: s.shareSummary(ctx, job, sub.Name, sel),
+				Artwork: notice.Artwork{Kind: sub.TMDBKind, TMDBID: sub.TMDBID},
+			})
 		}
 	}
 	if err := s.Store.PutSubscription(ctx, sub); err != nil {

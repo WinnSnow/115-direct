@@ -31,6 +31,7 @@ func (c *Client) CachedScheduleDetails(ctx context.Context, kind string, id int6
 	}
 	var data struct {
 		mediaResult
+		BackdropPath string          `json:"backdrop_path"`
 		Seasons      []SeasonSummary `json:"seasons"`
 		EpisodeCount int             `json:"number_of_episodes"`
 		Status       string          `json:"status"`
@@ -48,6 +49,7 @@ func (c *Client) CachedScheduleDetails(ctx context.Context, kind string, id int6
 	}
 	return &Details{
 		ID: id, Kind: kind, Title: candidate.Title, Year: candidate.Year, Date: candidate.Date,
+		PosterPath: candidate.PosterPath, BackdropPath: data.BackdropPath,
 		Status: strings.TrimSpace(data.Status), InProduction: data.InProduction,
 		Seasons: data.Seasons, EpisodeCount: data.EpisodeCount,
 		LastEpisode: data.LastEpisode, NextEpisode: data.NextEpisode,

@@ -100,7 +100,7 @@ try {
     stage = 'transferring'
     sent = 1800 * MiB
     speed = 5.5 * MiB
-    await page.getByRole('tab', { name: '本地上传' }).click()
+    await page.getByTitle('本地上传', { exact: true }).click()
     await checkMeter('local')
     const after = taskRequests
     assert.equal(await page.locator('.remote-uploads').getByText('秒传', { exact: true }).count(), 1)

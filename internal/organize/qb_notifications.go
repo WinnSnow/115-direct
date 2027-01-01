@@ -72,8 +72,8 @@ func (s *Service) flushQBIngestNotices(ctx context.Context, now time.Time) error
 		} else if r.Update {
 			key += fmt.Sprintf(":update:%d", r.LastProgress.UnixNano())
 		}
-		category, title, body := s.qbIngestText(ctx, r)
-		s.Alert(ctx, category, key, title, body)
+		category, msg := s.qbIngestNotice(ctx, r)
+		s.Alert(ctx, category, key, msg)
 	}
 	return nil
 }
@@ -85,6 +85,7 @@ type qbWork struct {
 }
 
 type qbWorkSummary struct {
+	artwork     notice.Artwork
 	byQuality   qualityGroups
 	all         summaryGroup
 	seasonTotal int
@@ -109,6 +110,7 @@ func (g *qbWorkSummary) fullSeason() bool {
 
 type qbNoticeFile struct {
 	work                    qbWork
+	artwork                 notice.Artwork
 	status                  string
 	episode                 Episode
 	resolution, seasonTotal int
@@ -138,6 +140,7 @@ func (s *Service) qbFileMedia(ctx context.Context, f store.QBIngestFile, fallbac
 		file.status = "skipped"
 	}
 	if d := p.Details; d != nil {
+		file.artwork = ingestArtwork(d, notice.Name(d.Title, d.Year))
 		file.work = qbWork{kind: d.Kind, title: d.Title, year: d.Year, id: d.ID}
 		if d.Kind == "movie" {
 			file.episode = Episode{}
@@ -153,7 +156,7 @@ func (s *Service) qbFileMedia(ctx context.Context, f store.QBIngestFile, fallbac
 	return file
 }
 
-func (s *Service) qbIngestText(ctx context.Context, r store.QBIngestReport) (category, title, body string) {
+func (s *Service) qbIngestNotice(ctx context.Context, r store.QBIngestReport) (string, notice.Message) {
 	name := notice.Line(r.Title)
 	if strings.HasPrefix(name, "/") || strings.Contains(name, "\\") {
 		name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
@@ -179,6 +182,9 @@ func (s *Service) qbIngestText(ctx context.Context, r store.QBIngestReport) (cat
 			works[file.work] = g
 			order = append(order, file.work)
 		}
+		if g.artwork.PosterPath == "" && (file.artwork.PosterPath != "" || file.artwork.BackdropPath != "") {
+			g.artwork = file.artwork
+		}
 		if g.seasonTotal != file.seasonTotal {
 			g.seasonTotal = 0
 		}
@@ -187,7 +193,7 @@ func (s *Service) qbIngestText(ctx context.Context, r store.QBIngestReport) (cat
 		size += f.Size
 	}
 
-	category, title = "ingest_done", "qB 入库完成"
+	category, title := "ingest_done", "qB 入库完成"
 	var lines []string
 	var episodes, unknown int
 	for _, w := range order {
@@ -249,5 +255,11 @@ func (s *Service) qbIngestText(ctx context.Context, r store.QBIngestReport) (cat
 	case len(issues) != 0 || r.ScanFailed:
 		title = "qB 入库汇总"
 	}
-	return category, title, strings.Join(lines, "\n")
+	msg := notice.Message{Title: title, Body: strings.Join(lines, "\n")}
+	// A mixed batch has no representative poster. Keep progress and
+	// problem reports as text so their instructions stay visible.
+	if len(works) == 1 && len(issues) == 0 && !r.ScanFailed && !r.Partial {
+		msg.Artwork = works[order[0]].artwork
+	}
+	return category, msg
 }

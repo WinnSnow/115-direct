@@ -533,25 +533,23 @@ func (s *Server) checkAllRSSSubscriptions(w http.ResponseWriter, r *http.Request
 
 func (s *Server) listRSSSubscriptionItems(w http.ResponseWriter, r *http.Request) {
 	id := urlParam(r, "id")
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 || limit > 300 {
-		limit = 200
+	filter := recordFilter(r)
+	if filter.Limit <= 0 || filter.Limit > 300 {
+		filter.Limit = 200
 	}
+	var items any
+	var stats store.RSSHistoryStats
+	var err error
 	if s.RSS != nil {
-		items, err := s.RSS.ListItemsWithProgress(r.Context(), id, limit)
-		if err != nil {
-			writeInternal(w, err)
-			return
-		}
-		writeJSON(w, 200, map[string]any{"items": items})
-		return
+		items, stats, err = s.RSS.HistoryPage(r.Context(), id, filter)
+	} else {
+		items, stats, err = s.Store.RSSHistoryPage(r.Context(), id, filter)
 	}
-	items, err := s.Store.ListRSSItemsBySubscription(r.Context(), id, limit)
 	if err != nil {
 		writeInternal(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": items})
+	writeJSON(w, 200, map[string]any{"items": items, "stats": stats})
 }
 
 func (s *Server) clearFailedRSSSubscriptionItems(w http.ResponseWriter, r *http.Request) {

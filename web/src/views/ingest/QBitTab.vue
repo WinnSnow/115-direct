@@ -18,6 +18,7 @@ import {
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { qbApi } from '../../api/endpoints'
 import type { QBConfig, QBHealthResult, QBTask, QBTaskCounts, QBTaskStatusFilter } from '../../api/types'
+import ListPager from '../../components/ListPager.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
 import UploadProgress from '../../components/UploadProgress.vue'
 import { canWrite, isAdmin, openDirectoryPicker, pushToast, reportError } from '../../stores/app'
@@ -27,7 +28,15 @@ import { formatBytes, formatDateTime, uploadMethodLabel } from '../../utils/form
 const tasks = ref<QBTask[]>([])
 const counts = ref<QBTaskCounts>({ all: 0, downloading: 0, uploading: 0, uploaded: 0, cleaned: 0, failed: 0 })
 const activeTab = ref<QBTaskStatusFilter>('downloading')
+const page = ref(1)
+const pageSize = ref(25)
 const loading = ref(false)
+
+function goPage(next: number, size: number) {
+  page.value = next
+  pageSize.value = size
+  void loadTasks()
+}
 const syncing = ref(false)
 const submitting = ref(false)
 const savingCfg = ref(false)
@@ -137,16 +146,21 @@ let refreshTimer = 0
 let requestId = 0
 let polling = false
 
-async function loadTasks(triggerSync = false, background = false) {
+async function loadTasks(triggerSync = false, background = false): Promise<void> {
   if (background && (loading.value || polling || syncing.value || busyHash.value)) return
   const id = ++requestId
   if (background) polling = true
   else loading.value = true
   try {
-    const res = await qbApi.listTasks(activeTab.value, triggerSync)
+    const res = await qbApi.listTasks(activeTab.value, triggerSync, pageSize.value, (page.value - 1) * pageSize.value)
     if (id !== requestId) return
     tasks.value = res.tasks || []
     if (res.counts) counts.value = res.counts
+    const last = Math.max(1, Math.ceil(counts.value[activeTab.value] / pageSize.value))
+    if (page.value > last) {
+      page.value = last
+      return loadTasks()
+    }
     if (res.config && !background) {
       applyConfig(res.config)
       if (!res.config.enabled && !res.config.url) {
@@ -166,6 +180,7 @@ async function loadTasks(triggerSync = false, background = false) {
 
 function selectTab(next: QBTaskStatusFilter) {
   if (activeTab.value === next) return
+  page.value = 1
   activeTab.value = next
   void loadTasks(false)
 }
@@ -200,6 +215,7 @@ async function submitMagnets() {
     })
     linkText.value = ''
     pushToast(`已提交 ${res.submitted} 条任务至 qBittorrent（标签 ${cfgForm.tag}）`, 'ok')
+    page.value = 1
     activeTab.value = 'downloading'
     await loadTasks(true)
   } catch (err) {
@@ -217,6 +233,7 @@ async function onTorrentPicked(ev: Event) {
   try {
     const res = await qbApi.uploadTorrent(file, targetCID.value.trim())
     pushToast(`已上传种子至 qBittorrent（标签 ${cfgForm.tag}，共 ${res.submitted} 条）`, 'ok')
+    page.value = 1
     activeTab.value = 'downloading'
     await loadTasks(true)
   } catch (err) {
@@ -542,6 +559,7 @@ onBeforeUnmount(() => {
           在「追更 → 资源直搜」点击「qB 下载」或在此处上传 PT `.torrent` 种子，系统会自动打上 <code class="mono">{{ cfgForm.tag }}</code> 标签并在完成后自动上传 115 入库。
         </span>
       </div>
+      <ListPager :page="page" :size="pageSize" :total="counts[activeTab]" :disabled="loading" @change="goPage" />
     </section>
 
     <!-- qBittorrent Config Modal (unified with UploadsTab modal pattern) -->

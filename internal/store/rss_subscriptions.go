@@ -384,8 +384,43 @@ func (s *Store) ListRSSItemsBySubscription(ctx context.Context, subID string, li
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
+	return s.rssItemRows(ctx, subID, "1=1", limit, 0)
+}
+
+type RSSHistoryStats struct {
+	All int `json:"all"`
+	Failed int `json:"failed"`
+	Total int `json:"total"`
+}
+
+func (s *Store) RSSHistoryPage(ctx context.Context, subID string, f RecordFilter) ([]RSSItem, RSSHistoryStats, error) {
+	if f.Limit <= 0 || f.Limit > 500 {
+		f.Limit = 200
+	}
+	condition := "1=1"
+	switch f.Status {
+	case "active":
+		condition = "status IN ('queued','downloading','organizing')"
+	case "organized":
+		condition = "status IN ('organized','completed')"
+	case "failed":
+		condition = "status='failed'"
+	case "skipped":
+		condition = "status='skipped'"
+	}
+	var stats RSSHistoryStats
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN status='failed' THEN 1 END),
+		COUNT(CASE WHEN `+condition+` THEN 1 END) FROM rss_items WHERE subscription_id=?`, subID).Scan(&stats.All, &stats.Failed, &stats.Total)
+	if err != nil {
+		return nil, stats, err
+	}
+	items, err := s.rssItemRows(ctx, subID, condition, f.Limit, max(0, f.Offset))
+	return items, stats, err
+}
+
+func (s *Store) rssItemRows(ctx context.Context, subID, condition string, limit, offset int) ([]RSSItem, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+rssItemColumns+` FROM rss_items
-		WHERE subscription_id=? ORDER BY COALESCE(pub_date, created_at) DESC, created_at DESC LIMIT ?`, subID, limit)
+		WHERE subscription_id=? AND `+condition+` ORDER BY COALESCE(pub_date, created_at) DESC, created_at DESC, id DESC LIMIT ? OFFSET ?`, subID, limit, offset)
 	if err != nil {
 		return nil, err
 	}

@@ -89,7 +89,8 @@ func (s *Server) listQBTasks(w http.ResponseWriter, r *http.Request) {
 			syncErrMsg = err.Error()
 		}
 	}
-	tasks, counts, err := s.QB.ListTasks(r.Context(), status, limit)
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	tasks, counts, err := s.QB.ListTasks(r.Context(), status, limit, offset)
 	if err != nil {
 		writeInternal(w, err)
 		return

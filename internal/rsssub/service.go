@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
@@ -23,7 +24,7 @@ import (
 	"github.com/local/115-direct/internal/wecom"
 )
 
-type AlertFunc func(ctx context.Context, kind, dedupKey, title, body string)
+type AlertFunc func(ctx context.Context, kind, dedupKey string, msg notice.Message)
 
 type cachedFeedXML struct {
 	Body      []byte

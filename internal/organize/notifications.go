@@ -27,37 +27,40 @@ func (s *Service) notifyOrganized(ctx context.Context, job *store.TransferJob, d
 		if job.Sender != "" && s.Notify != nil {
 			title, count, err := s.Store.CompletedCollection(ctx, job.CollectionID)
 			if err == nil && count > 0 {
-				s.notify(job, "电影合集整理完成", fmt.Sprintf("%s：%d 部影片已全部处理。", title, count))
+				s.notify(job, notice.Message{Title: "电影合集整理完成", Body: fmt.Sprintf("%s：%d 部影片已全部处理。", title, count)})
 			}
 		}
 		return
 	}
 	if len(media) == 0 {
 		// Only the original sender needs a receipt for a no-op.
-		year := 0
-		if details.Kind == "movie" {
-			year = details.Year
-		}
-		s.notify(job, "媒体库已有", notice.Name(details.Title, year)+"\n本次未新增视频。")
+		s.notify(job, notice.Message{Title: "媒体库已有", Body: mediaLabel(details) + "\n本次未新增视频。"})
 		return
 	}
 	title := "剧集已入库"
 	if details.Kind == "movie" {
 		title = "电影已入库"
 	}
-	body := s.mediaSummary(ctx, details, media)
+	msg := notice.Message{Title: title, Body: s.mediaSummary(ctx, details, media), Artwork: ingestArtwork(details, mediaLabel(details))}
 	if job.Sender != "" {
-		s.notify(job, title, body)
+		s.notify(job, msg)
 	} else if s.Alert != nil {
-		s.Alert(context.Background(), "ingest_done", "done:"+job.ID, title, body)
+		s.Alert(context.Background(), "ingest_done", "done:"+job.ID, msg)
+	}
+}
+
+func ingestArtwork(d *tmdb.Details, label string) notice.Artwork {
+	return notice.Artwork{
+		Kind: d.Kind, TMDBID: d.ID, Label: label,
+		PosterPath: d.PosterPath, BackdropPath: d.BackdropPath,
 	}
 }
 
 func (s *Service) notifyProblem(job *store.TransferJob, prefix, title, body string) {
 	if job.Sender != "" && job.Source != "inbox" {
-		s.notify(job, title, body)
+		s.notify(job, notice.Message{Title: title, Body: body})
 	} else if s.Alert != nil {
-		s.Alert(context.Background(), "organize_fail", prefix+job.ID, title, body)
+		s.Alert(context.Background(), "organize_fail", prefix+job.ID, notice.Message{Title: title, Body: body})
 	}
 }
 

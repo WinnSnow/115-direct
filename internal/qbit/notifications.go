@@ -2,8 +2,10 @@ package qbit
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/store"
 )
@@ -68,18 +70,28 @@ func taskNotices(prev, next store.QBTask) []taskNotice {
 func (s *Service) sendNotices(ctx context.Context, events []taskNotice) {
 	for _, e := range events {
 		task := e.task
-		label := organize.ReleaseLabel(task.Title)
+		msg := notice.Message{Title: e.title, Body: organize.ReleaseLabel(task.Title)}
 		if task.SubscriptionID != "" && task.SubscriptionID != "manual" {
 			if sub, err := s.Store.GetRSSSubscription(ctx, task.SubscriptionID); err == nil {
 				if item, err := s.Store.GetRSSItemByHash(ctx, sub.ID, task.Hash); err == nil {
-					label = organize.RSSItemLabel(sub, *item)
+					msg.Body = organize.RSSItemLabel(sub, *item)
+					if e.category != "download_fail" {
+						msg.Artwork = organize.RSSArtwork(sub, *item)
+					}
 				}
 			}
 		}
-		if e.detail != "" {
-			label += "\n" + e.detail
+		if e.category != "download_fail" {
+			if task.SizeBytes >= 1<<30 {
+				msg.Body += fmt.Sprintf(" · %.2f GiB", float64(task.SizeBytes)/(1<<30))
+			} else if task.SizeBytes >= 1<<20 {
+				msg.Body += fmt.Sprintf(" · %.1f MiB", float64(task.SizeBytes)/(1<<20))
+			}
 		}
-		s.Alert(ctx, e.category, e.key, e.title, label)
+		if e.detail != "" {
+			msg.Body += "\n" + e.detail
+		}
+		s.Alert(ctx, e.category, e.key, msg)
 	}
 }
 

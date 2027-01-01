@@ -123,7 +123,7 @@ const runningJobs = computed(() => jobs.value.filter(j => activeStatuses.has(j.s
 const waitingJobs = computed(() => jobs.value.filter(j => waitStatuses.has(j.status)))
 const completedJobs = computed(() => jobs.value.filter(j => ['completed', 'cleaned', 'success'].includes(j.status)))
 const pendingReviews = computed(() => reviews.value.filter(r => r.status === 'pending'))
-const attentionTotal = computed(() => waitingJobs.value.length + pendingReviews.value.length + failedExecutions.value.length)
+const attentionTotal = computed(() => waitingJobs.value.length + appStore.badges.pendingReviews + failedExecutions.value.length)
 
 const isOfflineInput = computed(() => /(?:^|\s)(magnet:\?|ed2k:\/\/)/i.test(quickForm.url.trim()))
 const isShareInput = computed(() => {
@@ -369,12 +369,12 @@ async function loadData() {
     .catch(() => {})
 
   const reviewsTask = organizeApi
-    .reviews()
+    .reviews({ status: 'pending', limit: 2, offset: 0 })
     .then(res => {
       if (unmounted) return
       const items = res.items || []
       reviews.value = items
-      appStore.badges.pendingReviews = items.filter(r => r.status === 'pending').length
+      appStore.badges.pendingReviews = res.stats?.attention ?? items.length
     })
     .catch(() => {})
 

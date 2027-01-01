@@ -1,3 +1,4 @@
+import type { QueueQuery, QueueStats } from '../utils/queuePage'
 import { ApiError, apiRequest, rawFetch } from './client'
 import type {
   AuditLog,
@@ -175,7 +176,10 @@ export const ingestApi = {
       body: '{}',
     }),
   // Uploads
-  listUploads: () => apiRequest<{ items: UploadTask[] }>('/api/v1/uploads'),
+  listUploads: (status = 'all', limit = 200, offset = 0) =>
+    apiRequest<{ items: UploadTask[]; counts: Record<'all' | 'active' | 'completed' | 'failed', number> }>(
+      `/api/v1/uploads${qs({ status, limit, offset })}`,
+    ),
   retryUpload: (id: string) => apiRequest<UploadTask>(`/api/v1/uploads/${encodeURIComponent(id)}/retry`, { method: 'POST', body: '{}' }),
   listUploadSessions: () => apiRequest<{ items: UploadSession[] }>('/api/v1/upload/sessions'),
   getUploadSession: (id: string) => apiRequest<UploadSession>(`/api/v1/upload/sessions/${encodeURIComponent(id)}`),
@@ -257,7 +261,10 @@ export const organizeApi = {
     apiRequest<{ ok: boolean }>(`/api/v1/media/${encodeURIComponent(remoteID)}/delete`, { method: 'POST', body: JSON.stringify({ digest }) }),
   restoreMedia: (remoteID: string) =>
     apiRequest<{ ok: boolean }>(`/api/v1/media/${encodeURIComponent(remoteID)}/restore`, { method: 'POST', body: '{}' }),
-  reviews: () => apiRequest<{ items: DeletionReview[] }>('/api/v1/deletion-reviews'),
+  reviews: (query: QueueQuery) =>
+    apiRequest<{ items: DeletionReview[]; stats: QueueStats }>(`/api/v1/deletion-reviews${qs(query)}`),
+  executionPage: (query: QueueQuery) =>
+    apiRequest<{ items: ExecutionStep[]; stats: QueueStats }>(`/api/v1/executions${qs(query)}`),
   resolveReview: (id: string, status: 'moved' | 'ignored') =>
     apiRequest<{ ok: boolean }>(`/api/v1/deletion-reviews/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ status }) }),
   executions: (failedOnly = false) =>
@@ -485,8 +492,8 @@ export const qbApi = {
       method: 'POST',
       body: JSON.stringify(draft || {}),
     }),
-  listTasks: (status: QBTaskStatusFilter = 'all', sync = false) =>
-    apiRequest<QBTaskListResponse>(`/api/v1/qb/tasks${qs({ status, sync: sync ? 1 : undefined })}`),
+  listTasks: (status: QBTaskStatusFilter = 'all', sync = false, limit = 200, offset = 0) =>
+    apiRequest<QBTaskListResponse>(`/api/v1/qb/tasks${qs({ status, limit, offset, sync: sync ? 1 : undefined })}`),
   addMagnets: (payload: { text?: string; urls?: string[]; target_cid?: string }) =>
     apiRequest<{ ok: boolean; submitted: number; tasks: QBTask[] }>('/api/v1/qb/tasks', {
       method: 'POST',
@@ -920,8 +927,8 @@ export const rssApi = {
       method: 'POST',
       body: '{}',
     }),
-  listItems: (id: string, limit = 100, signal?: AbortSignal) =>
-    apiRequest<{ items: RSSItemRecord[] }>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}/items${qs({ limit })}`, { signal }),
+  listItems: (id: string, query: QueueQuery, signal?: AbortSignal) =>
+    apiRequest<{ items: RSSItemRecord[]; stats: { all: number; failed: number; total: number } }>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}/items${qs(query)}`, { signal }),
   clearFailedItems: (id: string) =>
     apiRequest<{ ok: boolean; cleared: number }>(`/api/v1/rss/subscriptions/${encodeURIComponent(id)}/items/failed`, {
       method: 'DELETE',

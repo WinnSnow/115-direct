@@ -78,16 +78,10 @@ func (s *Server) organizeJobPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "job_not_found", "任务不存在")
 		return
 	}
-	allItems, _, err := s.Store.OrganizationRecords(r.Context(), store.RecordFilter{Search: id, Limit: 500})
+	items, err := s.Store.JobOrganizationRecords(r.Context(), job)
 	if err != nil {
 		writeInternal(w, err)
 		return
-	}
-	items := make([]store.OrganizationRecord, 0, len(allItems))
-	for _, item := range allItems {
-		if item.TaskID == id || (item.TaskID == "" && job.StageCID != "" && item.InboxID == job.StageCID) {
-			items = append(items, item)
-		}
 	}
 	options := organize.DefaultOptions()
 	_ = s.Store.GetSetting(r.Context(), "organization", &options)

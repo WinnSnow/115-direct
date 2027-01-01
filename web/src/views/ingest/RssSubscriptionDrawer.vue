@@ -24,6 +24,7 @@ import type {
   RSSSourceMeta,
   RSSSubscription,
 } from '../../api/types'
+import ListPager from '../../components/ListPager.vue'
 import StatusBadge from '../../components/StatusBadge.vue'
 import { canWrite, pushToast, reportError } from '../../stores/app'
 import { copyToClipboard, formatBytes, formatDateTime } from '../../utils/format'
@@ -44,6 +45,8 @@ const props = defineProps<{
   cmsEnabled: boolean
   busy: boolean
   historyItems: RSSItemRecord[]
+  historyStats: { all: number; failed: number; total: number }
+  historyQuery: { limit: number; offset: number; status: string }
   historyLoading: boolean
   clearingFailedItems: boolean
 }>()
@@ -60,11 +63,21 @@ const emit = defineEmits<{
   (e: 'set-completed', sub: RSSSubscription, completed: boolean): void
   (e: 'remove', sub: RSSSubscription): void
   (e: 'clear-failed'): void
+  (e: 'history-page', query: { limit: number; offset: number; status: string }): void
   (e: 'delivery-change', sub: RSSSubscription, target: DeliveryTarget): void
 }>()
 
 const activeTab = ref<DrawerTab>('overview')
-const historyFilter = ref<HistoryFilter>('all')
+const historyFilter = computed(() => props.historyQuery.status)
+const historyPage = computed(() => 1 + props.historyQuery.offset / props.historyQuery.limit)
+function changeHistory(page: number, limit: number, status = historyFilter.value) {
+  emit('history-page', { limit, offset: (page - 1) * limit, status })
+}
+watch(activeTab, (next, prev) => {
+  if (prev === 'history' && next !== 'history' && (historyFilter.value !== 'all' || historyPage.value !== 1 || props.historyLoading)) {
+    changeHistory(1, props.historyQuery.limit, 'all')
+  }
+})
 const showMoreMenu = ref(false)
 const brokenPoster = ref(false)
 const copiedKey = ref('')
@@ -286,7 +299,6 @@ watch(
   () => {
     brokenPoster.value = false
     activeTab.value = 'overview'
-    historyFilter.value = 'all'
     showMoreMenu.value = false
     resetDraftFromSub(props.sub)
   },
@@ -435,23 +447,7 @@ const canSaveDraft = computed(() =>
   canWrite.value && !saving.value && !props.busy && isDirty.value && !draftValidationError.value,
 )
 
-const failedHistoryCount = computed(() => props.historyItems.filter(i => i.status === 'failed').length)
-
-const filteredHistoryItems = computed(() => {
-  const list = props.historyItems
-  switch (historyFilter.value) {
-    case 'active':
-      return list.filter(i => i.status === 'queued' || i.status === 'downloading' || i.status === 'organizing')
-    case 'organized':
-      return list.filter(i => i.status === 'organized' || i.status === 'completed')
-    case 'failed':
-      return list.filter(i => i.status === 'failed')
-    case 'skipped':
-      return list.filter(i => i.status === 'skipped')
-    default:
-      return list
-  }
-})
+const failedHistoryCount = computed(() => props.historyStats.failed)
 
 const recentHistoryItems = computed(() => props.historyItems.slice(0, 3))
 
@@ -537,7 +533,7 @@ function jumpToSettings(section: SettingsSection) {
 }
 
 function jumpToHistory(filter: HistoryFilter = 'all') {
-  historyFilter.value = filter
+  if (historyFilter.value !== filter) changeHistory(1, props.historyQuery.limit, filter)
   activeTab.value = 'history'
 }
 
@@ -747,7 +743,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMoreMenu))
           @click="activeTab = 'history'"
         >
           抓取记录
-          <span v-if="historyItems.length" class="sd-tab-count num">{{ historyItems.length }}</span>
+          <span v-if="historyStats.all" class="sd-tab-count num">{{ historyStats.all }}</span>
           <i v-if="failedHistoryCount > 0" class="sd-dot err" :title="`${failedHistoryCount} 条失败记录`" />
         </button>
       </nav>
@@ -909,7 +905,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMoreMenu))
                 class="sd-link-btn"
                 @click="jumpToHistory('all')"
               >
-                查看全部 {{ historyItems.length }} 条 <ChevronRight :size="13" />
+                查看全部 {{ historyStats.all }} 条 <ChevronRight :size="13" />
               </button>
             </div>
             <div v-if="historyLoading" class="sd-empty-sm">加载记录中…</div>
@@ -1274,13 +1270,13 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMoreMenu))
         <div v-show="activeTab === 'history'" class="sd-pane">
           <div class="sd-hist-toolbar">
             <div class="sd-pill-group">
-              <button type="button" class="sd-pill-opt" :class="{ active: historyFilter === 'all' }" @click="historyFilter = 'all'">全部</button>
-              <button type="button" class="sd-pill-opt" :class="{ active: historyFilter === 'active' }" @click="historyFilter = 'active'">进行中</button>
-              <button type="button" class="sd-pill-opt" :class="{ active: historyFilter === 'organized' }" @click="historyFilter = 'organized'">已入库</button>
-              <button type="button" class="sd-pill-opt" :class="{ active: historyFilter === 'failed' }" @click="historyFilter = 'failed'">
+              <button type="button" class="sd-pill-opt" :class="{ active: historyFilter === 'all' }" @click="changeHistory(1, historyQuery.limit, 'all')">全部</button>
+              <button type="button" class="sd-pill-opt" :class="{ active: historyFilter === 'active' }" @click="changeHistory(1, historyQuery.limit, 'active')">进行中</button>
+              <button type="button" class="sd-pill-opt" :class="{ active: historyFilter === 'organized' }" @click="changeHistory(1, historyQuery.limit, 'organized')">已入库</button>
+              <button type="button" class="sd-pill-opt" :class="{ active: historyFilter === 'failed' }" @click="changeHistory(1, historyQuery.limit, 'failed')">
                 失败<template v-if="failedHistoryCount"> ({{ failedHistoryCount }})</template>
               </button>
-              <button type="button" class="sd-pill-opt" :class="{ active: historyFilter === 'skipped' }" @click="historyFilter = 'skipped'">跳过</button>
+              <button type="button" class="sd-pill-opt" :class="{ active: historyFilter === 'skipped' }" @click="changeHistory(1, historyQuery.limit, 'skipped')">跳过</button>
             </div>
             <button
               v-if="failedHistoryCount > 0"
@@ -1293,9 +1289,10 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMoreMenu))
             </button>
           </div>
 
+          <ListPager :page="historyPage" :size="historyQuery.limit" :total="historyStats.total" :disabled="historyLoading" @change="changeHistory" />
           <div v-if="historyLoading" class="sd-empty-lg">加载记录中…</div>
-          <div v-else-if="filteredHistoryItems.length" class="sd-hist-cards">
-            <div v-for="it in filteredHistoryItems" :key="it.id" class="sd-hist-card">
+          <div v-else-if="historyItems.length" class="sd-hist-cards">
+            <div v-for="it in historyItems" :key="it.id" class="sd-hist-card">
               <div class="sd-hist-card-top">
                 <StatusBadge :status="itemBadge(it.status).status" :label="itemBadge(it.status).label" />
                 <span v-if="formatEpisode(it.season, it.episode, it.episode_end)" class="chip accent mono">

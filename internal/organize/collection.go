@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/tmdb"
@@ -114,7 +115,7 @@ func (s *Service) splitMovieCollection(ctx context.Context, job *store.TransferJ
 		s.Store.Audit(ctx, "recognition", fmt.Sprintf("合集 %s · %s → %s · %s", job.ID, job.Title, child.ID, child.Title))
 		s.Enqueue(child.ID)
 	}
-	s.notify(job, "电影合集已拆分", fmt.Sprintf("%s：%d 部影片分别识别，待确认项请逐部处理。", job.Title, len(children)))
+	s.notify(job, notice.Message{Title: "电影合集已拆分", Body: fmt.Sprintf("%s：%d 部影片分别识别，待确认项请逐部处理。", job.Title, len(children))})
 	return true, nil
 }
 

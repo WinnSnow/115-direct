@@ -226,13 +226,18 @@ func (s *Service) enrichItemsWithLiveOffline(ctx context.Context, items []store.
 }
 
 func (s *Service) ListItemsWithProgress(ctx context.Context, subID string, limit int) ([]RSSItemWithProgress, error) {
+	items, _, err := s.HistoryPage(ctx, subID, store.RecordFilter{Limit: limit})
+	return items, err
+}
+
+func (s *Service) HistoryPage(ctx context.Context, subID string, f store.RecordFilter) ([]RSSItemWithProgress, store.RSSHistoryStats, error) {
 	s.ReconcileOrganizingItems(ctx)
-	items, err := s.Store.ListRSSItemsBySubscription(ctx, subID, limit)
+	items, stats, err := s.Store.RSSHistoryPage(ctx, subID, f)
 	if err != nil {
-		return nil, err
+		return nil, stats, err
 	}
 	enriched, _ := s.enrichItemsWithLiveOffline(ctx, items)
-	return enriched, nil
+	return enriched, stats, nil
 }
 
 // ListSubscriptionsSnapshot is the read-only first paint. The client only

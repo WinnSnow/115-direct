@@ -1,41 +1,26 @@
 <script setup lang="ts">
 import { AlertTriangle, Check, EyeOff, FolderOutput, RefreshCw, ShieldCheck, Trash2 } from 'lucide-vue-next'
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { organizeApi } from '../../api/endpoints'
 import type { DeletionReview } from '../../api/types'
 import DeletePreviewModal, { type DeletePreviewEntry } from '../../components/DeletePreviewModal.vue'
+import ListPager from '../../components/ListPager.vue'
+import { useQueuePage } from '../../utils/queuePage'
 import StatusBadge from '../../components/StatusBadge.vue'
 import { canWrite, pushToast, refreshGlobalSummary, reportError } from '../../stores/app'
 import { formatDateTime } from '../../utils/format'
 
-const reviews = ref<DeletionReview[]>([])
-const loading = ref(false)
-const filter = ref<'pending' | 'all'>('pending')
+const { items: reviews, stats, filter, loading, page, size, total, change, select, load } =
+  useQueuePage(organizeApi.reviews, 'pending', '读取删除待审队列失败')
 const deleteItems = ref<DeletePreviewEntry[]>([])
 const deleteOpen = ref(false)
-
-const filtered = computed(() =>
-  filter.value === 'pending' ? reviews.value.filter(r => r.status === 'pending') : reviews.value,
-)
-
-async function load() {
-  loading.value = true
-  try {
-    const res = await organizeApi.reviews()
-    reviews.value = res.items || []
-    void refreshGlobalSummary()
-  } catch (err) {
-    reportError(err, '读取删除待审队列失败')
-  } finally {
-    loading.value = false
-  }
-}
 
 async function resolve(item: DeletionReview, status: 'moved' | 'ignored') {
   try {
     await organizeApi.resolveReview(item.id, status)
     pushToast(status === 'moved' ? '已标记为外部移出' : '已忽略并保留原关联', 'ok')
     await load()
+    void refreshGlobalSummary()
   } catch (err) {
     reportError(err, '更新审核状态失败')
   }
@@ -65,11 +50,11 @@ onMounted(() => void load())
 
     <div class="toolbar">
       <div class="pill-row">
-        <button type="button" class="pill" :class="{ active: filter === 'pending' }" @click="filter = 'pending'">
-          仅看待审核 <span class="num">{{ reviews.filter(r => r.status === 'pending').length }}</span>
+        <button type="button" class="pill" :class="{ active: filter === 'pending' }" @click="select('pending')">
+          仅看待审核 <span class="num">{{ stats.attention }}</span>
         </button>
-        <button type="button" class="pill" :class="{ active: filter === 'all' }" @click="filter = 'all'">
-          全部记录 <span class="num">{{ reviews.length }}</span>
+        <button type="button" class="pill" :class="{ active: filter === 'all' }" @click="select('all')">
+          全部记录 <span class="num">{{ stats.all }}</span>
         </button>
       </div>
       <button type="button" class="btn btn-sm" :disabled="loading" @click="load">
@@ -77,8 +62,8 @@ onMounted(() => void load())
       </button>
     </div>
 
-    <div v-if="filtered.length" class="review-list">
-      <article v-for="item in filtered" :key="item.id" class="card card-compact review-card">
+    <div v-if="reviews.length" class="review-list">
+      <article v-for="item in reviews" :key="item.id" class="card card-compact review-card">
         <div class="review-main">
           <div class="review-head">
             <strong class="mono">{{ item.remote_id }}</strong>
@@ -111,6 +96,8 @@ onMounted(() => void load())
       <strong>暂无待确认删除项</strong>
       <span>所有云端与本地媒体关联状态一致。</span>
     </div>
+
+    <ListPager :page="page" :size="size" :total="total" :disabled="loading" @change="change" />
 
     <DeletePreviewModal :open="deleteOpen" :items="deleteItems" @close="deleteOpen = false" @deleted="load" />
   </div>

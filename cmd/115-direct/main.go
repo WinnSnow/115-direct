@@ -20,6 +20,7 @@ import (
 	"github.com/local/115-direct/internal/httpapi"
 	"github.com/local/115-direct/internal/jellyfin"
 	"github.com/local/115-direct/internal/netproxy"
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/qbit"
@@ -134,16 +135,16 @@ func main() {
 		title, body := panRiskAlert(reason, until)
 		wecomHandler.NotifyAlert(context.Background(), "pan_auth", "pan:risk_control", title, body)
 	}
-	jobs.Notify = func(ctx context.Context, user, message string) {
-		if err := wecomHandler.Send(ctx, user, message); err != nil {
+	jobs.Notify = func(ctx context.Context, user string, message notice.Message) {
+		if err := wecomHandler.SendNotice(ctx, user, message); err != nil {
 			slog.Warn("WeCom notify failed", "error", err)
 		}
 	}
-	jobs.Alert = wecomHandler.NotifyAlert
+	jobs.Alert = wecomHandler.Alert
 	rssService := rsssub.NewService(st, pan, jobs, &http.Client{Transport: netproxy.New(st, "tmdb"), Timeout: 15 * time.Second})
 	rssService.CMSJellyfinHTTP = &http.Client{Transport: netproxy.New(st, "jellyfin"), Timeout: 15 * time.Second}
 	rssService.TMDB = tmdbClient
-	rssService.Alert = wecomHandler.NotifyAlert
+	rssService.Alert = wecomHandler.Alert
 	rssService.Watched = jellyClient.WatchedByTMDB
 	cmsConfig := jellyfin.DefaultCMSConfig()
 	if err := st.GetSetting(context.Background(), "cms", &cmsConfig); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -190,7 +191,7 @@ func main() {
 	uploadService.OpenHTTP = &http.Client{Transport: netproxy.New(st, "pan"), Timeout: 30 * time.Second}
 	uploadService.OnUploaded = jobs.IngestUploaded
 	qbService := qbit.NewService(st, uploadService, jobs)
-	qbService.Alert = wecomHandler.NotifyAlert
+	qbService.Alert = wecomHandler.Alert
 	rssService.QB = qbService
 	uploadService.OnFailure = func(ctx context.Context, task store.UploadTask) {
 		if qbService.IsManagedUpload(ctx, task.ID) {

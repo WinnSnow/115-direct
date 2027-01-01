@@ -248,7 +248,15 @@ func (s *Store) QueueReview(ctx context.Context, id, remoteID, reason string) er
 }
 
 func (s *Store) Reviews(ctx context.Context) ([]DeletionReview, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,remote_id,reason,status,updated_at FROM deletion_reviews ORDER BY updated_at DESC LIMIT 500`)
+	return s.reviewRows(ctx, false, 500, 0)
+}
+
+func (s *Store) reviewRows(ctx context.Context, pending bool, limit, offset int) ([]DeletionReview, error) {
+	query := "SELECT id,remote_id,reason,status,updated_at FROM deletion_reviews"
+	if pending {
+		query += " WHERE status='pending'"
+	}
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?", limit, offset)
 	if err != nil {
 		return nil, err
 	}

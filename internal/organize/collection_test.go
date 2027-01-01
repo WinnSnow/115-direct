@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/tmdb"
@@ -83,8 +84,8 @@ func TestShareMovieCollectionIsolatedJobsAndRetry(t *testing.T) {
 	defer server.Close()
 	s.TMDB.BaseURL = server.URL
 	var receipts, published int
-	s.Notify = func(_ context.Context, _ string, text string) {
-		if strings.Contains(text, "电影合集整理完成") {
+	s.Notify = func(_ context.Context, _ string, msg notice.Message) {
+		if strings.Contains(msg.Text(), "电影合集整理完成") {
 			receipts++
 		}
 	}

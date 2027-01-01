@@ -186,7 +186,7 @@ export async function refreshGlobalSummary() {
   const [dashRes, syncRes, reviewsRes, jobsRes, cmsRes] = await Promise.allSettled([
     panApi.dashboard(),
     ingestApi.syncStatus(),
-    organizeApi.reviews(),
+    organizeApi.reviews({ status: 'pending', limit: 1, offset: 0 }),
     ingestApi.listJobs(),
     cmsApi.status(),
   ])
@@ -202,7 +202,7 @@ export async function refreshGlobalSummary() {
     Object.assign(appStore.sync, syncRes.value)
   }
   if (reviewsRes.status === 'fulfilled') {
-    appStore.badges.pendingReviews = (reviewsRes.value.items || []).filter(item => item.status === 'pending').length
+    appStore.badges.pendingReviews = reviewsRes.value.stats?.attention ?? 0
   }
   if (jobsRes.status === 'fulfilled') {
     const items = jobsRes.value.items || []

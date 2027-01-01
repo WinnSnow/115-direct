@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/pan115"
 	"github.com/local/115-direct/internal/store"
@@ -66,7 +67,8 @@ func TestRSSAlertSubmittedOnce(t *testing.T) {
 	}
 	svc := NewService(st, &fakeRSSPan{}, nil, srv.Client())
 	var alerts int
-	svc.Alert = func(_ context.Context, category, key, title, body string) {
+	svc.Alert = func(_ context.Context, category, key string, msg notice.Message) {
+		title, body := msg.Title, msg.Body
 		alerts++
 		if category != "ingest_done" || key != "rss:rss-show:"+hash ||
 			title != "追更已提交 115 离线下载" || body != "《塔尔萨之王》第 4 季第 10 集 · 4K" {
@@ -121,7 +123,8 @@ func TestRSSAlertAfterSuccessfulHandoffOnly(t *testing.T) {
 	svc.QB = qb
 	svc.rememberResolvedTorrentURL(ctx, hash, srv.URL+"/test.torrent")
 	var alerts int
-	svc.Alert = func(_ context.Context, category, key, title, body string) {
+	svc.Alert = func(_ context.Context, category, key string, msg notice.Message) {
+		title, body := msg.Title, msg.Body
 		alerts++
 		if category != "ingest_done" || key != "rss:qb:rss-show:"+hash ||
 			title != "追更已转交 qB 下载" || body != "《塔尔萨之王》第 4 季第 10 集 · 4K" {
@@ -176,8 +179,8 @@ func TestRSSAlertBatchesHandoffsBySubscription(t *testing.T) {
 		}
 	}
 	var messages []string
-	svc.Alert = func(_ context.Context, _, _, _, body string) {
-		messages = append(messages, body)
+	svc.Alert = func(_ context.Context, _, _ string, msg notice.Message) {
+		messages = append(messages, msg.Body)
 	}
 	if _, err := svc.SyncOfflineTasks(ctx); err != nil {
 		t.Fatal(err)
@@ -200,8 +203,8 @@ func TestRSSAlertTargetsAndBatchSize(t *testing.T) {
 	}
 	svc := &Service{}
 	var content string
-	svc.Alert = func(_ context.Context, _, _, title, body string) {
-		content = fmt.Sprintf("【115 Direct · %s】\n%s", title, body)
+	svc.Alert = func(_ context.Context, _, _ string, msg notice.Message) {
+		content = msg.Text()
 	}
 	svc.notifyRSSItems(t.Context(), sub, make([]store.RSSItem, 30), "追更已提交 CMS 转存", "rss:")
 	if len(content) > 2048 || !strings.Contains(content, "另有") {
@@ -221,7 +224,8 @@ func TestRSSMixedTargetsAndFailedOfflineReplacement(t *testing.T) {
 		{InfoHash: "115:share", Season: 4, Episode: 10, QualityLabel: "4K"},
 	}
 	var sent []string
-	svc := &Service{Store: st, Alert: func(_ context.Context, category, key, title, body string) {
+	svc := &Service{Store: st, Alert: func(_ context.Context, category, key string, msg notice.Message) {
+		title, body := msg.Title, msg.Body
 		sent = append(sent, category+" "+title+"\n"+body)
 	}}
 	svc.notifyRSSItems(ctx, sub, items, "追更已提交 "+submissionTarget(sub, items), "rss:")

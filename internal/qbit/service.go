@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/local/115-direct/internal/notice"
 	"github.com/local/115-direct/internal/organize"
 	"github.com/local/115-direct/internal/store"
 	"github.com/local/115-direct/internal/uploader"
@@ -97,7 +98,7 @@ type Service struct {
 	Jobs      *organize.Service
 	Transport http.RoundTripper
 	Now       func() time.Time
-	Alert     func(ctx context.Context, category, dedupKey, title, body string)
+	Alert     func(ctx context.Context, category, dedupKey string, msg notice.Message)
 
 	clientMu  sync.Mutex
 	client    *Client
@@ -366,42 +367,23 @@ func (s *Service) recordSubmittedTask(ctx context.Context, cfg Config, hash, tit
 	return t, nil
 }
 
-func (s *Service) ListTasks(ctx context.Context, status string, limit int) ([]store.QBTask, TaskCounts, error) {
-	var counts TaskCounts
+func (s *Service) ListTasks(ctx context.Context, status string, limit, offset int) ([]store.QBTask, TaskCounts, error) {
 	if s.Store == nil {
-		return []store.QBTask{}, counts, nil
+		return []store.QBTask{}, TaskCounts{}, nil
 	}
-	all, err := s.Store.ListQBTasks(ctx, "all", 500)
+	byStatus, err := s.Store.QBTaskCounts(ctx)
 	if err != nil {
-		return nil, counts, err
+		return nil, TaskCounts{}, err
 	}
-	counts.All = len(all)
-	status = strings.ToLower(strings.TrimSpace(status))
-	if status == "" {
-		status = "all"
+	counts := TaskCounts{
+		Downloading: byStatus["downloading"], Uploading: byStatus["uploading"],
+		Uploaded: byStatus["uploaded"], Cleaned: byStatus["cleaned"], Failed: byStatus["failed"],
 	}
-	filtered := make([]store.QBTask, 0, len(all))
-	for _, t := range all {
-		switch t.Status {
-		case "downloading":
-			counts.Downloading++
-		case "uploading":
-			counts.Uploading++
-		case "uploaded":
-			counts.Uploaded++
-		case "cleaned":
-			counts.Cleaned++
-		case "failed":
-			counts.Failed++
-		}
-		if status == "all" || t.Status == status {
-			filtered = append(filtered, t)
-		}
+	for _, n := range byStatus {
+		counts.All += n
 	}
-	if limit > 0 && len(filtered) > limit {
-		filtered = filtered[:limit]
-	}
-	return filtered, counts, nil
+	items, err := s.Store.QBTasksPage(ctx, status, limit, offset)
+	return items, counts, err
 }
 
 func (s *Service) Sync(ctx context.Context) (SyncSummary, error) {

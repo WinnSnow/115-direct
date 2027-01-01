@@ -127,6 +127,16 @@ func (s *Server) restoreMedia(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 func (s *Server) deletionReviews(w http.ResponseWriter, r *http.Request) {
+	filter := recordFilter(r)
+	if filter.Limit > 0 {
+		items, stats, err := s.Store.ReviewPage(r.Context(), filter)
+		if err != nil {
+			writeInternal(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"items": items, "stats": stats})
+		return
+	}
 	items, err := s.Store.Reviews(r.Context())
 	if err != nil {
 		writeInternal(w, err)
@@ -155,6 +165,7 @@ func (s *Server) resolveReview(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
+
 type executionView struct {
 	ID           string    `json:"id"`
 	Kind         string    `json:"kind"`
@@ -553,8 +564,12 @@ func (s *Server) executions(w http.ResponseWriter, r *http.Request) {
 		items []store.Execution
 		err   error
 	)
+	var stats store.QueueStats
+	filter := recordFilter(r)
 	if failedOnly {
 		items, err = s.Store.FailedExecutions(r.Context(), 100)
+	} else if filter.Limit > 0 {
+		items, stats, err = s.Store.ExecutionPage(r.Context(), filter, r.URL.Query().Get("focus"))
 	} else {
 		items, err = s.Store.Executions(r.Context())
 	}
@@ -566,7 +581,7 @@ func (s *Server) executions(w http.ResponseWriter, r *http.Request) {
 	for _, item := range items {
 		views = append(views, s.buildExecutionView(r.Context(), item))
 	}
-	writeJSON(w, 200, map[string]any{"items": views})
+	writeJSON(w, 200, map[string]any{"items": views, "stats": stats})
 }
 func (s *Server) retryExecution(w http.ResponseWriter, r *http.Request) {
 	if err := s.Jobs.RetryExecution(r.Context(), urlParam(r, "id")); err != nil {
